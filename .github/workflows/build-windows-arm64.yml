@@ -89,6 +89,35 @@ jobs:
           Write-Host "PROCESSOR_ARCHITEW6432=$env:PROCESSOR_ARCHITEW6432"
           rustc -vV
           cmake --version | Select-Object -First 1
+      - name: Select clang-cl for GNU-syntax assembly (tract-linalg workaround)
+        shell: pwsh
+        # tract-linalg's aarch64 kernels are GNU-syntax .S files. MSVC cl.exe
+        # silently ignores .S inputs (D9024, no .obj produced), so cc-rs then
+        # fails in lib.exe with LNK1181 "cannot open input file ...o".
+        # clang-cl assembles the same .S into ARM64 COFF objects that link
+        # fine with the MSVC linker, so route every cc-rs C/ASM compile for
+        # the MSVC target through clang-cl (+ llvm-lib as archiver).
+        run: |
+          $candidates = @(
+            "C:\Program Files\LLVM\bin\clang-cl.exe",
+            "C:\Program Files\Git\clangarm64\bin\clang-cl.exe"
+          )
+          $found = $null
+          $cmd = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $found = $cmd.Source }
+          if (-not $found) {
+            foreach ($c in $candidates) { if (Test-Path $c) { $found = $c; break } }
+          }
+          if (-not $found) { throw "clang-cl.exe not found on this runner (checked PATH, LLVM, Git clangarm64)" }
+          Write-Host "clang-cl: $found"
+          & $found --version | Select-Object -First 2
+          "CC_aarch64_pc_windows_msvc=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CXX_aarch64_pc_windows_msvc=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $llvmLib = Join-Path (Split-Path $found) "llvm-lib.exe"
+          if (Test-Path $llvmLib) {
+            "AR_aarch64_pc_windows_msvc=$llvmLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "llvm-lib: $llvmLib"
+          }
       - name: Build whisper.cpp (Whisper GGML engine, generic ARM64)
         shell: pwsh
         # Clean MSVC build, static ggml, CPU-only. ggml requires
