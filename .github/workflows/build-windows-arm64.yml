@@ -113,6 +113,8 @@ jobs:
           & $found --version | Select-Object -First 2
           "CC_aarch64_pc_windows_msvc=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "CXX_aarch64_pc_windows_msvc=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # Vendored tract-linalg patch: render kernels GNU-syntax for clang.
+          "TRACT_LINALG_FORCE_GNU_ASM=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $llvmLib = Join-Path (Split-Path $found) "llvm-lib.exe"
           if (Test-Path $llvmLib) {
             "AR_aarch64_pc_windows_msvc=$llvmLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

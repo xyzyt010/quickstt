@@ -13,6 +13,11 @@ resolver = "2"
 # same mechanism ClearType renderers use.
 [patch.crates-io]
 i-slint-renderer-software = { path = "tools/slint-software" }
+# Vendored tract-linalg 0.22.2 + one build.rs override: TRACT_LINALG_FORCE_GNU_ASM
+# forces GNU-syntax rendering of the ARM kernels so clang-cl can assemble
+# them on Windows ARM64 (MSVC cl.exe silently ignores .S files, and the
+# MASM rendering breaks clang). Upstream code is otherwise untouched.
+tract-linalg = { path = "tools/tract-linalg-0.22.2" }
 
 [workspace.package]
 version = "1.0.0"
