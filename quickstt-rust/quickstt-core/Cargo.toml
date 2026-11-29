@@ -24,7 +24,7 @@ hound = { workspace = true }
 whisper-rs = { workspace = true, optional = true }
 # Direct ort access for the bundled-phrase OWW runtime (same tract backend
 # livekit uses; versions pinned to livekit-wakeword 0.1.3's tree).
-ort = { workspace = true, optional = true }
+ort = { workspace = true, features = ["alternative-backend"], optional = true }
 ort-tract = { workspace = true, optional = true }
 ndarray = { workspace = true, optional = true }
 
@@ -49,6 +49,8 @@ wakeword = ["ort", "ort-tract", "ndarray", "audio-capture"]
 audio-capture = ["cpal", "dasp"]
 native-ml = ["wakeword", "audio-capture", "whisper-rs"]
 
-# Mirror livekit-wakeword: tract backend everywhere except aarch64 Windows.
-[target.'cfg(not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")))'.dependencies]
-ort = { workspace = true, features = ["alternative-backend"], optional = true }
+# Mirror livekit-wakeword: tract backend everywhere (see the ort
+# dependency above). It used to be gated off on aarch64 Windows because
+# tract-linalg's ARM assembly would not build there; the vendored
+# tract-linalg patch (tools/tract-linalg-0.22.2, GNU-asm override for
+# clang-cl) fixes that, so wakewords work on Windows ARM64 as well.
