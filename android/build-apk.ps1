@@ -12,6 +12,13 @@
 #   ./build-apk.ps1 -Debug     debug build
 param(
     [switch]$Debug,
+    # Core variant: same app WITHOUT the accessibility Keyboard Companion
+    # service in the manifest. Play Protect's enhanced fraud protection
+    # auto-blocks internet-sideloaded APKs that declare
+    # BIND_ACCESSIBILITY_SERVICE in many markets, so the Core APK installs
+    # cleanly everywhere (IME typing still included). The default (full)
+    # build keeps the companion for ADB/USB installs.
+    [switch]$CoreOnly,
     # The ABI to build for. The phone is arm64-v8a; the emulator on this
     # machine is x86_64, so the same script can build a test APK for it.
     [string]$Abi = "aarch64-linux-android",
@@ -80,9 +87,18 @@ if ($cargoToml -match 'version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') {
 $manifestWork = Join-Path $root "target\manifest"
 Remove-Item $manifestWork -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $manifestWork | Out-Null
+$manifestPath = "$root\AndroidManifest.xml"
+if ($CoreOnly) {
+    $manifestText = Get-Content $manifestPath -Raw
+    $stripped = $manifestText -replace '(?s)<!-- Optional keyboard companion.*?</service>', '<!-- Keyboard Companion omitted in Core variant. -->'
+    if ($stripped -eq $manifestText) { throw "CoreOnly: accessibility service block not found in manifest" }
+    $manifestPath = Join-Path $manifestWork "AndroidManifest-core.xml"
+    Set-Content -Path $manifestPath -Value $stripped -Encoding UTF8
+    Write-Host "==> Core variant: accessibility companion service stripped from manifest"
+}
 & "$buildTools\aapt2.exe" compile --dir "$root\res" -o "$manifestWork\res.zip"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
-& "$buildTools\aapt2.exe" link -I $androidJar --manifest "$root\AndroidManifest.xml" `
+& "$buildTools\aapt2.exe" link -I $androidJar --manifest $manifestPath `
     -R "$manifestWork\res.zip" `
     --auto-add-overlay --min-sdk-version 26 --target-sdk-version 34 `
     --version-code $versionCode --version-name $version `
