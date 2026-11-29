@@ -919,6 +919,7 @@ fn refresh_overlay_state(ui: &AppWindow) {
     ui.set_ime_enabled(platform::ime_enabled());
     ui.set_auto_type_ok(platform::ime_ready());
     ui.set_accessibility_ok(platform::accessibility_enabled());
+    ui.set_companion_in_build(platform::has_accessibility_service());
     let granted = platform::can_draw_overlays();
     ui.set_overlay_ok(granted);
     let want_pill = platform::pill_on_focus();
@@ -1073,6 +1074,22 @@ fn diagnostics_report(index: usize) -> String {
                 "unrestricted"
             } else {
                 "battery restricted"
+            }
+        ),
+        format!(
+            "Keyboard (IME): {}",
+            if platform::ime_enabled() {
+                if platform::ime_ready() { "enabled + selected" } else { "enabled (not selected)" }
+            } else {
+                "not enabled"
+            }
+        ),
+        format!(
+            "Keyboard Companion: {}",
+            if platform::has_accessibility_service() {
+                if platform::accessibility_enabled() { "enabled" } else { "installed, off" }
+            } else {
+                "not in this build (Core) — use QuickSTT Voice Auto-Type"
             }
         ),
         format!(
@@ -2355,6 +2372,7 @@ pub fn build_ui() -> AppWindow {
         ui.set_ime_enabled(platform::ime_enabled());
         ui.set_auto_type_ok(platform::ime_ready());
         ui.set_accessibility_ok(platform::accessibility_enabled());
+        ui.set_companion_in_build(platform::has_accessibility_service());
 
         let initial_onload = stt::model_installed(index);
         if initial_onload {

@@ -54,6 +54,10 @@ New-Item -ItemType Directory -Force "$work\classes" | Out-Null
 New-Item -ItemType Directory -Force "$work\dex" | Out-Null
 
 Write-Host "==> compiling the Java helpers"
+# Both builds compile every helper: the Java class may sit unused in the
+# dex, but the shared Overlay bridge calls it, so it must always exist.
+# The Core/Full difference is ONLY the manifest declaration of the service
+# (no declaration = the system never binds it = Play Protect sees nothing).
 & javac --release 8 -nowarn -classpath $androidJar -d "$work\classes" `
     "java\ai\quickstt\app\Bubble.java" "java\ai\quickstt\app\Overlay.java" `
     "java\ai\quickstt\app\Engine.java" "java\ai\quickstt\app\SpeechService.java" `

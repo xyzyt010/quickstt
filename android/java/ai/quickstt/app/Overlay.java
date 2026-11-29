@@ -262,6 +262,24 @@ public final class Overlay {
         return QuickSttInputMethodService.isReady(context);
     }
 
+    /** True when this build declares the companion service at all (Core APKs don't). */
+    public static boolean hasAccessibilityService(Context context) {
+        if (context == null) return false;
+        try {
+            android.content.pm.PackageInfo info = context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), android.content.pm.PackageManager.GET_SERVICES);
+            if (info != null && info.services != null) {
+                for (android.content.pm.ServiceInfo s : info.services) {
+                    if (s != null && "ai.quickstt.app.QuickSttAccessibilityService".equals(s.name)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     /** True when the currently bound editor is a password / no-save field. */
     public static boolean currentFieldSensitive() {
         return QuickSttInputMethodService.isCurrentFieldSensitive()

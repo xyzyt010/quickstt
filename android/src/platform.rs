@@ -129,6 +129,29 @@ pub fn accessibility_enabled() -> bool {
     false
 }
 
+/// True when this build actually declares the companion service in its
+/// manifest. The Core APK strips the service to avoid Play Protect's
+/// sideload block, so diagnostics can say "not in this build".
+pub fn has_accessibility_service() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        with_activity(|env, activity| {
+            let value = call_app_static(
+                env,
+                activity,
+                "ai/quickstt/app/Overlay",
+                "hasAccessibilityService",
+                "(Landroid/content/Context;)Z",
+                &[JValue::from(activity)],
+            )?;
+            value.z().ok()
+        })
+        .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
 /// Open Android Accessibility settings (companion enable page).
 pub fn open_accessibility_settings() -> Result<(), String> {
     #[cfg(target_os = "android")]

@@ -783,6 +783,10 @@ export component AppWindow inherits Window {
     in-out property <bool> auto-type-ok: false;
     in-out property <bool> ime-enabled: false;
     in-out property <bool> accessibility-ok: false;
+    // Core builds strip the accessibility service from the manifest; the
+    // A Rust-side flag lets the UI show a clear message
+    // instead of an enable button that would open an empty settings list.
+    in-out property <bool> companion-in-build: true;
     in-out property <bool> live-mode: true;
     in-out property <bool> busy: false;
     in-out property <bool> has-text: false;
@@ -1630,13 +1634,20 @@ export component AppWindow inherits Window {
                                     horizontal-alignment: left;
                                 }
 
-                                ActionButton {
+                                if root.companion-in-build : ActionButton {
                                     label: root.accessibility-ok
                                         ? "Companion on — pill follows Gboard ✓"
                                         : "Enable Keyboard Companion";
                                     primary: !root.accessibility-ok;
                                     blue: !root.accessibility-ok;
                                     clicked => { root.open-accessibility-settings(); }
+                                }
+                                if !root.companion-in-build : Text {
+                                    text: "Keyboard Companion is not in this build. Select QuickSTT Voice Auto-Type above — the voice bar then appears only on text fields.";
+                                    font-size: 11px;
+                                    color: #8A8A8A;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: left;
                                 }
 
                                 if !root.battery-ok : ActionButton {

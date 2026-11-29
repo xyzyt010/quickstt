@@ -88,7 +88,7 @@ fn the_ui_is_wired_end_to_end() {
     for name in &declared {
         let rust_name = name.replace('-', "_");
         assert!(
-            code.contains(&format!("on_{rust_name}(")),
+            code.contains(&format!("on_{rust_name}(")) || code.contains(&format!("on_{rust_name} {{")),
             "the window declares the callback {name}() but the Rust code never \
              handles it — the button would do nothing"
         );
