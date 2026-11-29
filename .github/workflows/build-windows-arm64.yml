@@ -335,6 +335,8 @@ jobs:
           $zip = 'quickstt-arm64-portable.zip'
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -like 'desktop-v*') {
             $zip = "quickstt-$env:GITHUB_REF_NAME-arm64-portable.zip"
+          } elseif ('${{ inputs.version }}' -like 'desktop-v*') {
+            $zip = "quickstt-${{ inputs.version }}-arm64-portable.zip"
           }
           Write-Host "zip name: $zip"
           Compress-Archive -Path 'QuickSTT-Portable' -DestinationPath $zip -Force
@@ -344,10 +346,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-arm64-dist
-          path: quickstt-*-arm64-portable.zip
+          path: quickstt-*arm64-portable.zip
+          if-no-files-found: error
       - name: Attach ARM64 portable to tag release
         if: startsWith(github.ref, 'refs/tags/desktop-v')
         uses: softprops/action-gh-release@v2
         with:
-          files: quickstt-*-arm64-portable.zip
+          files: quickstt-*arm64-portable.zip
           fail_on_unmatched_files: false
