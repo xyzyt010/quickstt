@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.0.0-alpha.60] — 2026-12-02
+
+### Desktop — Fixed
+- **Ctrl+Space setting parity**: the hotkey now obeys Enable Ctrl+Space immediately, including stopping an active session when the setting is turned off.
+- **Hold vs toggle behavior**: hold mode stops on physical key release (including Linux), while toggle mode stays on until a second press or the configured silence timeout closes it.
+- **Silence timeout**: toggle-mode Ctrl+Space sessions now use Auto-close on silence and the configured duration, instead of remaining open indefinitely.
+- **Linux pill and submenu stability**: the mini pill is remapped/restacked more reliably and submenu flyouts ignore brief X11 cursor misses, preventing hover over Microphone/Model rows from making the whole menu disappear.
+
 ## [2.0.0-alpha.59] — 2026-12-01
 
 Local AI voice assistant (`Ctrl+Alt+Space`) with Kyutai Pocket TTS (Eve) and native OS + browser controls.

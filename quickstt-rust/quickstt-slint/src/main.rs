@@ -3623,6 +3623,15 @@ fn dock_hop(
                     }
                     match GlobalHotKeyEvent::receiver().try_recv() {
                         Ok(ev) if ev.id == ptt_id => {
+                            let enabled = st
+                                .lock()
+                                .map(|s| s.settings.ctrl_space_enabled)
+                                .unwrap_or(false);
+                            if !enabled {
+                                *mlock(&key_down_c) = false;
+                                *mlock(&ph) = false;
+                                continue;
+                            }
                             // Autorepeat guard (see above): drop repeat
                             // Pressed while the key is physically down — in
                             // toggle mode a repeat would stop the session a
@@ -5287,6 +5296,10 @@ fn dock_hop(
     let flyout_ui_timer = flyout_ui.clone();
     let menu2_open_at_timer = menu2_open_at.clone();
     let mut menu2_outside: Option<std::time::Instant> = None;
+    // Linux cursor/X-bridge samples can briefly leave a native submenu
+    // window while the pointer crosses a row. Never hide the flyout on an
+    // instantaneous miss; require a stable 350ms leave before dismissal.
+    let mut flyout_outside: Option<std::time::Instant> = None;
     // Last good cursor position. XQueryPointer occasionally fails while the
     // menus are being raised/re-created; reusing the last sample stops a
     // transient (0,0) from being read as "pointer left the menu".
@@ -6570,27 +6583,37 @@ fn dock_hop(
                                 }
                             }
                             (None, _) if pinned.is_none() => {
-                                menu_trace_line(&format!(
-                                    "FH- tick want=None active={} -> hide flyout",
-                                    match active {
-                                        SubMode::Mic => "Mic",
-                                        SubMode::Model => "Model",
-                                        SubMode::None => "None",
+                                // Stable leave grace for the native X11
+                                // flyout. A one-tick pointer miss must not
+                                // destroy a submenu while hovering its rows.
+                                match flyout_outside {
+                                    Some(at) if at.elapsed() > std::time::Duration::from_millis(350) => {
+                                        menu_trace_line(&format!(
+                                            "FH- tick want=None active={} -> hide flyout after stable leave",
+                                            match active {
+                                                SubMode::Mic => "Mic",
+                                                SubMode::Model => "Model",
+                                                SubMode::None => "None",
+                                            }
+                                        ));
+                                        flyout_outside = None;
+                                        if let Some(f) = flyout_w.upgrade() {
+                                            if f.window().is_visible() {
+                                                let _ = f.hide();
+                                            }
+                                        }
+                                        if let Ok(mut u) = flyout_ui_timer.lock() {
+                                            if u.mode != SubMode::None {
+                                                u.mode = SubMode::None;
+                                                u.rect = None;
+                                            }
+                                        }
                                     }
-                                ));
-                                if let Some(f) = flyout_w.upgrade() {
-                                    if f.window().is_visible() {
-                                        let _ = f.hide();
-                                    }
-                                }
-                                if let Ok(mut u) = flyout_ui_timer.lock() {
-                                    if u.mode != SubMode::None {
-                                        u.mode = SubMode::None;
-                                        u.rect = None;
-                                    }
+                                    Some(_) => {}
+                                    None => flyout_outside = Some(std::time::Instant::now()),
                                 }
                             }
-                            _ => {}
+                            _ => flyout_outside = None,
                         }
                         // Outside-dismiss for the cluster (menu + flyout + pill).
                         let in_menu = cx >= mpos.x
@@ -6932,7 +6955,13 @@ fn dock_hop(
                 if is_birth {
                     sess_start_len = s.transcript_buffer.len();
                     sess_growth_seen = sess_start_len;
-                    sess_triggered = !ptt && !mic_on;
+                    // Ctrl+Space toggle behaves like a trigger-opened session:
+                    // it obeys auto-close-on-silence. Held PTT and Assistant
+                    // PTT remain exempt and end only on release.
+                    sess_triggered = !asst_ptt && (
+                        (!ptt && !mic_on)
+                        || (ptt && s.settings.ctrl_space_mode == 1)
+                    );
                     sess_peak = 0;
                     speech_peak = 0;
                     sess_start_t = now;
@@ -6990,7 +7019,6 @@ fn dock_hop(
                     && sess_triggered
                     && recording
                     && !transcribing
-                    && !ptt
                     && !mic_on
                     && now.duration_since(sess_last_growth)
                         > std::time::Duration::from_secs(
@@ -7011,7 +7039,6 @@ fn dock_hop(
                 if sess_triggered
                     && recording
                     && !transcribing
-                    && !ptt
                     && !mic_on
                     && (now.duration_since(sess_last_growth)
                         > std::time::Duration::from_secs(HARD_SILENCE_STOP_SECS)
@@ -9142,10 +9169,17 @@ fn dock_hop(
     }
     {
         let state = state.clone();
+        let tx_cmd = tx_cmd.clone();
+        let ptt_held = ptt_held.clone();
         dashboard.on_set_ctrl_space_enabled(move |on| {
             if let Ok(mut s) = state.lock() {
                 s.settings.ctrl_space_enabled = on;
                 let _ = s.settings.save_all();
+                if !on {
+                    *mlock(&ptt_held) = false;
+                    let _ = tx_cmd.try_send(OrchestratorCommand::StopListening);
+                    log_line("Ctrl+Space disabled in settings -> active PTT session stopped");
+                }
             }
         });
     }
