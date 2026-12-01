@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0-alpha.61] — 2026-12-02
+
+### Desktop — Fixed
+- **Agentic (`Ctrl+Alt+Space`) & PTT / Toggle reliability**: eliminated the audio-close race that dropped `assistant_mode_active` back to plain transcription, synchronized physical hotkey release latches (`key_down` / `assistant_hotkey_down()` with 60ms hold watchdog), prevented Toggle mode from pinning `ptt_held` so `auto_stop_silence` cleanly ends sessions after speech, and aligned `Ctrl+Alt+Space` with Push-to-Talk vs Toggle settings.
+- **Linux Mint right-click menu, flyout submenu, and mini-pill stability**: restricted `SLINT_DESTROY_WINDOW_ON_HIDE` to Windows only so X11 popups/pills stop unmapping/recreating XIDs, switched Linux `dock_position` to use `_NET_WORKAREA` above the panel, fixed `TrayMenu` bounding height (`216px`), removed the 650ms hover-leave auto-dismiss that closed menus before clicking Settings/Hide, widened flyout hover bridge corridors, and stabilized pill collapse hysteresis so the mini pill collapses reliably when unhovered.
+
+### Desktop — Added & Improved
+- **Voice wakewords for Agentic Mode + conflict prevention**: assign `Hey Jarvis` or `Alexa` directly to Agentic Mode in Wakewords or General settings with strict mutual exclusion so the same wakeword can never trigger both Transcription and Agentic modes simultaneously.
+- **Custom Sleepwords (Transcription & Agentic)**: configure any word or sentence per mode (`stt_sleepword`, `agent_sleepword`) to immediately stop listening when heard and discard the sleepword plus everything spoken after it.
+- **Super-fast parallel Agentic TTS & browser media execution**: pre-warms Needle 3, Pocket TTS (Eve), and cached browser detection; removes per-step ONNX tensor heap cloning in Pocket TTS; and when Brave/Chrome/Firefox is installed, speaks the `"Playing <song> on <platform>."` announcement via Eve TTS immediately in parallel with YouTube/Spotify lookup and browser tab launch.
+
 ## [2.0.0-alpha.60] — 2026-12-02
 
 ### Desktop — Fixed

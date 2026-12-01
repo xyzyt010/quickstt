@@ -179,6 +179,18 @@ pub struct Settings {
     /// Default media platform when user does not specify one ("youtube" or "spotify").
     #[serde(default = "default_media_platform")]
     pub default_media_platform: String,
+    /// Voice wakeword dedicated to Agentic (Needle 3) mode ("", "hey jarvis", "alexa").
+    /// Cannot simultaneously be enabled for STT Transcription mode.
+    #[serde(default)]
+    pub agent_wakeword: String,
+    /// Custom word or sentence that immediately stops Transcription mode and
+    /// discards any output heard at or after that point.
+    #[serde(default)]
+    pub stt_sleepword: String,
+    /// Custom word or sentence that immediately stops Agentic voice listening and
+    /// discards any output heard at or after that point.
+    #[serde(default)]
+    pub agent_sleepword: String,
     /// extra unknown keys preserved for forward compat
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, String>,
@@ -297,6 +309,9 @@ impl Default for Settings {
             chrome_profile: "auto".to_string(),
             firefox_profile: "auto".to_string(),
             default_media_platform: "youtube".to_string(),
+            agent_wakeword: String::new(),
+            stt_sleepword: String::new(),
+            agent_sleepword: String::new(),
             extra: HashMap::new(),
         }
     }
@@ -525,6 +540,12 @@ impl Settings {
         settings.chrome_profile = read_string(key, "chromeProfile").unwrap_or_else(|| "auto".to_string());
         settings.firefox_profile = read_string(key, "firefoxProfile").unwrap_or_else(|| "auto".to_string());
         settings.default_media_platform = read_string(key, "defaultMediaPlatform").unwrap_or_else(|| "youtube".to_string());
+        settings.agent_wakeword = Self::normalize_wakeword_phrase(
+            &read_string(key, "agentWakeword").unwrap_or_default(),
+        );
+        settings.stt_sleepword = read_string(key, "sttSleepword").unwrap_or_default();
+        settings.agent_sleepword = read_string(key, "agentSleepword").unwrap_or_default();
+        settings.enforce_wakeword_exclusivity();
 
         // Migrate legacy extra keys if Registry had them as strings
         Self::migrate_extra(&mut settings);
@@ -570,6 +591,8 @@ impl Settings {
         // Keep the legacy mirrors in sync going forward.
         settings.clap_action = settings.transient_action;
         settings.snap_action = settings.transient_action;
+        settings.agent_wakeword = Self::normalize_wakeword_phrase(&settings.agent_wakeword);
+        settings.enforce_wakeword_exclusivity();
         Ok(settings)
     }
 
@@ -1030,6 +1053,9 @@ impl Settings {
             let _ = write_str("chromeProfile", &self.chrome_profile);
             let _ = write_str("firefoxProfile", &self.firefox_profile);
             let _ = write_str("defaultMediaPlatform", &self.default_media_platform);
+            let _ = write_str("agentWakeword", &self.agent_wakeword);
+            let _ = write_str("sttSleepword", &self.stt_sleepword);
+            let _ = write_str("agentSleepword", &self.agent_sleepword);
             unsafe { let _ = RegCloseKey(key); }
             let _ = self.save_to_toml();
             return Ok(());
@@ -1047,6 +1073,69 @@ impl Settings {
             brave_profile: self.brave_profile.clone(),
             chrome_profile: self.chrome_profile.clone(),
             firefox_profile: self.firefox_profile.clone(),
+        }
+    }
+
+    /// Normalize a wakeword phrase (`hey_jarvis` / `hey jarvis` / `alexa` / `alex`).
+    pub fn normalize_wakeword_phrase(raw: &str) -> String {
+        let norm = raw.trim().to_lowercase().replace('_', " ");
+        match norm.as_str() {
+            "" | "off" | "none" => String::new(),
+            "hey jarvis" | "jarvis" => "hey jarvis".to_string(),
+            "alexa" | "alex" => "alexa".to_string(),
+            _ => norm,
+        }
+    }
+
+    /// Returns whether `phrase` is currently enabled as a voice wakeword for STT transcription.
+    pub fn is_stt_wakeword_enabled(&self, phrase: &str) -> bool {
+        match Self::normalize_wakeword_phrase(phrase).as_str() {
+            "hey jarvis" => self.ww_hey_jarvis,
+            "alexa" => self.ww_alexa,
+            _ => false,
+        }
+    }
+
+    /// Assign the Agentic wakeword (`""`, `"hey jarvis"`, or `"alexa"`).
+    /// Rejects conflicting assignment if that wakeword is already active for STT transcription.
+    pub fn try_assign_agent_wakeword(&mut self, phrase: &str) -> Result<(), String> {
+        let norm = Self::normalize_wakeword_phrase(phrase);
+        if !norm.is_empty() && self.is_stt_wakeword_enabled(&norm) {
+            return Err(format!(
+                "\"{}\" is already active for Transcription. Disable it for Transcription first.",
+                norm
+            ));
+        }
+        self.agent_wakeword = norm;
+        Ok(())
+    }
+
+    /// Enable or disable an STT transcription wakeword, rejecting a wakeword
+    /// currently dedicated to Agentic mode.
+    pub fn try_toggle_stt_wakeword(&mut self, phrase: &str, on: bool) -> Result<(), String> {
+        let norm = Self::normalize_wakeword_phrase(phrase);
+        if on && !norm.is_empty() && Self::normalize_wakeword_phrase(&self.agent_wakeword) == norm {
+            return Err(format!(
+                "\"{}\" is already assigned to Agentic mode. A wakeword cannot trigger both modes.",
+                norm
+            ));
+        }
+        match norm.as_str() {
+            "hey jarvis" => self.ww_hey_jarvis = on,
+            "alexa" => self.ww_alexa = on,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Ensure loaded settings can never have the same wakeword active for both modes.
+    pub fn enforce_wakeword_exclusivity(&mut self) {
+        let agent = Self::normalize_wakeword_phrase(&self.agent_wakeword);
+        self.agent_wakeword = agent.clone();
+        if agent == "hey jarvis" {
+            self.ww_hey_jarvis = false;
+        } else if agent == "alexa" {
+            self.ww_alexa = false;
         }
     }
 
@@ -1229,6 +1318,12 @@ mod tests {
         s.browser_pref = "chrome".into();
         s.chrome_profile = "Profile 2".into();
         s.default_media_platform = "spotify".into();
+        s.stt_sleepword = "that is all".into();
+        s.agent_sleepword = "over".into();
+        s.ww_alexa = false;
+        assert!(s.try_assign_agent_wakeword("alexa").is_ok());
+        // Conflict: Alexa cannot also be assigned to STT while assigned to Agentic.
+        assert!(s.try_toggle_stt_wakeword("alexa", true).is_err());
         let toml_str = toml::to_string(&s).unwrap();
         let back: Settings = toml::from_str(&toml_str).unwrap();
         assert_eq!(back.selected_model, "Vosk Small En");
@@ -1237,6 +1332,10 @@ mod tests {
         assert_eq!(back.browser_pref, "chrome");
         assert_eq!(back.chrome_profile, "Profile 2");
         assert_eq!(back.default_media_platform, "spotify");
+        assert_eq!(back.agent_wakeword, "alexa");
+        assert_eq!(back.stt_sleepword, "that is all");
+        assert_eq!(back.agent_sleepword, "over");
+        assert!(!back.ww_alexa);
         let mp = back.media_prefs();
         assert_eq!(mp.profile_for(crate::actions::media::BrowserKind::Chrome), Some("Profile 2"));
         assert_eq!(mp.profile_for(crate::actions::media::BrowserKind::Brave), None);

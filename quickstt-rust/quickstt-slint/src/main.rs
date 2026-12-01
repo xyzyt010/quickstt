@@ -56,6 +56,19 @@ const HARD_SESSION_CAP_SECS: u64 = 600;
 /// reloads the engine on demand, exactly as an offload+reload does.
 const HARD_IDLE_OFFLOAD_SECS: u64 = 900;
 
+fn should_watch_ptt_release(
+    ctrl_space_mode: u32,
+    assistant_ptt: bool,
+    ptt_held: bool,
+    recording: bool,
+    transcribing: bool,
+    mic_open: bool,
+) -> bool {
+    (ctrl_space_mode != 1 || assistant_ptt)
+        && ptt_held
+        && (recording || transcribing || mic_open)
+}
+
 /// Don't bother compacting the transcript buffer below this size — the
 /// `clear()` itself costs a page write, and small buffers are never the
 /// problem. Only a genuinely accumulated transcript (hours of dictation) is
@@ -973,6 +986,7 @@ fn show_flyout(
         // bug. Later opens just show + raise the already-created window.
         static FLY_FIRST_PRESENT: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(true);
+        #[cfg(target_os = "windows")]
         if FLY_FIRST_PRESENT.swap(false, std::sync::atomic::Ordering::Relaxed) {
             widget_platform::hide_show_cycle(f.window(), 120);
             // The hide/show cycle destroyed the native window; re-apply the
@@ -980,6 +994,8 @@ fn show_flyout(
             f.window()
                 .set_position(slint::PhysicalPosition { x, y });
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = &FLY_FIRST_PRESENT;
         // Menus must join the true-widget layer (override-redirect) or the
         // WM stacks them below the override-redirect pill on Linux.
         widget_platform::ensure_widget_top(f.window());
@@ -2736,6 +2752,7 @@ fn main() -> QuickSttResult<()> {
     // painted surface (the only path that reliably repaints software-rendered
     // content). The re-created HWND comes back at the wrong size, so
     // show_app_window re-imposes the captured good placement afterwards.
+    #[cfg(target_os = "windows")]
     std::env::set_var("SLINT_DESTROY_WINDOW_ON_HIDE", "1");
     #[cfg(target_os = "windows")]
     {
@@ -3128,6 +3145,8 @@ fn main() -> QuickSttResult<()> {
     // while the user holds PTT. While held: phase-1 bars + red mic + expand.
     let ptt_held = Arc::new(Mutex::new(false));
     let assistant_ptt_held = Arc::new(Mutex::new(false));
+    let ptt_key_down = Arc::new(AtomicBool::new(false));
+    let asst_key_down = Arc::new(AtomicBool::new(false));
     // Mic-live (capsule toggled ON): same display-layer recording look as
     // PTT. Without this the mic click arms capture silently (WakewordListening
     // renders as idle) and looks dead. Set on mic-start, cleared on mic-stop
@@ -3550,9 +3569,8 @@ fn dock_hop(
         // mode a repeat looks exactly like a second press and would
         // instantly stop the session it just started ("toggle does
         // nothing"). Ignore Pressed while the key is already down.
-        let key_down = Arc::new(Mutex::new(false));
-        let key_down_c = key_down.clone();
-        let asst_key_down = Arc::new(Mutex::new(false));
+        // Shared with the poll watchdog so forced release resets it too.
+        let key_down_c = ptt_key_down.clone();
         let asst_key_down_c = asst_key_down.clone();
         // The background listener owns the same ALSA PCM the foreground
         // session needs. Hand the device over cleanly: stop the
@@ -3628,27 +3646,18 @@ fn dock_hop(
                                 .map(|s| s.settings.ctrl_space_enabled)
                                 .unwrap_or(false);
                             if !enabled {
-                                *mlock(&key_down_c) = false;
+                                key_down_c.store(false, Ordering::Release);
                                 *mlock(&ph) = false;
                                 continue;
                             }
-                            // Autorepeat guard (see above): drop repeat
-                            // Pressed while the key is physically down — in
-                            // toggle mode a repeat would stop the session a
-                            // few hundred ms after starting it.
                             if ev.state == HotKeyState::Pressed {
-                                if *mlock(&key_down_c) {
+                                if key_down_c.swap(true, Ordering::AcqRel) {
                                     log_line("Ctrl+Space autorepeat-pressed ignored");
                                     continue;
                                 }
-                                *mlock(&key_down_c) = true;
                             } else if ev.state == HotKeyState::Released {
-                                *mlock(&key_down_c) = false;
+                                key_down_c.store(false, Ordering::Release);
                             }
-                            // Trigger mode: 0 = push-to-talk (hold), 1 = toggle
-                            // (press on / press off). Toggle must be honoured
-                            // HERE — the old handler always did hold, so the
-                            // dashboard's mode selector had no effect at all.
                             let toggle = st
                                 .lock()
                                 .map(|s| s.settings.ctrl_space_mode == 1)
@@ -3660,9 +3669,6 @@ fn dock_hop(
                                     if toggle { "toggle" } else { "hold" }
                                 ));
                                 if toggle {
-                                    // Press #2 while a session is live STOPS it
-                                    // (ignoring an in-flight cleaner), so a
-                                    // toggle can always be switched off.
                                     let live = st
                                         .lock()
                                         .map(|s| {
@@ -3683,12 +3689,13 @@ fn dock_hop(
                                         }
                                         continue;
                                     }
+                                    // In Toggle mode, do NOT hold `ph` latched true after start;
+                                    // otherwise silence auto-stop or sleepword cannot end `live_session`.
+                                    *mlock(&ph) = false;
+                                } else {
+                                    *mlock(&ph) = true;
                                 }
-                                *mlock(&ph) = true;
-                                // Hide-1h is NOT cancelled by a trigger. Only a
-                                // PTT session may transiently show the pill for
-                                // its own duration (it hides again when the
-                                // session ends; the snooze keeps ticking).
+                                *mlock(&asst_ph) = false;
                                 let snoozed = hide_until_ptt
                                     .lock()
                                     .map(|h| h.map(|u| std::time::Instant::now() < u).unwrap_or(false))
@@ -3704,15 +3711,6 @@ fn dock_hop(
                                         s.status_message = "Listening...".into();
                                     }
                                 }
-                                // Release the background mic BEFORE the
-                                // foreground opens it (Linux shares one
-                                // ALSA PCM: tearing the background stream
-                                // down under the foreground stream
-                                // silences the whole session).
-                                // PAUSE the background listener (not release):
-                                // it comes straight back when PTT ends, and a
-                                // release/respawn would reload the ONNX heads
-                                // on every single dictation.
                                 if let Some(ref wh) = *mlock(&wh_for_ptt) {
                                     wh.stop();
                                     for _ in 0..80 {
@@ -3725,11 +3723,9 @@ fn dock_hop(
                                 if tx.try_send(OrchestratorCommand::StartListening).is_err() {
                                     log_line("PTT send FAILED (command loop dead?)");
                                 } else if toggle {
-                                    log_line("toggle: started (release ignored; next press stops)");
+                                    log_line("toggle: started (release ignored; next press/timeout/sleepword stops)");
                                 }
                             } else if ev.state == HotKeyState::Released {
-                                // In toggle mode the release is irrelevant — the
-                                // session keeps running until the next press.
                                 if toggle {
                                     continue;
                                 }
@@ -3741,20 +3737,46 @@ fn dock_hop(
                             }
                         }
                         Ok(ev) if ev.id == assistant_ptt_id => {
-                            let enabled = st
+                            let (enabled, toggle) = st
                                 .lock()
-                                .map(|s| s.settings.assistant_enabled)
-                                .unwrap_or(true);
+                                .map(|s| (s.settings.assistant_enabled, s.settings.ctrl_space_mode == 1))
+                                .unwrap_or((true, false));
                             if !enabled {
+                                asst_key_down_c.store(false, Ordering::Release);
+                                *mlock(&asst_ph) = false;
                                 continue;
                             }
                             if ev.state == HotKeyState::Pressed {
-                                if *mlock(&asst_key_down_c) {
+                                if asst_key_down_c.swap(true, Ordering::AcqRel) {
                                     continue;
                                 }
-                                *mlock(&asst_key_down_c) = true;
-                                log_line("Ctrl+Alt+Space Assistant PTT pressed");
-                                *mlock(&asst_ph) = true;
+                                log_line(&format!(
+                                    "Ctrl+Alt+Space Agentic PTT pressed ({} mode)",
+                                    if toggle { "toggle" } else { "hold" }
+                                ));
+                                if toggle {
+                                    let live = st
+                                        .lock()
+                                        .map(|s| {
+                                            s.mode == AppMode::Recording
+                                                || s.mode == AppMode::Transcribing
+                                                || s.pending_transcribes > 0
+                                                || s.mic_open
+                                        })
+                                        .unwrap_or(false);
+                                    if live {
+                                        *mlock(&asst_ph) = false;
+                                        log_line("Agentic toggle: session live → stopping");
+                                        if tx.try_send(OrchestratorCommand::StopListening).is_err() {
+                                            log_line("Agentic PTT Stop failed");
+                                        }
+                                        continue;
+                                    }
+                                    *mlock(&asst_ph) = false;
+                                } else {
+                                    *mlock(&asst_ph) = true;
+                                }
+                                *mlock(&ph) = false;
                                 let snoozed = hide_until_ptt
                                     .lock()
                                     .map(|h| h.map(|u| std::time::Instant::now() < u).unwrap_or(false))
@@ -3765,7 +3787,7 @@ fn dock_hop(
                                     } else {
                                         s.widget_visible = true;
                                     }
-                                    s.status_message = "Assistant listening…".into();
+                                    s.status_message = "Agentic listening…".into();
                                 }
                                 if let Some(ref wh) = *mlock(&wh_for_ptt) {
                                     wh.stop();
@@ -3777,14 +3799,17 @@ fn dock_hop(
                                     }
                                 }
                                 if tx.try_send(OrchestratorCommand::StartAssistantListening).is_err() {
-                                    log_line("Assistant PTT Start failed");
+                                    log_line("Agentic PTT Start failed");
                                 }
                             } else if ev.state == HotKeyState::Released {
-                                *mlock(&asst_key_down_c) = false;
-                                log_line("Ctrl+Alt+Space Assistant PTT released");
+                                asst_key_down_c.store(false, Ordering::Release);
+                                if toggle {
+                                    continue;
+                                }
+                                log_line("Ctrl+Alt+Space Agentic PTT released");
                                 *mlock(&asst_ph) = false;
                                 if tx.try_send(OrchestratorCommand::StopListening).is_err() {
-                                    log_line("Assistant PTT Stop failed");
+                                    log_line("Agentic PTT Stop failed");
                                 }
                             }
                         }
@@ -4415,7 +4440,7 @@ fn dock_hop(
                 return;
             }
             const MW: i32 = 220;
-            const MH: i32 = 144;
+            const MH: i32 = 216;
             let scale = widget_platform::window_scale(p.window()).max(0.5);
             // Clamp into the WORK area (not the full screen) so the menu
             // never lands behind the taskbar.
@@ -4437,11 +4462,14 @@ fn dock_hop(
             // tears down and re-creates the window. Menus also join the
             // override-redirect true-widget layer so the WM can't park them
             // under the pill (which is override-redirect on Linux).
-            widget_platform::hide_show_cycle(t.window(), 120);
-            // The hide/show cycle destroys the native window; re-apply the
-            // position now so the fresh window lands in the same spot.
-            t.window()
-                .set_position(slint::PhysicalPosition { x: nx, y: ny });
+            #[cfg(target_os = "windows")]
+            {
+                widget_platform::hide_show_cycle(t.window(), 120);
+                // The hide/show cycle destroys the native window; re-apply the
+                // position now so the fresh window lands in the same spot.
+                t.window()
+                    .set_position(slint::PhysicalPosition { x: nx, y: ny });
+            }
             widget_platform::ensure_widget_top(t.window());
             widget_platform::raise_above_all(t.window());
             t.window().request_redraw();
@@ -4604,6 +4632,7 @@ fn dock_hop(
             // issue it fixed only ever applied to the first presentation.
             static PM_FIRST_PRESENT: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(true);
+            #[cfg(target_os = "windows")]
             if PM_FIRST_PRESENT.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 widget_platform::hide_show_cycle(m.window(), 120);
                 // The hide/show cycle destroyed the native window; re-apply
@@ -4611,6 +4640,8 @@ fn dock_hop(
                 m.window()
                     .set_position(slint::PhysicalPosition { x: nx, y: ny });
             }
+            #[cfg(not(target_os = "windows"))]
+            let _ = &PM_FIRST_PRESENT;
             widget_platform::ensure_widget_top(m.window());
             widget_platform::raise_above_all(m.window());
             m.window().request_redraw();
@@ -5328,6 +5359,8 @@ fn dock_hop(
     let tx_cmd_timer = tx_cmd.clone();
     let ptt_held_timer = ptt_held.clone();
     let assistant_ptt_held_timer = assistant_ptt_held.clone();
+    let ptt_key_down_timer = ptt_key_down.clone();
+    let asst_key_down_timer = asst_key_down.clone();
     let mic_live_timer = mic_live.clone();
     let foot_anim_timer = foot_anim.clone();
     let overlay_shown_timer = overlay_shown_at.clone();
@@ -6392,13 +6425,13 @@ fn dock_hop(
             if let Some(t) = traymenu_w.upgrade() {
                 if t.window().is_visible() {
                     widget_platform::ensure_frameless(t.window(), false);
-                    // Same fresh-paint barrage as the poll re-asserts above.
                     t.window().request_redraw();
                     let pos = t.window().position();
                     let scale = widget_platform::window_scale(p.window()).max(0.5);
                     let ww = (220.0 * scale).round() as i32;
-                    let hh = (144.0 * scale).round() as i32;
-                    let (cx, cy) = widget_platform::cursor_position();
+                    let hh = (216.0 * scale).round() as i32;
+                    let (cx, cy, down) = widget_platform::pointer_state()
+                        .unwrap_or_else(|| (last_cursor.0, last_cursor.1, false));
                     let inside = cx >= pos.x
                         && cx <= pos.x + ww
                         && cy >= pos.y
@@ -6409,33 +6442,13 @@ fn dock_hop(
                         .map(|at| at.elapsed() < std::time::Duration::from_millis(300))
                         .unwrap_or(false);
 
-                    #[cfg(target_os = "windows")]
-                    let clicked_outside = unsafe {
-                        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-                        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0
-                            || GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000 != 0)
-                            && !inside
-                            && !fresh
-                    };
-                    #[cfg(not(target_os = "windows"))]
-                    let clicked_outside = false;
-
-                    if inside {
-                        traymenu_outside = None;
-                    } else if clicked_outside
-                        || (!fresh
-                            && traymenu_outside
-                                .map(|at: std::time::Instant| {
-                                    at.elapsed() > std::time::Duration::from_millis(500)
-                                })
-                                .unwrap_or(false))
-                    {
+                    let clicked_outside = down && !inside && !fresh;
+                    if clicked_outside {
                         let _ = t.hide();
                         traymenu_outside = None;
-                        log_line("tray menu dismissed");
-                    } else if traymenu_outside.is_none() {
-                        traymenu_outside = Some(std::time::Instant::now());
+                        log_line("tray menu dismissed (click outside)");
                     }
+                    let _ = traymenu_outside;
                 } else {
                     traymenu_outside = None;
                 }
@@ -6500,12 +6513,16 @@ fn dock_hop(
                                 && cy >= mpos.y + (y0 as f32 * scale).round() as i32
                                 && cy <= mpos.y + (y1 as f32 * scale).round() as i32
                         };
+                        let fly_pad = (8.0 * scale).round() as i32;
                         let in_fly = flyout_ui_timer
                             .lock()
                             .map(|u| {
                                 u.rect
                                     .map(|(fx, fy, fw, fh)| {
-                                        cx >= fx && cx <= fx + fw && cy >= fy && cy <= fy + fh
+                                        cx >= fx - fly_pad
+                                            && cx <= fx + fw + fly_pad
+                                            && cy >= fy - fly_pad
+                                            && cy <= fy + fh + fly_pad
                                     })
                                     .unwrap_or(false)
                             })
@@ -6520,26 +6537,24 @@ fn dock_hop(
                             .map(|u| u.rect)
                             .unwrap_or(None);
 
-                        // Bridge corridor: only the gap between menu and
-                        // flyout (plus the two rows) keeps the cluster open.
-                        // The old full-bounding-box +12 swalled outside
-                        // clicks and the menu felt frozen.
+                        // Generous bridge corridor between menu and flyout so
+                        // diagonal cursor travel never drops submenu hover.
                         let in_corridor = if let (SubMode::Mic | SubMode::Model, Some((fx, fy, fw, fh))) = (active, fly_rect) {
                             let (row_y0, row_y1) = if active == SubMode::Mic {
                                 (PM_MIC_Y0, PM_MIC_Y1)
                             } else {
                                 (PM_MOD_Y0, PM_MOD_Y1)
                             };
-                            let ry0 = mpos.y + (row_y0 as f32 * scale).round() as i32;
-                            let ry1 = mpos.y + (row_y1 as f32 * scale).round() as i32;
-                            let min_y = ry0.min(fy);
-                            let max_y = ry1.max(fy + fh);
+                            let ry0 = mpos.y + (row_y0 as f32 * scale).round() as i32 - fly_pad;
+                            let ry1 = mpos.y + (row_y1 as f32 * scale).round() as i32 + fly_pad;
+                            let min_y = ry0.min(fy - fly_pad);
+                            let max_y = ry1.max(fy + fh + fly_pad);
                             let menu_right = mpos.x + mw;
                             let fly_right = fx + fw;
                             let (gap_x0, gap_x1) = if fx >= menu_right {
-                                (menu_right, fx)
+                                (menu_right - fly_pad, fx + fly_pad)
                             } else {
-                                (fly_right, mpos.x)
+                                (fly_right - fly_pad, mpos.x + fly_pad)
                             };
                             cx >= gap_x0 && cx <= gap_x1 && cy >= min_y && cy <= max_y
                         } else {
@@ -6572,22 +6587,14 @@ fn dock_hop(
                                         u.idx_map = idx_map;
                                         u.rect = Some(rect);
                                     }
-                                    // Restart the grace window whenever the
-                                    // flyout opens or switches — otherwise a
-                                    // mouse-up from the very click that opened
-                                    // it (or a late X event) can be read as an
-                                    // outside press and tear everything down.
                                     *mlock(&menu2_open_at_timer) =
                                         Some(std::time::Instant::now());
                                     menu2_outside = None;
                                 }
                             }
                             (None, _) if pinned.is_none() => {
-                                // Stable leave grace for the native X11
-                                // flyout. A one-tick pointer miss must not
-                                // destroy a submenu while hovering its rows.
                                 match flyout_outside {
-                                    Some(at) if at.elapsed() > std::time::Duration::from_millis(350) => {
+                                    Some(at) if at.elapsed() > std::time::Duration::from_millis(500) => {
                                         menu_trace_line(&format!(
                                             "FH- tick want=None active={} -> hide flyout after stable leave",
                                             match active {
@@ -6615,7 +6622,6 @@ fn dock_hop(
                             }
                             _ => flyout_outside = None,
                         }
-                        // Outside-dismiss for the cluster (menu + flyout + pill).
                         let in_menu = cx >= mpos.x
                             && cx <= mpos.x + mw
                             && cy >= mpos.y
@@ -6631,44 +6637,22 @@ fn dock_hop(
                                 && cy >= ppos.y - m
                                 && cy <= ppos.y + ph + m
                         };
-                        // Pill excluded: per spec the cluster is menu +
-                        // flyout only — a press on the pill (or anywhere
-                        // else) outside those two closes it.
                         let in_cluster = in_menu || in_fly || in_corridor;
                         let fresh = menu2_open_at_timer
                             .lock()
                             .unwrap()
                             .map(|at| {
-                                at.elapsed() < std::time::Duration::from_millis(200)
+                                at.elapsed() < std::time::Duration::from_millis(300)
                             })
                             .unwrap_or(false);
 
                         let now = std::time::Instant::now();
-                        // Outside press: IDENTICAL on Windows and Linux.
-                        // Linux used to hardcode this to false, so pressing
-                        // anywhere outside did nothing and only a 650ms hover
-                        // timer could close the menu — it felt frozen/glitchy.
+                        // Context menus stay open until the user clicks a menu item,
+                        // presses Escape, or clicks outside the menu/flyout/corridor
+                        // (no fragile 650ms hover-leave auto-destruction).
                         let clicked_outside = mouse_down && !in_cluster && !fresh;
-
-                        // Hover-leave dismiss, now guarded by the SAME
-                        // fresh-open grace as the click path. Previously the
-                        // grace was computed but ignored here, so one bad X
-                        // cursor sample right after opening could arm the
-                        // 650ms timer that hid the flyout and then collapsed
-                        // the whole pill ("turns off completely").
-                        let mut hover_outside_fired = false;
-                        if !in_cluster && !dragging_now && !fresh {
-                            match menu2_outside {
-                                Some(at) if at.elapsed() > std::time::Duration::from_millis(650) => {
-                                    hover_outside_fired = true;
-                                    menu2_outside = None;
-                                }
-                                Some(_) => {}
-                                None => menu2_outside = Some(now),
-                            }
-                        } else {
-                            menu2_outside = None;
-                        }
+                        let hover_outside_fired = false;
+                        let _ = &mut menu2_outside;
 
                         // Pixel-level trace (10s after each menu open):
                         // cursor, per-rect inside flags, the hover state
@@ -6768,27 +6752,50 @@ fn dock_hop(
                 // user gets, with zero UI-thread stalls.
                 let transcribing = s.mode == AppMode::Transcribing
                     || s.pending_transcribes > 0
+                    || s.closing_audio.load(Ordering::Acquire)
                     || cleanup_busy_timer.load(Ordering::Relaxed);
+                // If sleepword fired mid-session, drop local PTT/mic latches immediately.
+                if s.sleepword_triggered {
+                    *mlock(&ptt_held_timer) = false;
+                    *mlock(&assistant_ptt_held_timer) = false;
+                    *mlock(&mic_live_timer) = false;
+                    ptt_key_down_timer.store(false, Ordering::Release);
+                    asst_key_down_timer.store(false, Ordering::Release);
+                }
                 // PTT held + mic capsule ON both count as live for display.
                 let asst_ptt = *mlock(&assistant_ptt_held_timer);
                 let ptt = *mlock(&ptt_held_timer) || asst_ptt;
                 // Hold-mode watchdog: the OS Released event can be lost
-                // (focus grab, X grab loss), leaving hold sessions running
-                // until the next press — exactly "Settings say Push-to-Talk
-                // but releasing does not stop". Poll the PHYSICAL key state
-                // and stop the session once the keys are really up.
-                if (s.settings.ctrl_space_mode != 1 || asst_ptt) && ptt && recording && !ptt_watch_fired {
-                    match widget_platform::ctrl_space_down() {
+                // (focus grab, X grab loss, WM_HOTKEY on Windows), leaving
+                // hold sessions running. Poll PHYSICAL key state and stop
+                // the session as soon as keys are released.
+                let watch_ptt_release = should_watch_ptt_release(
+                    s.settings.ctrl_space_mode,
+                    asst_ptt,
+                    ptt,
+                    recording,
+                    transcribing,
+                    s.mic_open,
+                );
+                if watch_ptt_release && !ptt_watch_fired {
+                    let keys_still_down = if asst_ptt {
+                        widget_platform::assistant_hotkey_down()
+                    } else {
+                        widget_platform::ctrl_space_down()
+                    };
+                    match keys_still_down {
                         Some(true) => ptt_up_since = None,
                         Some(false) => match ptt_up_since {
                             Some(at) if at.elapsed()
-                                > std::time::Duration::from_millis(250) =>
+                                > std::time::Duration::from_millis(60) =>
                             {
                                 ptt_up_since = None;
                                 ptt_watch_fired = true;
                                 *mlock(&ptt_held_timer) = false;
                                 *mlock(&assistant_ptt_held_timer) = false;
-                                log_line("PTT hold watchdog: keys up, stopping session");
+                                ptt_key_down_timer.store(false, Ordering::Release);
+                                asst_key_down_timer.store(false, Ordering::Release);
+                                log_line("PTT hold watchdog: keys up during recording/transcription, stopping session");
                                 let _ = tx_cmd_timer
                                     .try_send(OrchestratorCommand::StopListening);
                             }
@@ -6800,7 +6807,7 @@ fn dock_hop(
                         None => {}
                     }
                 }
-                if !recording {
+                if !watch_ptt_release {
                     ptt_watch_fired = false;
                     ptt_up_since = None;
                 }
@@ -6841,18 +6848,13 @@ fn dock_hop(
                 // and parks while a session is live — the foreground thread
                 // owns STOP claps mid-session.
                 let ww_on = s.wakeword_active;
+                let agent_ww = quickstt_core::settings::Settings::normalize_wakeword_phrase(
+                    &s.settings.agent_wakeword,
+                );
+                let agent_ww_on = s.settings.assistant_enabled && !agent_ww.is_empty();
                 let transient_armed = s.settings.transient_action != 2;
-                // While the PTT is held the foreground owns the mic — the
-                // background must stay off, or it re-opens the device and
-                // steals the session's audio (Linux shares one ALSA PCM).
-                let bg_wanted = (ww_on || transient_armed) && !live_session && !ptt;
-                // Lazy load / release. The listener lives ONLY while the user
-                // has wakewords (or the clap transient) armed: disabling them
-                // releases the ONNX engine and the microphone, which is the
-                // difference between ~18 MB and mid-teens idle RAM. A short
-                // pause (PTT held, session live) still just stops detection —
-                // it must not pay a model reload per dictation.
-                let ww_armed = ww_on || transient_armed;
+                let bg_wanted = (ww_on || agent_ww_on || transient_armed) && !live_session && !ptt;
+                let ww_armed = ww_on || agent_ww_on || transient_armed;
                 let had_listener = mlock(&wakeword_handle_timer).is_some();
                 (wakeword_reconcile_timer)(ww_armed);
                 let have_listener = mlock(&wakeword_handle_timer).is_some();
@@ -6860,34 +6862,36 @@ fn dock_hop(
                     ww_prefs_applied = false;
                     last_ww_enabled = None;
                 }
-                // A freshly (re)spawned listener knows nothing about the
-                // user's choices — push every saved preference once, so a lazy
-                // start behaves exactly like the always-loaded one. This lives
-                // in the tick that runs even while the dashboard is closed.
                 let needs_prefs = have_listener
                     && (!had_listener
                         || ww_prefs_dirty_timer.swap(false, Ordering::AcqRel)
                         || !ww_prefs_applied);
+                let any_ww_enabled = ww_on || agent_ww_on;
                 if needs_prefs {
                     if let Some(ref wh) = *mlock(&wakeword_handle_timer) {
-                        wh.set_wakewords_enabled(ww_on);
+                        wh.set_wakewords_enabled(any_ww_enabled);
                         wh.set_sensitivity(s.settings.wakeword_sensitivity);
                         wh.set_vad_sensitivity(s.settings.vad_sensitivity);
                         wh.set_phrase_enabled(
                             "hey jarvis".to_string(),
-                            s.settings.ww_hey_jarvis,
+                            (ww_on && s.settings.ww_hey_jarvis)
+                                || (agent_ww_on && agent_ww == "hey jarvis"),
                         );
-                        wh.set_phrase_enabled("alexa".to_string(), s.settings.ww_alexa);
+                        wh.set_phrase_enabled(
+                            "alexa".to_string(),
+                            (ww_on && s.settings.ww_alexa)
+                                || (agent_ww_on && agent_ww == "alexa"),
+                        );
                         wh.set_transient_action(s.settings.transient_action);
                         ww_prefs_applied = true;
-                        last_ww_enabled = Some(ww_on);
+                        last_ww_enabled = Some(any_ww_enabled);
                         log_line("wakeword listener: saved preferences re-applied");
                     }
                 }
                 if let Some(ref wh) = *mlock(&wakeword_handle_timer) {
-                    if last_ww_enabled != Some(ww_on) {
-                        wh.set_wakewords_enabled(ww_on);
-                        last_ww_enabled = Some(ww_on);
+                    if last_ww_enabled != Some(any_ww_enabled) {
+                        wh.set_wakewords_enabled(any_ww_enabled);
+                        last_ww_enabled = Some(any_ww_enabled);
                     }
                     if bg_wanted {
                         if !wh.is_active() {
@@ -6958,10 +6962,10 @@ fn dock_hop(
                     // Ctrl+Space toggle behaves like a trigger-opened session:
                     // it obeys auto-close-on-silence. Held PTT and Assistant
                     // PTT remain exempt and end only on release.
-                    sess_triggered = !asst_ptt && (
-                        (!ptt && !mic_on)
-                        || (ptt && s.settings.ctrl_space_mode == 1)
-                    );
+                    // Wakewords, Clap, and Toggle presses (ctrl_space_mode == 1)
+                    // leave ptt=false and obey auto-close-on-silence; held PTT
+                    // and deliberate Mic-tap remain exempt until release/tap.
+                    sess_triggered = !ptt && !mic_on;
                     sess_peak = 0;
                     speech_peak = 0;
                     sess_start_t = now;
@@ -7025,17 +7029,13 @@ fn dock_hop(
                             s.settings.silence_duration.max(1) as u64,
                         )
                 {
+                    *mlock(&ptt_held_timer) = false;
+                    *mlock(&assistant_ptt_held_timer) = false;
+                    ptt_key_down_timer.store(false, Ordering::Release);
+                    asst_key_down_timer.store(false, Ordering::Release);
                     log_line("session auto-closed on silence (setting)");
                     let _ = tx_cmd_timer.try_send(OrchestratorCommand::StopListening);
                 }
-                // HARD SAFETY FLOOR (not a setting — see HARD_* consts):
-                // a triggered session can never hold the mic forever,
-                // even with auto-stop OFF. No growth for
-                // HARD_SILENCE_STOP_SECS, or HARD_SESSION_CAP_SECS total,
-                // ends it for every engine: downloaded models stop
-                // burning CPU/RAM, API engines stop billing minutes.
-                // Held PTT / deliberate mic-on are the user's own hand
-                // on the switch and stay exempt.
                 if sess_triggered
                     && recording
                     && !transcribing
@@ -7045,6 +7045,10 @@ fn dock_hop(
                         || now.duration_since(sess_start_t)
                             > std::time::Duration::from_secs(HARD_SESSION_CAP_SECS))
                 {
+                    *mlock(&ptt_held_timer) = false;
+                    *mlock(&assistant_ptt_held_timer) = false;
+                    ptt_key_down_timer.store(false, Ordering::Release);
+                    asst_key_down_timer.store(false, Ordering::Release);
                     log_line(
                         "session auto-closed (hard safety floor: mic released)",
                     );
@@ -7452,7 +7456,14 @@ fn dock_hop(
                             }
                         }
                     }
-                    if s.assistant_mode_active && settled && blen <= turn_base_len {
+                    if s.assistant_mode_active
+                        && settled
+                        && !is_birth
+                        && !s.mic_open
+                        && s.pending_transcribes == 0
+                        && !s.closing_audio.load(Ordering::Acquire)
+                        && blen <= turn_base_len
+                    {
                         s.assistant_mode_active = false;
                     }
                 }
@@ -8511,21 +8522,47 @@ fn dock_hop(
                         (MINI_W, MINI_H)
                     };
                     let pos = p.window().position();
-                    let (cw, ch) = if is_exp { (ew, eh) } else { (mw, mh) };
+                    // Which glide (if any) is in flight: None / expanding / collapsing.
+                    let glide: Option<bool> = foot_anim_timer
+                        .lock()
+                        .map(|a| a.map(|an| an.expanding))
+                        .unwrap_or(None);
+                    let (cw, ch) = if glide == Some(false) {
+                        (mw, mh)
+                    } else if is_exp {
+                        (ew, eh)
+                    } else {
+                        (mw, mh)
+                    };
                     let (pw, ph) = (
                         (cw as f32 * scale).round() as i32,
                         (ch as f32 * scale).round() as i32,
                     );
-                    // Tight hover: expand when the cursor gets close (12px), but
-                    // collapse the moment it leaves the expanded card (1px) —
-                    // no lingering. Once collapsed, the 12px cushion makes the
-                    // mini easy to re-acquire without boundary oscillation.
-                    let m = ((if is_exp { 1 } else { 12 }) as f32 * scale).round() as i32;
-                    let (ccx, ccy) = widget_platform::cursor_position();
-                    let hovering = ccx >= pos.x - m
-                        && ccx <= pos.x + pw + m
-                        && ccy >= pos.y - m
-                        && ccy <= pos.y + ph + m;
+                    let m = ((if glide == Some(false) {
+                        2
+                    } else if is_exp {
+                        1
+                    } else {
+                        12
+                    }) as f32
+                        * scale)
+                        .round() as i32;
+                    let (hit_x, hit_y) = if glide == Some(false) {
+                        let idx = *mlock(&corner_idx_timer);
+                        widget_platform::dock_position(idx, mw, mh, EDGE_GAP, scale)
+                    } else {
+                        (pos.x, pos.y)
+                    };
+                    let hovering = match widget_platform::pointer_state() {
+                        Some((ccx, ccy, _)) => {
+                            last_cursor = (ccx, ccy);
+                            ccx >= hit_x - m
+                                && ccx <= hit_x + pw + m
+                                && ccy >= hit_y - m
+                                && ccy <= hit_y + ph + m
+                        }
+                        None => false,
+                    };
                     let menu_open = pillmenu_w
                         .upgrade()
                         .map(|m| m.window().is_visible())
@@ -8534,11 +8571,6 @@ fn dock_hop(
                     if want {
                         last_hover = std::time::Instant::now();
                     }
-                    // Which glide (if any) is in flight: None / expanding / collapsing.
-                    let glide: Option<bool> = foot_anim_timer
-                        .lock()
-                        .map(|a| a.map(|an| an.expanding))
-                        .unwrap_or(None);
                     if want && !dragging && (!is_exp || glide == Some(false)) && glide != Some(true) {
                         // Start the staged morph (460ms, 60fps) from the LIVE
                         // props, so sweeping back in mid-collapse snaps back
@@ -9853,22 +9885,101 @@ fn dock_hop(
             }
         });
     }
+    let ww_conflict_notice: Arc<Mutex<Option<(String, std::time::Instant)>>> =
+        Arc::new(Mutex::new(None));
     {
         let state = state.clone();
-        let wh = wakeword_handle.clone();
-        dashboard.on_toggle_wakeword_phrase(move |phrase: slint::SharedString, on: bool| {
-            if let Some(ref w) = *mlock(&wh) {
-                w.set_phrase_enabled(phrase.to_string(), on);
-            }
-            // Only community heads exist in the pipeline; legacy custom
-            // phrases are quarantined (never scored), so only these persist.
-            if let Ok(mut s) = state.lock() {
-                match phrase.as_str() {
-                    "hey jarvis" => s.settings.ww_hey_jarvis = on,
-                    "alexa" => s.settings.ww_alexa = on,
-                    _ => {}
+        let dash_w = dashboard.as_weak();
+        let conflict_w = ww_conflict_notice.clone();
+        let ww_dirty = ww_prefs_dirty.clone();
+        dashboard.on_set_agent_wakeword(move |idx| {
+            let phrase = match idx {
+                1 => "hey jarvis",
+                2 => "alexa",
+                _ => "",
+            };
+            let res = state.lock().map(|mut s| {
+                let r = s.settings.try_assign_agent_wakeword(phrase);
+                if r.is_ok() {
+                    let _ = s.settings.save_all();
                 }
+                let cur_idx = match s.settings.agent_wakeword.as_str() {
+                    "hey jarvis" => 1,
+                    "alexa" => 2,
+                    _ => 0,
+                };
+                (r, cur_idx)
+            });
+            match res {
+                Ok((Ok(()), cur_idx)) => {
+                    ww_dirty.store(true, Ordering::Release);
+                    *mlock(&conflict_w) = None;
+                    if let Some(d) = dash_w.upgrade() {
+                        d.set_agent_wakeword_index(cur_idx);
+                        d.set_wakeword_conflict_msg("".into());
+                    }
+                }
+                Ok((Err(msg), cur_idx)) => {
+                    *mlock(&conflict_w) = Some((msg.clone(), std::time::Instant::now()));
+                    if let Some(d) = dash_w.upgrade() {
+                        d.set_agent_wakeword_index(cur_idx);
+                        d.set_wakeword_conflict_msg(msg.into());
+                    }
+                }
+                Err(_) => {}
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_stt_sleepword(move |txt: slint::SharedString| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.stt_sleepword = txt.to_string();
                 let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_agent_sleepword(move |txt: slint::SharedString| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.agent_sleepword = txt.to_string();
+                let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let ww_dirty = ww_prefs_dirty.clone();
+        let dash_w = dashboard.as_weak();
+        let conflict_w = ww_conflict_notice.clone();
+        dashboard.on_toggle_wakeword_phrase(move |phrase: slint::SharedString, on: bool| {
+            let res = state.lock().map(|mut s| {
+                let r = s.settings.try_toggle_stt_wakeword(phrase.as_str(), on);
+                if r.is_ok() {
+                    let _ = s.settings.save_all();
+                }
+                (r, s.settings.ww_hey_jarvis, s.settings.ww_alexa)
+            });
+            match res {
+                Ok((Ok(()), hj, al)) => {
+                    ww_dirty.store(true, Ordering::Release);
+                    *mlock(&conflict_w) = None;
+                    if let Some(d) = dash_w.upgrade() {
+                        d.set_ww_hey_jarvis(hj);
+                        d.set_ww_alexa(al);
+                        d.set_wakeword_conflict_msg("".into());
+                    }
+                }
+                Ok((Err(msg), hj, al)) => {
+                    *mlock(&conflict_w) = Some((msg.clone(), std::time::Instant::now()));
+                    if let Some(d) = dash_w.upgrade() {
+                        d.set_ww_hey_jarvis(hj);
+                        d.set_ww_alexa(al);
+                        d.set_wakeword_conflict_msg(msg.into());
+                    }
+                }
+                Err(_) => {}
             }
         });
     }
@@ -10167,6 +10278,30 @@ fn dock_hop(
             dashboard.set_ui_opacity(s.settings.active_opacity.clamp(20, 100) as i32);
             dashboard.set_ui_pill_radius(s.settings.pill_radius.clamp(0, 25) as i32);
             dashboard.set_wakeword_enabled(s.wakeword_active);
+            dashboard.set_ww_hey_jarvis(s.settings.ww_hey_jarvis);
+            dashboard.set_ww_alexa(s.settings.ww_alexa);
+            dashboard.set_agent_wakeword_index(match s.settings.agent_wakeword.as_str() {
+                "hey jarvis" => 1,
+                "alexa" => 2,
+                _ => 0,
+            });
+            if dashboard.get_stt_sleepword().as_str() != s.settings.stt_sleepword {
+                dashboard.set_stt_sleepword(s.settings.stt_sleepword.clone().into());
+            }
+            if dashboard.get_agent_sleepword().as_str() != s.settings.agent_sleepword {
+                dashboard.set_agent_sleepword(s.settings.agent_sleepword.clone().into());
+            }
+            {
+                let mut cn = mlock(&ww_conflict_notice);
+                if let Some((msg, at)) = cn.as_ref() {
+                    if at.elapsed() > std::time::Duration::from_secs(5) {
+                        *cn = None;
+                        dashboard.set_wakeword_conflict_msg("".into());
+                    } else if dashboard.get_wakeword_conflict_msg().as_str() != msg {
+                        dashboard.set_wakeword_conflict_msg(msg.clone().into());
+                    }
+                }
+            }
             dashboard.set_wakeword_sensitivity(s.settings.wakeword_sensitivity.clamp(0, 100) as i32);
             dashboard.set_vad_sensitivity(s.settings.vad_sensitivity.clamp(0, 100) as i32);
             dashboard.set_start_minimized(s.settings.startup_background);
@@ -10479,6 +10614,31 @@ fn dock_hop(
     }
     log_line("event loop exited for real — main exiting");
     Ok(())
+}
+
+#[cfg(test)]
+mod ptt_watchdog_tests {
+    use super::should_watch_ptt_release;
+
+    #[test]
+    fn hold_release_watchdog_remains_active_during_transcription() {
+        assert!(should_watch_ptt_release(0, false, true, false, true, true));
+    }
+
+    #[test]
+    fn toggle_dictation_is_not_treated_as_hold_to_release() {
+        assert!(!should_watch_ptt_release(1, false, true, true, false, true));
+    }
+
+    #[test]
+    fn assistant_ptt_still_uses_release_watchdog_in_toggle_mode() {
+        assert!(should_watch_ptt_release(1, true, true, false, true, true));
+    }
+
+    #[test]
+    fn idle_state_does_not_poll_for_a_hold_release() {
+        assert!(!should_watch_ptt_release(0, false, false, false, false, false));
+    }
 }
 
 // ── Headless pixel probe (tests only): renders PillWidget with the software

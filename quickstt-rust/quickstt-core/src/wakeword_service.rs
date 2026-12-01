@@ -592,7 +592,10 @@ fn process_audio_chunk(
                 "Background wakeword fired: '{}' confidence={:.3} - popping widget",
                 name, confidence
             );
-            let _ = orchestrator_tx.try_send(OrchestratorCommand::WakewordTriggered(confidence));
+            let _ = orchestrator_tx.try_send(OrchestratorCommand::WakewordTriggered {
+                phrase: name,
+                confidence,
+            });
             let _ = orchestrator_tx.try_send(OrchestratorCommand::ShowWidget);
 
             running.store(false, Ordering::Release);

@@ -1193,6 +1193,24 @@ pub fn ctrl_space_down() -> Option<bool> {
     }
 }
 
+/// Physical Ctrl+Alt+Space state for the Agentic assistant hold-mode watchdog.
+pub fn assistant_hotkey_down() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SPACE,
+        };
+        let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0;
+        let alt = GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000 != 0;
+        let space = GetAsyncKeyState(VK_SPACE.0 as i32) as u16 & 0x8000 != 0;
+        Some(ctrl && alt && space)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        x11q::assistant_hotkey_down()
+    }
+}
+
 /// Logical (DIP) scale of the monitor hosting this window.
 pub fn window_scale(window: &slint::Window) -> f32 {
     #[cfg(target_os = "windows")]
@@ -1373,11 +1391,11 @@ pub fn dock_position(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let (sw, sh) = screen_size();
+        let (wl, wt, wr, wb) = work_area();
         match index % 3 {
-            0 => ((sw - w) / 2, sh - h - 10),
-            1 => (sw - w - margin, (sh - h) / 2),
-            _ => (margin, (sh - h) / 2),
+            0 => (wl + ((wr - wl - w) / 2).max(0), (wb - h - 10).max(wt)),
+            1 => (wr - w - margin, wt + ((wb - wt - h) / 2).max(0)),
+            _ => (wl + margin, wt + ((wb - wt - h) / 2).max(0)),
         }
     }
 }
@@ -1735,6 +1753,20 @@ mod x11q {
                     .unwrap_or(false)
             };
             Some((bit(37) || bit(105)) && bit(65))
+        })
+    }
+
+    /// Physical Ctrl+Alt+Space via X keymap bitmask: 64 = Left Alt, 108 = Right Alt.
+    pub fn assistant_hotkey_down() -> Option<bool> {
+        with_conn(|conn, _root| {
+            let km = conn.query_keymap().ok()?.reply().ok()?;
+            let bits: Vec<u8> = km.keys.to_vec();
+            let bit = |code: u32| -> bool {
+                bits.get((code / 8) as usize)
+                    .map(|b| (b >> (code % 8)) & 1 != 0)
+                    .unwrap_or(false)
+            };
+            Some((bit(37) || bit(105)) && (bit(64) || bit(108)) && bit(65))
         })
     }
 

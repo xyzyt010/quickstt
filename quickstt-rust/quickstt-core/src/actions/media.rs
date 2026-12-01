@@ -230,6 +230,38 @@ fn read_firefox_profiles(ini_paths: &[PathBuf]) -> Vec<BrowserProfile> {
 }
 
 /// Discover installed browsers (in preference order: Brave -> Chrome -> Firefox)
+/// together with their configured OS user profiles (30s in-memory cache so hot-path
+/// assistant commands skip filesystem/PATH scans).
+pub fn detect_browsers_cached() -> Vec<DetectedBrowser> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(std::time::Instant, Vec<DetectedBrowser>)>>> =
+        OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((at, list)) = g.as_ref() {
+            if at.elapsed() < std::time::Duration::from_secs(30) {
+                return list.clone();
+            }
+        }
+    }
+    let fresh = detect_browsers_with_profiles();
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((std::time::Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+/// Fast (<0.1ms when cached) check verifying a compatible browser is installed.
+pub fn precheck_media_browser(
+    spoken_browser: Option<&str>,
+    prefs: &MediaPrefs,
+) -> Result<BrowserKind> {
+    let detected = detect_browsers_cached();
+    let (browser, _) = select_browser(&detected, spoken_browser, prefs)?;
+    Ok(browser.kind)
+}
+
+/// Discover installed browsers (in preference order: Brave -> Chrome -> Firefox)
 /// together with their configured OS user profiles.
 pub fn detect_browsers_with_profiles() -> Vec<DetectedBrowser> {
     let mut found = Vec::new();
@@ -745,7 +777,7 @@ pub fn play_media(
     show_options: bool,
     prefs: &MediaPrefs,
 ) -> Result<ActionOutcome> {
-    let detected = detect_browsers_with_profiles();
+    let detected = detect_browsers_cached();
     let (browser, profile) = select_browser(&detected, spoken_browser, prefs)?;
     let platform_lower = platform.trim().to_lowercase();
 
@@ -835,7 +867,7 @@ pub fn open_candidate(
     spoken_browser: Option<&str>,
     prefs: &MediaPrefs,
 ) -> Result<ActionOutcome> {
-    let detected = detect_browsers_with_profiles();
+    let detected = detect_browsers_cached();
     let (browser, profile) = select_browser(&detected, spoken_browser, prefs)?;
     open_url_in_browser(&browser, profile.as_deref(), &candidate.url)?;
     Ok(ActionOutcome::ok(format!(

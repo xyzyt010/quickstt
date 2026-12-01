@@ -285,6 +285,10 @@ export component DashboardWidget inherits Window {
     in property <bool> tts-model-ready: false;
     in property <string> assistant-status: "";
     in property <[AssistantOptionRow]> assistant-options: [];
+    in property <int> agent-wakeword-index: 0;
+    in property <string> stt-sleepword: "";
+    in property <string> agent-sleepword: "";
+    in property <string> wakeword-conflict-msg: "";
 
     // Sidebar: collapsible to icons via the chevron, drag-resizable 150-280px.
     in-out property <bool> sidebar-collapsed: false;
@@ -411,6 +415,9 @@ export component DashboardWidget inherits Window {
     callback download-assistant();
     callback download-tts();
     callback select-assistant-option(int);
+    callback set-agent-wakeword(int);
+    callback set-stt-sleepword(string);
+    callback set-agent-sleepword(string);
     /// Provider group picker (above the Model dropdown). Filtering is a
     /// view over the catalog; the active model is preserved when possible.
     callback set-provider(string);
@@ -1136,7 +1143,7 @@ export component DashboardWidget inherits Window {
                             }
                         }
 
-                        // Group 5: Local AI Voice Assistant & Browser Media (Ctrl+Alt+Space)
+                        // Group 5: Agentic Mode & Browser Media (Ctrl+Alt+Space)
                         Rectangle {
                             background: #0E0E0E;
                             border-radius: 10px;
@@ -1147,9 +1154,9 @@ export component DashboardWidget inherits Window {
                                 padding: 16px;
                                 spacing: 12px;
 
-                                Text { text: "Voice Assistant & Browser Media (Ctrl+Alt+Space)"; font-size: 16px; font-weight: 600; color: #FFFFFF; }
+                                Text { text: "Agentic Mode & Browser Media (Ctrl+Alt+Space)"; font-size: 16px; font-weight: 600; color: #FFFFFF; }
                                 Text {
-                                    text: "Hold Ctrl+Alt+Space to control screen brightness, speaker volume, or play music on YouTube & Spotify (browser priority: Brave → Chrome → Firefox).";
+                                    text: "Use Ctrl+Alt+Space (or a dedicated Agentic voice wakeword) to run Needle 3 controls: screen brightness, speaker volume, or YouTube/Spotify playback via Brave → Chrome → Firefox.";
                                     font-size: 13.5px;
                                     color: #9A9A9A;
                                     wrap: word-wrap;
@@ -1157,16 +1164,45 @@ export component DashboardWidget inherits Window {
 
                                 CheckBox {
                                     height: 40px;
-                                    text: "Enable local Needle 3 voice assistant (Ctrl+Alt+Space)";
+                                    text: "Enable Agentic Mode (Needle 3 AI via Ctrl+Alt+Space / Wakeword)";
                                     checked: root.assistant-enabled;
                                     toggled => { root.set-assistant-enabled(self.checked); }
                                 }
 
                                 CheckBox {
                                     height: 40px;
-                                    text: "Speak assistant replies using Kyutai Pocket TTS (Eve voice)";
+                                    text: "Speak Agentic replies using Kyutai Pocket TTS (Eve voice)";
                                     checked: root.tts-enabled;
                                     toggled => { root.set-tts-enabled(self.checked); }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Agentic Wakeword:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 130px; }
+                                    ChevronDropdown {
+                                        model: ["Off (Ctrl+Alt+Space only)", "Hey Jarvis", "Alexa"];
+                                        current-index: root.agent-wakeword-index;
+                                        selected(v) => { root.set-agent-wakeword(self.current-index); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Agentic Sleepword:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 130px; }
+                                    LineEdit {
+                                        height: 36px;
+                                        text: root.agent-sleepword;
+                                        placeholder-text: "Word or sentence to stop Agentic command & discard trailing speech…";
+                                        edited(t) => { root.set-agent-sleepword(t); }
+                                    }
+                                }
+
+                                if root.wakeword-conflict-msg != "" : Text {
+                                    text: root.wakeword-conflict-msg;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: #FF8A80;
+                                    wrap: word-wrap;
                                 }
 
                                 HorizontalLayout {
@@ -2116,7 +2152,7 @@ export component DashboardWidget inherits Window {
                             }
                         }
 
-                        // Enabled Wakewords List
+                        // Enabled Wakewords List (Transcription + Agentic Exclusivity)
                         Rectangle {
                             background: #0E0E0E;
                             border-radius: 10px;
@@ -2127,24 +2163,84 @@ export component DashboardWidget inherits Window {
                                 padding: 16px;
                                 spacing: 10px;
 
-                                Text { text: "Active Wakewords (community openWakeWord heads)"; font-size: 16px; font-weight: 600; color: #FFFFFF; }
+                                Text { text: "Transcription Voice Wakewords (community openWakeWord heads)"; font-size: 16px; font-weight: 600; color: #FFFFFF; }
 
                                 HorizontalLayout {
                                     spacing: 20px;
                                     CheckBox {
                                         height: 40px;
-                                        text: "\"Hey Jarvis\"";
+                                        text: root.agent-wakeword-index == 1 ? "\"Hey Jarvis\" (Assigned to Agentic)" : "\"Hey Jarvis\"";
                                         checked: root.ww-hey-jarvis;
                                         toggled => { root.toggle-wakeword-phrase("hey jarvis", self.checked); }
                                     }
                                     CheckBox {
                                         height: 40px;
-                                        text: "\"Alexa\"";
+                                        text: root.agent-wakeword-index == 2 ? "\"Alexa\" (Assigned to Agentic)" : "\"Alexa\"";
                                         checked: root.ww-alexa;
                                         toggled => { root.toggle-wakeword-phrase("alexa", self.checked); }
                                     }
                                 }
 
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Agentic Mode Wakeword:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 170px; }
+                                    ChevronDropdown {
+                                        model: ["Off (Ctrl+Alt+Space only)", "Hey Jarvis", "Alexa"];
+                                        current-index: root.agent-wakeword-index;
+                                        selected(v) => { root.set-agent-wakeword(self.current-index); }
+                                    }
+                                }
+
+                                if root.wakeword-conflict-msg != "" : Text {
+                                    text: root.wakeword-conflict-msg;
+                                    font-size: 13.5px;
+                                    font-weight: 600;
+                                    color: #FF8A80;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Custom Sleepwords / Stop Phrases (Transcription + Agentic)
+                        Rectangle {
+                            background: #0E0E0E;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #262626;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+
+                                Text { text: "Custom Sleepwords (Voice Stop & Discard Phrase)"; font-size: 16px; font-weight: 600; color: #FFFFFF; }
+                                Text {
+                                    text: "When the sleepword or sentence is heard, recording stops immediately and the sleepword plus anything after it is discarded.";
+                                    font-size: 13.5px;
+                                    color: #9A9A9A;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Transcription Sleepword:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 170px; }
+                                    LineEdit {
+                                        height: 36px;
+                                        text: root.stt-sleepword;
+                                        placeholder-text: "e.g. stop listening / that is all…";
+                                        edited(t) => { root.set-stt-sleepword(t); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Agentic Sleepword:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 170px; }
+                                    LineEdit {
+                                        height: 36px;
+                                        text: root.agent-sleepword;
+                                        placeholder-text: "e.g. over / execute / done talking…";
+                                        edited(t) => { root.set-agent-sleepword(t); }
+                                    }
+                                }
                             }
                         }
 

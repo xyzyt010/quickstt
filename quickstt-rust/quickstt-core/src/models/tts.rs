@@ -334,43 +334,72 @@ fn run_ort(
 
         let mut c_names: Vec<CString> = Vec::with_capacity(inputs.len());
         let mut ort_inputs: Vec<*mut c_void> = Vec::with_capacity(inputs.len());
-        // Keep shape/data pointers alive during create_tensor + run.
-        let mut keep_f32: Vec<Vec<f32>> = Vec::new();
-        let mut keep_i64: Vec<Vec<i64>> = Vec::new();
-        let mut keep_u8: Vec<Vec<u8>> = Vec::new();
 
+        // Zero-copy tensor wrapping: ORT reads input data synchronously during
+        // `run_fn` and never mutates input tensors, so borrowing `data` directly
+        // eliminates ~1,500 heap clones per synthesis call.
         for (name, td) in inputs {
             c_names.push(CString::new(*name)?);
             let mut val: *mut c_void = std::ptr::null_mut();
             match td {
                 TensorData::F32 { shape, data } => {
-                    let mut buf = data.clone();
-                    let ptr = if buf.is_empty() { dummy_ptr } else { buf.as_mut_ptr() as *mut c_void };
-                    let bytes = buf.len() * std::mem::size_of::<f32>();
-                    let st = create_tensor(ort.mem_info, ptr, bytes, shape.as_ptr(), shape.len(), ORT_TYPE_FLOAT, &mut val);
-                    keep_f32.push(buf);
+                    let ptr = if data.is_empty() {
+                        dummy_ptr
+                    } else {
+                        data.as_ptr() as *mut c_void
+                    };
+                    let bytes = data.len() * std::mem::size_of::<f32>();
+                    let st = create_tensor(
+                        ort.mem_info,
+                        ptr,
+                        bytes,
+                        shape.as_ptr(),
+                        shape.len(),
+                        ORT_TYPE_FLOAT,
+                        &mut val,
+                    );
                     if let Err(e) = ort.check(st) {
                         for p in ort_inputs { rel_val(p); }
                         return Err(e);
                     }
                 }
                 TensorData::I64 { shape, data } => {
-                    let mut buf = data.clone();
-                    let ptr = if buf.is_empty() { dummy_ptr } else { buf.as_mut_ptr() as *mut c_void };
-                    let bytes = buf.len() * std::mem::size_of::<i64>();
-                    let st = create_tensor(ort.mem_info, ptr, bytes, shape.as_ptr(), shape.len(), ORT_TYPE_INT64, &mut val);
-                    keep_i64.push(buf);
+                    let ptr = if data.is_empty() {
+                        dummy_ptr
+                    } else {
+                        data.as_ptr() as *mut c_void
+                    };
+                    let bytes = data.len() * std::mem::size_of::<i64>();
+                    let st = create_tensor(
+                        ort.mem_info,
+                        ptr,
+                        bytes,
+                        shape.as_ptr(),
+                        shape.len(),
+                        ORT_TYPE_INT64,
+                        &mut val,
+                    );
                     if let Err(e) = ort.check(st) {
                         for p in ort_inputs { rel_val(p); }
                         return Err(e);
                     }
                 }
                 TensorData::Bool { shape, data } => {
-                    let mut buf = data.clone();
-                    let ptr = if buf.is_empty() { dummy_ptr } else { buf.as_mut_ptr() as *mut c_void };
-                    let bytes = buf.len();
-                    let st = create_tensor(ort.mem_info, ptr, bytes, shape.as_ptr(), shape.len(), ORT_TYPE_BOOL, &mut val);
-                    keep_u8.push(buf);
+                    let ptr = if data.is_empty() {
+                        dummy_ptr
+                    } else {
+                        data.as_ptr() as *mut c_void
+                    };
+                    let bytes = data.len();
+                    let st = create_tensor(
+                        ort.mem_info,
+                        ptr,
+                        bytes,
+                        shape.as_ptr(),
+                        shape.len(),
+                        ORT_TYPE_BOOL,
+                        &mut val,
+                    );
                     if let Err(e) = ort.check(st) {
                         for p in ort_inputs { rel_val(p); }
                         return Err(e);
@@ -398,9 +427,6 @@ fn run_ort(
         for p in ort_inputs {
             rel_val(p);
         }
-        drop(keep_f32);
-        drop(keep_i64);
-        drop(keep_u8);
 
         if let Err(e) = ort.check(st) {
             for p in ort_outputs {
@@ -666,7 +692,7 @@ impl PocketTtsRuntime {
             .context("ONNX Runtime shared library not found.")?;
 
         let ort = OrtBindings::load(&ort_path)?;
-        let threads = num_cpus().min(4) as i32;
+        let threads = num_cpus().clamp(2, 6) as i32;
 
         let t0 = std::time::Instant::now();
         let text_cond = ort.create_session(&model_dir.join("text_conditioner.onnx"), threads)?;
@@ -1110,6 +1136,18 @@ impl TtsEngine {
                 info!("Pocket TTS (Eve) unloaded");
             }
         }
+    }
+
+    /// Pre-load Pocket TTS ONNX sessions + Eve voice state so first reply is instant.
+    pub fn ensure_loaded(&self) -> Result<()> {
+        let mut g = self
+            .runtime
+            .lock()
+            .map_err(|_| anyhow::anyhow!("TTS lock poisoned"))?;
+        if g.is_none() {
+            *g = Some(PocketTtsRuntime::load()?);
+        }
+        Ok(())
     }
 
     /// Synthesize text into 24 kHz mono f32 PCM samples using Kyutai Pocket TTS (Eve).

@@ -292,7 +292,7 @@ impl AssistantEngine {
             anyhow::bail!("cactus_load failed with code {}", rc);
         }
 
-        let threads = (num_cpus() / 2).clamp(2, 8) as i32;
+        let threads = num_cpus().clamp(4, 8) as i32;
         unsafe { set_threads_fn(threads) };
 
         let sys = CString::new(SYSTEM_PROMPT)?;
@@ -359,7 +359,7 @@ impl AssistantEngine {
                 input.as_ptr(),
                 std::ptr::null(),
                 0,
-                256,
+                128,
                 out_buf.as_mut_ptr() as *mut c_char,
                 out_buf.len() as i32,
             )

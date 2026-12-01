@@ -111,8 +111,14 @@ pub struct AppState {
     /// ("keeps trying to turn transcription back on").
     pub trigger_cooldown_until: Option<std::time::Instant>,
     /// True while the current capture/transcribe turn belongs to the AI
-    /// voice assistant (`Ctrl+Alt+Space`) rather than normal dictation.
+    /// voice assistant (`Ctrl+Alt+Space` or Agentic wakeword) rather than dictation.
     pub assistant_mode_active: bool,
+    /// True while `AudioControlCommand::Close` is still flushing pending WAV audio.
+    /// Prevents the UI poll timer from prematurely assuming a session is settled.
+    pub closing_audio: Arc<std::sync::atomic::AtomicBool>,
+    /// True once a configured sleepword was matched in the current session,
+    /// discarding any trailing text chunks from the same shutting-down turn.
+    pub sleepword_triggered: bool,
     /// True while Needle 3 / media search / OS action is executing.
     pub assistant_busy: bool,
     /// Last user-visible assistant reply or action status.
@@ -171,6 +177,8 @@ impl AppState {
             recommend_cleanup_note: String::new(),
             trigger_cooldown_until: None,
             assistant_mode_active: false,
+            closing_audio: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sleepword_triggered: false,
             assistant_busy: false,
             assistant_status: String::new(),
             assistant_last_reply: String::new(),
@@ -201,7 +209,7 @@ pub enum OrchestratorCommand {
     /// dead helper). Unstick the turn so the widget never sits in
     /// "Transcribing…" forever; the next turn respawns the engine session.
     AbortTranscribe,
-    WakewordTriggered(f32),
+    WakewordTriggered { phrase: String, confidence: f32 },
     /// A clap transient fired with action=Start. Carries the sound kind
     /// ("clap") for logging. Gated on `transient_action == 0`.
     TransientStart(String),
@@ -750,6 +758,8 @@ fn close_audio(
     ctrl.segmenter = None;
     if let Ok(mut s) = state.lock() {
         s.mic_open = false;
+        s.closing_audio
+            .store(false, std::sync::atomic::Ordering::Release);
     }
     info!("Foreground audio capture closed");
 }
@@ -956,11 +966,89 @@ fn process_audio_chunk(
     }
 }
 
-/// Shared TextRecognized/UtteranceTranscribed body: ghost-run loop breaker +
-/// transcript buffer + landing mode. Returns true when the turn was fully
-/// consumed (3rd+ consecutive identical ghost) and the caller must `continue`
-/// the command loop without further handling.
-fn apply_recognized_text(s: &mut AppState, text: String) -> bool {
+/// Case-insensitive, word-boundary sleepword detection.
+/// Returns `(kept_prefix, true)` when `sleepword` appears in `text`,
+/// truncating everything from the start of the first sleepword occurrence onward.
+pub fn apply_sleepword_truncation(text: &str, sleepword: &str) -> (String, bool) {
+    let needle_words: Vec<String> = sleepword
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    if needle_words.is_empty() {
+        return (text.to_string(), false);
+    }
+
+    // Collect `(byte_start, lowercase_word)` tokens from `text`.
+    let mut tokens: Vec<(usize, String)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if cur_start.is_none() {
+                cur_start = Some(idx);
+            }
+        } else if let Some(s) = cur_start.take() {
+            tokens.push((s, text[s..idx].to_lowercase()));
+        }
+    }
+    if let Some(s) = cur_start.take() {
+        tokens.push((s, text[s..].to_lowercase()));
+    }
+
+    if tokens.len() < needle_words.len() {
+        return (text.to_string(), false);
+    }
+
+    for i in 0..=tokens.len() - needle_words.len() {
+        if tokens[i..i + needle_words.len()]
+            .iter()
+            .zip(needle_words.iter())
+            .all(|((_, tw), nw)| tw == nw)
+        {
+            let cut_byte = tokens[i].0;
+            let kept = text[..cut_byte]
+                .trim_end_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-')
+                })
+                .trim()
+                .to_string();
+            return (kept, true);
+        }
+    }
+
+    (text.to_string(), false)
+}
+
+/// Shared TextRecognized/UtteranceTranscribed body: sleepword truncation,
+/// ghost-run loop breaker + transcript buffer + landing mode.
+/// Returns `(consumed, sleepword_hit)`.
+fn apply_recognized_text(s: &mut AppState, text: String) -> (bool, bool) {
+    if s.sleepword_triggered {
+        if s.pending_transcribes > 0 {
+            s.mode = AppMode::Transcribing;
+            s.status_message = "Transcribing…".into();
+        } else {
+            s.mode = AppMode::Idle;
+            s.status_message = "Ready".into();
+        }
+        return (true, false);
+    }
+
+    let active_sleepword = if s.assistant_mode_active {
+        s.settings.agent_sleepword.clone()
+    } else {
+        s.settings.stt_sleepword.clone()
+    };
+    let (text, sleepword_hit) = apply_sleepword_truncation(&text, &active_sleepword);
+    if sleepword_hit {
+        s.sleepword_triggered = true;
+        info!(
+            "Sleepword matched (assistant={}) -> stopping session cleanly (kept {} chars)",
+            s.assistant_mode_active,
+            text.len()
+        );
+    }
+
     // Ghost-run loop breaker: the same singleton ("you", "yeah", ...)
     // coming back turn after turn is the engine hallucinating on
     // background, never dictation. First occurrence still flows to the UI
@@ -982,7 +1070,7 @@ fn apply_recognized_text(s: &mut AppState, text: String) -> bool {
                     "ghost run {:?} x{} dropped (loop breaker)",
                     norm, s.ghost_run
                 );
-                if s.mic_open {
+                if s.mic_open && !sleepword_hit {
                     s.mode = AppMode::Recording;
                     s.status_message = "Listening...".into();
                 } else if s.pending_transcribes > 0 {
@@ -992,7 +1080,7 @@ fn apply_recognized_text(s: &mut AppState, text: String) -> bool {
                     s.mode = AppMode::WakewordListening;
                     s.status_message = "Listening...".into();
                 }
-                return true;
+                return (true, sleepword_hit);
             }
         } else if !norm.is_empty() {
             s.last_ghost_text.clear();
@@ -1007,9 +1095,13 @@ fn apply_recognized_text(s: &mut AppState, text: String) -> bool {
         s.partial_result.clear();
         info!("Recognized: {}", text.trim());
     }
-    if s.mic_open {
+    if s.mic_open && !sleepword_hit {
         s.mode = AppMode::Recording;
-        s.status_message = "Listening...".into();
+        s.status_message = if s.assistant_mode_active {
+            "Agentic listening…".into()
+        } else {
+            "Listening...".into()
+        };
     } else if s.pending_transcribes > 0 {
         s.mode = AppMode::Transcribing;
         s.status_message = "Transcribing…".into();
@@ -1017,7 +1109,7 @@ fn apply_recognized_text(s: &mut AppState, text: String) -> bool {
         s.mode = AppMode::WakewordListening;
         s.status_message = "Listening...".into();
     }
-    false
+    (false, sleepword_hit)
 }
 
 impl AppOrchestrator {
@@ -1218,15 +1310,31 @@ impl AppOrchestrator {
             }
         }
 
-        let (want_disfluency, cleanup_engine) = (
+        let (want_disfluency, cleanup_engine, want_assistant, want_tts) = (
             app_state.settings.clean_disfluencies,
             app_state.settings.disfluency_engine,
+            app_state.settings.assistant_enabled,
+            app_state.settings.tts_enabled,
         );
         let state = Arc::new(Mutex::new(app_state));
         if want_disfluency
             && !crate::models::disfluency::files_present(cleanup_engine)
         {
             crate::models::disfluency::ensure_download(Arc::clone(&state), cleanup_engine);
+        }
+        if want_assistant {
+            std::thread::Builder::new()
+                .name("assistant-warmup".to_string())
+                .spawn(move || {
+                    let _ = crate::actions::media::detect_browsers_cached();
+                    if crate::models::assistant::AssistantEngine::assets_present() {
+                        let _ = crate::models::assistant::AssistantEngine::global().ensure_loaded();
+                    }
+                    if want_tts && crate::models::tts::TtsEngine::assets_present() {
+                        let _ = crate::models::tts::TtsEngine::global().ensure_loaded();
+                    }
+                })
+                .ok();
         }
         let (tx_cmd, rx_cmd) = mpsc::channel(256);
 
@@ -1295,6 +1403,9 @@ impl AppOrchestrator {
                         s.model_offloaded = false;
                         s.session_saw_speech = false;
                         s.assistant_mode_active = false;
+                        s.sleepword_triggered = false;
+                        s.closing_audio
+                            .store(false, std::sync::atomic::Ordering::Release);
                         info!("Mode → Recording");
                     }
                     #[cfg(feature = "audio-capture")]
@@ -1309,11 +1420,14 @@ impl AppOrchestrator {
                     {
                         let mut s = state.lock().unwrap();
                         s.mode = AppMode::Recording;
-                        s.status_message = "Assistant listening…".into();
+                        s.status_message = "Agentic listening…".into();
                         s.model_offloaded = false;
                         s.session_saw_speech = false;
                         s.assistant_mode_active = true;
-                        info!("Mode → Recording (Assistant)");
+                        s.sleepword_triggered = false;
+                        s.closing_audio
+                            .store(false, std::sync::atomic::Ordering::Release);
+                        info!("Mode → Recording (Agentic Assistant)");
                     }
                     #[cfg(feature = "audio-capture")]
                     {
@@ -1326,10 +1440,14 @@ impl AppOrchestrator {
                 OrchestratorCommand::StopListening => {
                     #[cfg(feature = "audio-capture")]
                     {
+                        if let Ok(s) = state.lock() {
+                            s.closing_audio
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
                         let _ = audio_control_tx.send(AudioControlCommand::Close);
                     }
                     let mut s = state.lock().unwrap();
-                    if s.pending_transcribes > 0 {
+                    if s.pending_transcribes > 0 || s.closing_audio.load(std::sync::atomic::Ordering::Acquire) {
                         s.mode = AppMode::Transcribing;
                         s.status_message = "Transcribing…".into();
                     } else {
@@ -1346,8 +1464,26 @@ impl AppOrchestrator {
                     s.audio_level = level;
                 }
                 OrchestratorCommand::TextRecognized(text) => {
-                    let mut s = state.lock().unwrap();
-                    if apply_recognized_text(&mut s, text) {
+                    let (consumed, sleepword_hit) = {
+                        let mut s = state.lock().unwrap();
+                        apply_recognized_text(&mut s, text)
+                    };
+                    if sleepword_hit {
+                        #[cfg(feature = "audio-capture")]
+                        {
+                            if let Ok(mut s) = state.lock() {
+                                s.closing_audio
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                                s.mic_open = false;
+                                s.trigger_cooldown_until = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(1500),
+                                );
+                            }
+                            let _ = audio_control_tx.send(AudioControlCommand::Close);
+                        }
+                    }
+                    if consumed {
                         continue;
                     }
                 }
@@ -1370,21 +1506,47 @@ impl AppOrchestrator {
                             crate::models::disfluency::ensure_download(Arc::clone(&state), engine);
                         }
                     }
-                    let norm = text.trim().to_lowercase();
+                    let (consumed, sleepword_hit, kept_for_hist) = {
+                        let mut s = state.lock().unwrap();
+                        s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
+                        let active_sw = if s.assistant_mode_active {
+                            s.settings.agent_sleepword.clone()
+                        } else {
+                            s.settings.stt_sleepword.clone()
+                        };
+                        let (kept, _) = apply_sleepword_truncation(&text, &active_sw);
+                        let (c, hit) = apply_recognized_text(&mut s, text);
+                        (c, hit, kept)
+                    };
+                    if sleepword_hit {
+                        #[cfg(feature = "audio-capture")]
+                        {
+                            if let Ok(mut s) = state.lock() {
+                                s.closing_audio
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                                s.mic_open = false;
+                                s.trigger_cooldown_until = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(1500),
+                                );
+                            }
+                            let _ = audio_control_tx.send(AudioControlCommand::Close);
+                        }
+                    }
+                    if consumed {
+                        continue;
+                    }
+                    let norm = kept_for_hist.trim().to_lowercase();
                     #[cfg(feature = "audio-capture")]
                     let is_ghost = !norm.is_empty() && is_ghost_singleton(&norm);
                     #[cfg(not(feature = "audio-capture"))]
                     let is_ghost = false;
-                    let mut s = state.lock().unwrap();
-                    s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
-                    if apply_recognized_text(&mut s, text.clone()) {
-                        continue;
-                    }
                     if !norm.is_empty() {
+                        let mut s = state.lock().unwrap();
                         if !is_ghost && s.settings.history_enabled {
                             if crate::history::push_turn(
                                 &mut s.history,
-                                text.trim().to_string(),
+                                kept_for_hist.trim().to_string(),
                                 Some(&wav_path),
                             ) {
                                 s.history_seq += 1;
@@ -1395,21 +1557,65 @@ impl AppOrchestrator {
                                     .unwrap_or(0);
                             }
                         } else {
-                            // Backup OFF or ghost singleton: this turn has no
-                            // row of its own. Clearing the stamp keeps the
-                            // post-cleanup text swap (UI loop) from rewriting
-                            // the newest OLDER row with unrelated text.
                             s.history_push_ms = 0;
                         }
                     }
                 }
                 OrchestratorCommand::PartialText(text) => {
-                    let mut s = state.lock().unwrap();
-                    s.partial_result = text;
+                    let sleepword_hit = {
+                        let mut s = state.lock().unwrap();
+                        if s.sleepword_triggered {
+                            continue;
+                        }
+                        let active_sw = if s.assistant_mode_active {
+                            s.settings.agent_sleepword.clone()
+                        } else {
+                            s.settings.stt_sleepword.clone()
+                        };
+                        let (kept, hit) = apply_sleepword_truncation(&text, &active_sw);
+                        if hit {
+                            s.sleepword_triggered = true;
+                            if !kept.is_empty() {
+                                if !s.transcript_buffer.is_empty() {
+                                    s.transcript_buffer.push('\n');
+                                }
+                                s.transcript_buffer.push_str(kept.trim());
+                            }
+                            s.partial_result.clear();
+                            s.mic_open = false;
+                            s.trigger_cooldown_until = Some(
+                                std::time::Instant::now()
+                                    + std::time::Duration::from_millis(1500),
+                            );
+                            if s.pending_transcribes > 0 {
+                                s.mode = AppMode::Transcribing;
+                                s.status_message = "Transcribing…".into();
+                            } else {
+                                s.mode = AppMode::Idle;
+                                s.status_message = "Ready".into();
+                            }
+                            true
+                        } else {
+                            s.partial_result = text;
+                            false
+                        }
+                    };
+                    if sleepword_hit {
+                        #[cfg(feature = "audio-capture")]
+                        {
+                            if let Ok(s) = state.lock() {
+                                s.closing_audio
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            let _ = audio_control_tx.send(AudioControlCommand::Close);
+                        }
+                    }
                 }
                 OrchestratorCommand::AbortTranscribe => {
                     let mut s = state.lock().unwrap();
                     s.pending_transcribes = 0;
+                    s.closing_audio
+                        .store(false, std::sync::atomic::Ordering::Release);
                     if s.mode == AppMode::Transcribing {
                         s.mode = AppMode::Idle;
                         s.status_message = "Ready".into();
@@ -1417,24 +1623,43 @@ impl AppOrchestrator {
                         warn!("Transcribe aborted by watchdog (engine hung)");
                     }
                 }
-                OrchestratorCommand::WakewordTriggered(confidence) => {
-                    // Explicit-consent gate: background detection only triggers when
-                    // enabled by user.
-                    let allowed = {
+                OrchestratorCommand::WakewordTriggered { phrase, confidence } => {
+                    let norm_phrase = Settings::normalize_wakeword_phrase(&phrase);
+                    let route_agentic = {
                         let s = state.lock().unwrap();
                         let sens = s.settings.wakeword_sensitivity.clamp(0, 100) as f32;
-                        // Sensitivity slider (0-100): 50 -> 0.27 floor, 100 -> 0.15 floor, 0 -> 0.40 floor.
                         let floor = (0.40 - (sens / 100.0) * 0.25).clamp(0.15, 0.50);
-                        (s.wakeword_active || (!s.settings.wake_word_mode.eq_ignore_ascii_case("Off") && !s.settings.wake_word_mode.trim().is_empty()))
-                            && confidence >= floor
+                        if confidence < floor {
+                            None
+                        } else {
+                            let agent_ww = Settings::normalize_wakeword_phrase(&s.settings.agent_wakeword);
+                            if s.settings.assistant_enabled
+                                && !agent_ww.is_empty()
+                                && !norm_phrase.is_empty()
+                                && agent_ww == norm_phrase
+                            {
+                                Some(true)
+                            } else {
+                                let stt_armed = s.wakeword_active
+                                    || (!s.settings.wake_word_mode.eq_ignore_ascii_case("Off")
+                                        && !s.settings.wake_word_mode.trim().is_empty());
+                                let phrase_ok = norm_phrase.is_empty()
+                                    || s.settings.is_stt_wakeword_enabled(&norm_phrase);
+                                if stt_armed && phrase_ok {
+                                    Some(false)
+                                } else {
+                                    None
+                                }
+                            }
+                        }
                     };
-                    if !allowed {
+                    let Some(is_agentic) = route_agentic else {
                         info!(
-                            "Wakeword trigger ignored — background wake not enabled or confidence too low (confidence {:.3})",
-                            confidence
+                            "Wakeword trigger ignored — phrase '{}' not armed for STT/Agentic or confidence {:.3} too low",
+                            phrase, confidence
                         );
                         continue;
-                    }
+                    };
                     {
                         let s = state.lock().unwrap();
                         if s
@@ -1455,10 +1680,21 @@ impl AppOrchestrator {
                     }
                     let mut s = state.lock().unwrap();
                     s.wakeword_confidence = confidence;
+                    s.assistant_mode_active = is_agentic;
+                    s.sleepword_triggered = false;
+                    s.closing_audio
+                        .store(false, std::sync::atomic::Ordering::Release);
                     s.mode = AppMode::Recording;
-                    s.status_message = "Listening...".into();
+                    s.status_message = if is_agentic {
+                        "Agentic listening…".into()
+                    } else {
+                        "Listening...".into()
+                    };
                     s.widget_visible = true;
-                    info!("Wakeword triggered with confidence {:.3} -> Mode::Recording (VAD auto-finalize)", confidence);
+                    info!(
+                        "Wakeword '{}' triggered (confidence {:.3}, agentic={}) -> Mode::Recording",
+                        phrase, confidence, is_agentic
+                    );
                 }
                 OrchestratorCommand::TransientStart(kind) => {
                     // Clap gate: fires only when the clap action is Start.
@@ -1504,6 +1740,10 @@ impl AppOrchestrator {
                     }
                     let mut s = state.lock().unwrap();
                     s.wakeword_confidence = 1.0;
+                    s.assistant_mode_active = false;
+                    s.sleepword_triggered = false;
+                    s.closing_audio
+                        .store(false, std::sync::atomic::Ordering::Release);
                     s.mode = AppMode::Recording;
                     s.status_message = "Listening...".into();
                     s.widget_visible = true;
@@ -1811,6 +2051,46 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str) {
         }
     };
 
+    // Fast parallel path: as soon as Needle 3 identifies PlayMedia (without explicit
+    // "show options"), check cached browser availability (<0.1ms). If installed (e.g.
+    // Brave/Chrome/Firefox), announce playback immediately via Eve TTS in parallel
+    // while searching YouTube/Spotify and launching the browser tab.
+    let mut pre_spoke = false;
+    if let AssistantAction::PlayMedia {
+        query,
+        platform,
+        browser,
+        show_options: false,
+    } = &action
+    {
+        if crate::actions::media::precheck_media_browser(browser.as_deref(), &prefs).is_ok() {
+            let eff_plat = if platform.trim().is_empty() {
+                default_platform.as_str()
+            } else {
+                platform.as_str()
+            };
+            let plat_label = if eff_plat.eq_ignore_ascii_case("spotify") {
+                "Spotify"
+            } else {
+                "YouTube"
+            };
+            let q_clean = query.trim();
+            if !q_clean.is_empty() {
+                let pre_reply = format!("Playing {} on {}.", q_clean, plat_label);
+                {
+                    let mut s = state.lock().unwrap();
+                    s.assistant_status = pre_reply.clone();
+                    s.assistant_last_reply = pre_reply.clone();
+                    s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+                }
+                if tts_enabled {
+                    TtsEngine::global().speak(&pre_reply);
+                    pre_spoke = true;
+                }
+            }
+        }
+    }
+
     let outcome = execute_action(&action, &prefs, &default_platform, &cached_options);
     let clear_options = matches!(
         action,
@@ -1824,8 +2104,10 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str) {
         let mut s = state.lock().unwrap();
         s.assistant_busy = false;
         s.assistant_status = outcome.status_text.clone();
-        s.assistant_last_reply = outcome.spoken_reply.clone();
-        s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+        if !pre_spoke || outcome.device_unreachable {
+            s.assistant_last_reply = outcome.spoken_reply.clone();
+            s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+        }
         if clear_options {
             s.assistant_options.clear();
         } else if !outcome.options.is_empty() {
@@ -1834,7 +2116,10 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str) {
     }
 
     info!("Assistant reply: {}", outcome.spoken_reply);
-    if tts_enabled && !outcome.spoken_reply.trim().is_empty() {
+    if tts_enabled
+        && (!pre_spoke || outcome.device_unreachable)
+        && !outcome.spoken_reply.trim().is_empty()
+    {
         TtsEngine::global().speak(&outcome.spoken_reply);
     }
 }
@@ -2066,5 +2351,44 @@ mod ghost_tests {
         for real in ["you are here", "hello world", "yes please go", "ok"] {
             assert!(!is_ghost_singleton(real), "{real:?} must NOT be a ghost");
         }
+    }
+}
+
+#[cfg(test)]
+mod sleepword_tests {
+    use super::apply_sleepword_truncation;
+
+    #[test]
+    fn sleepword_single_word_cuts_and_discards_rest() {
+        let (kept, hit) = apply_sleepword_truncation(
+            "Play Hello by Adele, over. Ignore everything after this",
+            "over",
+        );
+        assert!(hit);
+        assert_eq!(kept, "Play Hello by Adele");
+    }
+
+    #[test]
+    fn sleepword_respects_word_boundaries() {
+        let (kept, hit) = apply_sleepword_truncation("Discover new songs on youtube", "over");
+        assert!(!hit);
+        assert_eq!(kept, "Discover new songs on youtube");
+    }
+
+    #[test]
+    fn sleepword_sentence_matches_case_and_punctuation_insensitively() {
+        let (kept, hit) = apply_sleepword_truncation(
+            "Meet me at 5 pm, STOP LISTENING please discard the rest",
+            "stop listening",
+        );
+        assert!(hit);
+        assert_eq!(kept, "Meet me at 5 pm");
+    }
+
+    #[test]
+    fn sleepword_at_start_produces_empty_output() {
+        let (kept, hit) = apply_sleepword_truncation("over and out", "over");
+        assert!(hit);
+        assert!(kept.is_empty());
     }
 }
