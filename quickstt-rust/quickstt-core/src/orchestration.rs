@@ -110,6 +110,19 @@ pub struct AppState {
     /// sound cannot instantly reopen the session the user just closed
     /// ("keeps trying to turn transcription back on").
     pub trigger_cooldown_until: Option<std::time::Instant>,
+    /// True while the current capture/transcribe turn belongs to the AI
+    /// voice assistant (`Ctrl+Alt+Space`) rather than normal dictation.
+    pub assistant_mode_active: bool,
+    /// True while Needle 3 / media search / OS action is executing.
+    pub assistant_busy: bool,
+    /// Last user-visible assistant reply or action status.
+    pub assistant_status: String,
+    /// Last spoken assistant reply text.
+    pub assistant_last_reply: String,
+    /// Cached media candidates for multi-turn selection ("option 2", UI click).
+    pub assistant_options: Vec<crate::actions::MediaCandidate>,
+    /// Bumped each time a new assistant reply lands so the UI shows a brief pill alert.
+    pub assistant_reply_seq: u64,
 }
 
 impl AppState {
@@ -157,6 +170,12 @@ impl AppState {
             connect_for: String::new(),
             recommend_cleanup_note: String::new(),
             trigger_cooldown_until: None,
+            assistant_mode_active: false,
+            assistant_busy: false,
+            assistant_status: String::new(),
+            assistant_last_reply: String::new(),
+            assistant_options: Vec::new(),
+            assistant_reply_seq: 0,
         }
     }
 }
@@ -164,6 +183,8 @@ impl AppState {
 #[derive(Debug)]
 pub enum OrchestratorCommand {
     StartListening,
+    /// Start PTT/recording in Voice Assistant mode (`Ctrl+Alt+Space`).
+    StartAssistantListening,
     StopListening,
     AudioChunk(Vec<i16>),
     AudioLevel(u8),
@@ -204,6 +225,14 @@ pub enum OrchestratorCommand {
     EnableBackgroundWakeword,
     /// Disable background wakeword detection.
     DisableBackgroundWakeword,
+    /// Execute a spoken voice command via Needle 3 + OS controls + Pocket TTS.
+    AssistantQuery(String),
+    /// Open candidate #N (1-based) from `assistant_options`.
+    AssistantSelectOption(usize),
+    /// Download Needle 3 + Cactus runtime assets in the background.
+    DownloadAssistant,
+    /// Download Kyutai Pocket TTS (Eve voice) + ONNX runtime in the background.
+    DownloadTts,
 }
 
 pub struct AppOrchestrator {
@@ -1265,7 +1294,26 @@ impl AppOrchestrator {
                         s.status_message = "Listening...".into();
                         s.model_offloaded = false;
                         s.session_saw_speech = false;
+                        s.assistant_mode_active = false;
                         info!("Mode → Recording");
+                    }
+                    #[cfg(feature = "audio-capture")]
+                    {
+                        let _ = audio_control_tx.send(AudioControlCommand::Open {
+                            audio_tx: audio_tx.clone(),
+                            ptt_mode: true,
+                        });
+                    }
+                }
+                OrchestratorCommand::StartAssistantListening => {
+                    {
+                        let mut s = state.lock().unwrap();
+                        s.mode = AppMode::Recording;
+                        s.status_message = "Assistant listening…".into();
+                        s.model_offloaded = false;
+                        s.session_saw_speech = false;
+                        s.assistant_mode_active = true;
+                        info!("Mode → Recording (Assistant)");
                     }
                     #[cfg(feature = "audio-capture")]
                     {
@@ -1697,9 +1745,230 @@ impl AppOrchestrator {
                 OrchestratorCommand::AudioChunk(_) | OrchestratorCommand::TranscribeChunk(_) => {
                     // Handled by the audio control thread, not here.
                 }
+                OrchestratorCommand::AssistantQuery(query_text) => {
+                    let st = Arc::clone(&state);
+                    std::thread::Builder::new()
+                        .name("assistant-worker".to_string())
+                        .spawn(move || {
+                            run_assistant_query_worker(&st, &query_text);
+                        })
+                        .ok();
+                }
+                OrchestratorCommand::AssistantSelectOption(choice_num) => {
+                    let st = Arc::clone(&state);
+                    std::thread::Builder::new()
+                        .name("assistant-select".to_string())
+                        .spawn(move || {
+                            run_assistant_select_worker(&st, choice_num);
+                        })
+                        .ok();
+                }
+                OrchestratorCommand::DownloadAssistant => {
+                    spawn_assistant_download(Arc::clone(&state));
+                }
+                OrchestratorCommand::DownloadTts => {
+                    spawn_tts_download(Arc::clone(&state));
+                }
             }
         }
     }
+}
+
+fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str) {
+    use crate::models::assistant::{execute_action, AssistantAction, AssistantEngine, ControlIntent};
+    use crate::models::tts::TtsEngine;
+
+    let (prefs, default_platform, tts_enabled, cached_options) = {
+        let mut s = state.lock().unwrap();
+        s.assistant_busy = true;
+        s.assistant_status = format!("Running: {}", query_text.trim());
+        (
+            s.settings.media_prefs(),
+            s.settings.default_media_platform.clone(),
+            s.settings.tts_enabled,
+            s.assistant_options.clone(),
+        )
+    };
+
+    if !AssistantEngine::assets_present() {
+        if let Ok(mut s) = state.lock() {
+            s.assistant_status = "Downloading Needle 3 model…".into();
+        }
+        if let Err(e) = AssistantEngine::download_assets(|msg, pct| {
+            if let Ok(mut s) = state.lock() {
+                s.assistant_status = format!("{} ({}%)", msg, pct);
+            }
+        }) {
+            warn!("Needle 3 auto-download failed: {}", e);
+        }
+    }
+
+    let action = match AssistantEngine::global().process_command(query_text) {
+        Ok(a) => a,
+        Err(e) => {
+            warn!("Needle 3 inference error ({e}), using deterministic fallback");
+            crate::models::assistant::parse_needle_response(query_text, r#"{"function_calls":[]}"#)
+        }
+    };
+
+    let outcome = execute_action(&action, &prefs, &default_platform, &cached_options);
+    let clear_options = matches!(
+        action,
+        AssistantAction::SelectOption { .. }
+            | AssistantAction::Control {
+                intent: ControlIntent::Done | ControlIntent::Cancel
+            }
+    );
+
+    {
+        let mut s = state.lock().unwrap();
+        s.assistant_busy = false;
+        s.assistant_status = outcome.status_text.clone();
+        s.assistant_last_reply = outcome.spoken_reply.clone();
+        s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+        if clear_options {
+            s.assistant_options.clear();
+        } else if !outcome.options.is_empty() {
+            s.assistant_options = outcome.options.clone();
+        }
+    }
+
+    info!("Assistant reply: {}", outcome.spoken_reply);
+    if tts_enabled && !outcome.spoken_reply.trim().is_empty() {
+        TtsEngine::global().speak(&outcome.spoken_reply);
+    }
+}
+
+fn run_assistant_select_worker(state: &Arc<Mutex<AppState>>, choice_num: usize) {
+    use crate::models::assistant::{execute_action, AssistantAction};
+    use crate::models::tts::TtsEngine;
+
+    let (prefs, default_platform, tts_enabled, cached_options) = {
+        let mut s = state.lock().unwrap();
+        s.assistant_busy = true;
+        (
+            s.settings.media_prefs(),
+            s.settings.default_media_platform.clone(),
+            s.settings.tts_enabled,
+            s.assistant_options.clone(),
+        )
+    };
+
+    let action = AssistantAction::SelectOption {
+        number: choice_num.max(1),
+    };
+    let outcome = execute_action(&action, &prefs, &default_platform, &cached_options);
+
+    {
+        let mut s = state.lock().unwrap();
+        s.assistant_busy = false;
+        s.assistant_status = outcome.status_text.clone();
+        s.assistant_last_reply = outcome.spoken_reply.clone();
+        s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+        if !outcome.device_unreachable {
+            s.assistant_options.clear();
+        }
+    }
+
+    if tts_enabled && !outcome.spoken_reply.trim().is_empty() {
+        TtsEngine::global().speak(&outcome.spoken_reply);
+    }
+}
+
+fn spawn_assistant_download(state: Arc<Mutex<AppState>>) {
+    use crate::models::assistant::AssistantEngine;
+    if AssistantEngine::assets_present() {
+        if let Ok(mut s) = state.lock() {
+            s.assistant_status = "Needle 3 AI ready".into();
+        }
+        return;
+    }
+    let busy = state.lock().map(|s| s.is_downloading).unwrap_or(false);
+    if busy {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("dl-needle3".to_string())
+        .spawn(move || {
+            if let Ok(mut s) = state.lock() {
+                s.is_downloading = true;
+                s.download_name = "Needle 3 AI".into();
+                s.download_progress = 0;
+                s.download_status = "Starting Needle 3 download…".into();
+                s.assistant_status = s.download_status.clone();
+            }
+            let st_cb = Arc::clone(&state);
+            let res = AssistantEngine::download_assets(move |msg, pct| {
+                if let Ok(mut s) = st_cb.lock() {
+                    s.download_progress = pct;
+                    s.download_status = msg.to_string();
+                    s.assistant_status = msg.to_string();
+                }
+            });
+            if let Ok(mut s) = state.lock() {
+                s.is_downloading = false;
+                match res {
+                    Ok(()) => {
+                        s.download_progress = 100;
+                        s.download_status = "Needle 3 AI ready".into();
+                        s.assistant_status = "Needle 3 AI ready".into();
+                    }
+                    Err(e) => {
+                        s.download_status = format!("Needle 3 download failed: {e}");
+                        s.assistant_status = s.download_status.clone();
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+fn spawn_tts_download(state: Arc<Mutex<AppState>>) {
+    use crate::models::tts::TtsEngine;
+    if TtsEngine::assets_present() {
+        if let Ok(mut s) = state.lock() {
+            s.assistant_status = "Pocket TTS (Eve) ready".into();
+        }
+        return;
+    }
+    let busy = state.lock().map(|s| s.is_downloading).unwrap_or(false);
+    if busy || TtsEngine::global().is_downloading() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("dl-pocket-tts".to_string())
+        .spawn(move || {
+            if let Ok(mut s) = state.lock() {
+                s.is_downloading = true;
+                s.download_name = "Pocket TTS (Eve)".into();
+                s.download_progress = 0;
+                s.download_status = "Starting Pocket TTS download…".into();
+                s.assistant_status = s.download_status.clone();
+            }
+            let st_cb = Arc::clone(&state);
+            let res = TtsEngine::download_assets(move |msg, pct| {
+                if let Ok(mut s) = st_cb.lock() {
+                    s.download_progress = pct;
+                    s.download_status = msg.to_string();
+                    s.assistant_status = msg.to_string();
+                }
+            });
+            if let Ok(mut s) = state.lock() {
+                s.is_downloading = false;
+                match res {
+                    Ok(()) => {
+                        s.download_progress = 100;
+                        s.download_status = "Pocket TTS (Eve) ready".into();
+                        s.assistant_status = "Pocket TTS (Eve) ready".into();
+                    }
+                    Err(e) => {
+                        s.download_status = format!("Pocket TTS download failed: {e}");
+                        s.assistant_status = s.download_status.clone();
+                    }
+                }
+            }
+        })
+        .ok();
 }
 
 #[cfg(all(test, feature = "audio-capture"))]

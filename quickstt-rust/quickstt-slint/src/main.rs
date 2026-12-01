@@ -1695,6 +1695,57 @@ fn ensure_cpp_hide(_cpp_child: &Arc<Mutex<Option<std::process::Child>>>) {}
 #[allow(dead_code)]
 fn prewarm_cpp_widget(_cpp_child: &Arc<Mutex<Option<std::process::Child>>>) {}
 
+fn cached_detected_browsers() -> &'static Vec<quickstt_core::actions::media::DetectedBrowser> {
+    static DETECTED: std::sync::OnceLock<Vec<quickstt_core::actions::media::DetectedBrowser>> =
+        std::sync::OnceLock::new();
+    DETECTED.get_or_init(quickstt_core::actions::media::detect_browsers_with_profiles)
+}
+
+fn browser_profile_choices(
+    kind: quickstt_core::actions::media::BrowserKind,
+) -> (Vec<String>, Vec<String>) {
+    let mut ids = vec!["auto".to_string()];
+    let mut labels = vec!["Auto (default)".to_string()];
+    if let Some(b) = cached_detected_browsers().iter().find(|b| b.kind == kind) {
+        for p in &b.profiles {
+            ids.push(p.id.clone());
+            labels.push(p.label.clone());
+        }
+    }
+    (ids, labels)
+}
+
+fn browser_pref_to_index(pref: &str) -> i32 {
+    match pref.trim().to_lowercase().as_str() {
+        "brave" => 1,
+        "chrome" => 2,
+        "firefox" => 3,
+        _ => 0,
+    }
+}
+
+fn index_to_browser_pref(idx: i32) -> &'static str {
+    match idx {
+        1 => "brave",
+        2 => "chrome",
+        3 => "firefox",
+        _ => "auto",
+    }
+}
+
+fn active_browser_kind_for_pref(pref: &str) -> quickstt_core::actions::media::BrowserKind {
+    use quickstt_core::actions::media::BrowserKind;
+    match pref.trim().to_lowercase().as_str() {
+        "brave" => BrowserKind::Brave,
+        "chrome" => BrowserKind::Chrome,
+        "firefox" => BrowserKind::Firefox,
+        _ => cached_detected_browsers()
+            .first()
+            .map(|b| b.kind)
+            .unwrap_or(BrowserKind::Brave),
+    }
+}
+
 /// Hallucination guard: single-word ghosts ("yeah" etc.) with near-silence
 /// peaks are dropped, never typed. Shared by the streaming and bulk paths.
 /// Also catches repetitive loops ("you you you", "yeah yeah yeah") that
@@ -3076,6 +3127,7 @@ fn main() -> QuickSttResult<()> {
     // segmenter buffers underneath), so the pill would otherwise show idle
     // while the user holds PTT. While held: phase-1 bars + red mic + expand.
     let ptt_held = Arc::new(Mutex::new(false));
+    let assistant_ptt_held = Arc::new(Mutex::new(false));
     // Mic-live (capsule toggled ON): same display-layer recording look as
     // PTT. Without this the mic click arms capture silently (WakewordListening
     // renders as idle) and looks dead. Set on mic-start, cleared on mic-stop
@@ -3484,9 +3536,12 @@ fn dock_hop(
         use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
         let ptt = HotKey::new(Some(Modifiers::CONTROL), Code::Space);
         let ptt_id = ptt.id();
+        let assistant_ptt = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
+        let assistant_ptt_id = assistant_ptt.id();
         let tx = tx_cmd.clone();
         let st = state.clone();
         let ph = ptt_held.clone();
+        let asst_ph = assistant_ptt_held.clone();
         let fg_ptt = last_external_fg.clone();
         let hide_until_ptt = hide_until.clone();
         let snooze_ptt_show_ptt = snooze_ptt_show.clone();
@@ -3497,6 +3552,8 @@ fn dock_hop(
         // nothing"). Ignore Pressed while the key is already down.
         let key_down = Arc::new(Mutex::new(false));
         let key_down_c = key_down.clone();
+        let asst_key_down = Arc::new(Mutex::new(false));
+        let asst_key_down_c = asst_key_down.clone();
         // The background listener owns the same ALSA PCM the foreground
         // session needs. Hand the device over cleanly: stop the
         // background stream FIRST and wait for the release, otherwise the
@@ -3520,6 +3577,10 @@ fn dock_hop(
                         Ok(m) => match m.register(ptt.clone()) {
                             Ok(()) => {
                                 log_line("Ctrl+Space PTT registered");
+                                match m.register(assistant_ptt.clone()) {
+                                    Ok(()) => log_line("Ctrl+Alt+Space Assistant PTT registered"),
+                                    Err(e) => log_line(&format!("Ctrl+Alt+Space registration skipped ({e})")),
+                                }
                                 break m;
                             }
                             Err(e) => {
@@ -3667,6 +3728,54 @@ fn dock_hop(
                                 *mlock(&ph) = false;
                                 if tx.try_send(OrchestratorCommand::StopListening).is_err() {
                                     log_line("PTT send FAILED (command loop dead?)");
+                                }
+                            }
+                        }
+                        Ok(ev) if ev.id == assistant_ptt_id => {
+                            let enabled = st
+                                .lock()
+                                .map(|s| s.settings.assistant_enabled)
+                                .unwrap_or(true);
+                            if !enabled {
+                                continue;
+                            }
+                            if ev.state == HotKeyState::Pressed {
+                                if *mlock(&asst_key_down_c) {
+                                    continue;
+                                }
+                                *mlock(&asst_key_down_c) = true;
+                                log_line("Ctrl+Alt+Space Assistant PTT pressed");
+                                *mlock(&asst_ph) = true;
+                                let snoozed = hide_until_ptt
+                                    .lock()
+                                    .map(|h| h.map(|u| std::time::Instant::now() < u).unwrap_or(false))
+                                    .unwrap_or(false);
+                                if let Ok(mut s) = st.lock() {
+                                    if snoozed {
+                                        *mlock(&snooze_ptt_show_ptt) = true;
+                                    } else {
+                                        s.widget_visible = true;
+                                    }
+                                    s.status_message = "Assistant listening…".into();
+                                }
+                                if let Some(ref wh) = *mlock(&wh_for_ptt) {
+                                    wh.stop();
+                                    for _ in 0..80 {
+                                        if !wh.is_active() {
+                                            break;
+                                        }
+                                        std::thread::sleep(std::time::Duration::from_millis(5));
+                                    }
+                                }
+                                if tx.try_send(OrchestratorCommand::StartAssistantListening).is_err() {
+                                    log_line("Assistant PTT Start failed");
+                                }
+                            } else if ev.state == HotKeyState::Released {
+                                *mlock(&asst_key_down_c) = false;
+                                log_line("Ctrl+Alt+Space Assistant PTT released");
+                                *mlock(&asst_ph) = false;
+                                if tx.try_send(OrchestratorCommand::StopListening).is_err() {
+                                    log_line("Assistant PTT Stop failed");
                                 }
                             }
                         }
@@ -5183,6 +5292,7 @@ fn dock_hop(
     // transient (0,0) from being read as "pointer left the menu".
     let mut last_cursor: (i32, i32) = (0, 0);
     let mut prev_snoozed = false;
+    let mut last_assistant_reply_seq = 0u64;
     #[allow(unused_variables)]
     let show_traymenu_poll = show_traymenu.clone();
     // Regression opener for the dark pill menu (left-tap no longer opens
@@ -5204,6 +5314,7 @@ fn dock_hop(
     let corner_idx_timer = corner_idx.clone();
     let tx_cmd_timer = tx_cmd.clone();
     let ptt_held_timer = ptt_held.clone();
+    let assistant_ptt_held_timer = assistant_ptt_held.clone();
     let mic_live_timer = mic_live.clone();
     let foot_anim_timer = foot_anim.clone();
     let overlay_shown_timer = overlay_shown_at.clone();
@@ -6636,13 +6747,14 @@ fn dock_hop(
                     || s.pending_transcribes > 0
                     || cleanup_busy_timer.load(Ordering::Relaxed);
                 // PTT held + mic capsule ON both count as live for display.
-                let ptt = *mlock(&ptt_held_timer);
+                let asst_ptt = *mlock(&assistant_ptt_held_timer);
+                let ptt = *mlock(&ptt_held_timer) || asst_ptt;
                 // Hold-mode watchdog: the OS Released event can be lost
                 // (focus grab, X grab loss), leaving hold sessions running
                 // until the next press — exactly "Settings say Push-to-Talk
                 // but releasing does not stop". Poll the PHYSICAL key state
                 // and stop the session once the keys are really up.
-                if s.settings.ctrl_space_mode != 1 && ptt && recording && !ptt_watch_fired {
+                if (s.settings.ctrl_space_mode != 1 || asst_ptt) && ptt && recording && !ptt_watch_fired {
                     match widget_platform::ctrl_space_down() {
                         Some(true) => ptt_up_since = None,
                         Some(false) => match ptt_up_since {
@@ -6652,6 +6764,7 @@ fn dock_hop(
                                 ptt_up_since = None;
                                 ptt_watch_fired = true;
                                 *mlock(&ptt_held_timer) = false;
+                                *mlock(&assistant_ptt_held_timer) = false;
                                 log_line("PTT hold watchdog: keys up, stopping session");
                                 let _ = tx_cmd_timer
                                     .try_send(OrchestratorCommand::StopListening);
@@ -7135,6 +7248,22 @@ fn dock_hop(
                     if (turn_just_done || settled) && blen > turn_base_len {
                         let raw_full = s.transcript_buffer[turn_base_len..].trim().to_owned();
                         if raw_full.is_empty() {
+                            s.assistant_mode_active = false;
+                            let new_blen = s.transcript_buffer.len();
+                            turn_base_len = new_blen;
+                            last_buf_len = new_blen;
+                        } else if s.assistant_mode_active {
+                            s.assistant_mode_active = false;
+                            let low = raw_full.to_lowercase();
+                            if !should_drop_hallucination(low.as_str(), speech_peak) {
+                                log_line(&format!("assistant command -> {:?}", raw_full));
+                                alert_msg = "Assistant thinking…".to_string();
+                                alert_until = now + std::time::Duration::from_millis(2500);
+                                let _ = tx_cmd_timer
+                                    .try_send(OrchestratorCommand::AssistantQuery(raw_full));
+                            } else {
+                                log_line(&format!("assistant hallucination dropped {:?}", raw_full));
+                            }
                             let new_blen = s.transcript_buffer.len();
                             turn_base_len = new_blen;
                             last_buf_len = new_blen;
@@ -7295,6 +7424,18 @@ fn dock_hop(
                                 last_buf_len = new_blen;
                             }
                         }
+                    }
+                    if s.assistant_mode_active && settled && blen <= turn_base_len {
+                        s.assistant_mode_active = false;
+                    }
+                }
+                // Show spoken assistant reply briefly on the pill alert strip.
+                if s.assistant_reply_seq != last_assistant_reply_seq {
+                    last_assistant_reply_seq = s.assistant_reply_seq;
+                    if !s.assistant_last_reply.trim().is_empty() {
+                        let brief: String = s.assistant_last_reply.chars().take(42).collect();
+                        alert_msg = brief;
+                        alert_until = now + std::time::Duration::from_millis(3500);
                     }
                 }
                 // ── Transcript buffer compaction ──
@@ -8091,7 +8232,11 @@ fn dock_hop(
                 // transcribing) the pill hides again and the flag clears.
                 let mut ptt_transient = false;
                 if snoozed && *mlock(&snooze_ptt_show_timer) {
-                    if *mlock(&ptt_held_timer) || s.mic_open || transcribing {
+                    if *mlock(&ptt_held_timer)
+                        || *mlock(&assistant_ptt_held_timer)
+                        || s.mic_open
+                        || transcribing
+                    {
                         ptt_transient = true;
                     } else {
                         *mlock(&snooze_ptt_show_timer) = false;
@@ -8521,6 +8666,16 @@ fn dock_hop(
                     ob.set_ctrl_space_output(s.settings.ctrl_space_output as i32);
                     ob.set_history_enabled(s.settings.history_enabled);
                     ob.set_version(crate_version().into());
+                    let b_idx = browser_pref_to_index(&s.settings.browser_pref);
+                    ob.set_selected_browser(b_idx);
+                    let kind = active_browser_kind_for_pref(&s.settings.browser_pref);
+                    let (ids, labels) = browser_profile_choices(kind);
+                    let lbl_rc: Vec<slint::SharedString> =
+                        labels.into_iter().map(Into::into).collect();
+                    ob.set_browser_profiles(ModelRc::new(VecModel::from_slice(&lbl_rc)));
+                    let cur_prof = s.settings.media_prefs().profile_for(kind).unwrap_or("auto").to_string();
+                    let p_idx = ids.iter().position(|id| id == &cur_prof).unwrap_or(0) as i32;
+                    ob.set_selected_browser_profile(p_idx);
                 }
                 Err(_) => {
                     log_line("onboarding: state unavailable, skipping initial fill")
@@ -8680,6 +8835,50 @@ fn dock_hop(
             ob.on_set_history(move |on: bool| {
                 if let Ok(mut s) = state.lock() {
                     s.settings.history_enabled = on;
+                    let _ = s.settings.save_all();
+                }
+            });
+        }
+        {
+            let state = state.clone();
+            let ob_w = ob_weak.clone();
+            ob.on_set_browser(move |idx: i32| {
+                let pref = index_to_browser_pref(idx);
+                let kind = active_browser_kind_for_pref(pref);
+                let (ids, labels) = browser_profile_choices(kind);
+                let cur_prof = if let Ok(mut s) = state.lock() {
+                    s.settings.browser_pref = pref.to_string();
+                    let _ = s.settings.save_all();
+                    s.settings.media_prefs().profile_for(kind).unwrap_or("auto").to_string()
+                } else {
+                    "auto".to_string()
+                };
+                if let Some(o) = ob_w.upgrade() {
+                    o.set_selected_browser(idx);
+                    let lbl_rc: Vec<slint::SharedString> =
+                        labels.into_iter().map(Into::into).collect();
+                    o.set_browser_profiles(ModelRc::new(VecModel::from_slice(&lbl_rc)));
+                    let p_idx = ids.iter().position(|id| id == &cur_prof).unwrap_or(0) as i32;
+                    o.set_selected_browser_profile(p_idx);
+                }
+            });
+        }
+        {
+            let state = state.clone();
+            ob.on_set_browser_profile(move |p_idx: i32| {
+                use quickstt_core::actions::media::BrowserKind;
+                if let Ok(mut s) = state.lock() {
+                    let kind = active_browser_kind_for_pref(&s.settings.browser_pref);
+                    let (ids, _) = browser_profile_choices(kind);
+                    let chosen = ids
+                        .get(p_idx.max(0) as usize)
+                        .cloned()
+                        .unwrap_or_else(|| "auto".to_string());
+                    match kind {
+                        BrowserKind::Brave => s.settings.brave_profile = chosen,
+                        BrowserKind::Chrome => s.settings.chrome_profile = chosen,
+                        BrowserKind::Firefox => s.settings.firefox_profile = chosen,
+                    }
                     let _ = s.settings.save_all();
                 }
             });
@@ -9015,6 +9214,99 @@ fn dock_hop(
                 quickstt_core::models::disfluency::engine_label(engine)
             ));
             quickstt_core::models::disfluency::ensure_download(Arc::clone(&state), engine);
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_assistant_enabled(move |on| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.assistant_enabled = on;
+                let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_tts_enabled(move |on| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.tts_enabled = on;
+                let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_browser_pref(move |idx| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.browser_pref = index_to_browser_pref(idx).to_string();
+                let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_media_platform(move |idx| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.default_media_platform =
+                    if idx == 1 { "spotify" } else { "youtube" }.to_string();
+                let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        use quickstt_core::actions::media::BrowserKind;
+        let state_b = state.clone();
+        dashboard.on_set_brave_profile(move |idx| {
+            let (ids, _) = browser_profile_choices(BrowserKind::Brave);
+            if let Ok(mut s) = state_b.lock() {
+                s.settings.brave_profile = ids
+                    .get(idx.max(0) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "auto".to_string());
+                let _ = s.settings.save_all();
+            }
+        });
+        let state_c = state.clone();
+        dashboard.on_set_chrome_profile(move |idx| {
+            let (ids, _) = browser_profile_choices(BrowserKind::Chrome);
+            if let Ok(mut s) = state_c.lock() {
+                s.settings.chrome_profile = ids
+                    .get(idx.max(0) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "auto".to_string());
+                let _ = s.settings.save_all();
+            }
+        });
+        let state_f = state.clone();
+        dashboard.on_set_firefox_profile(move |idx| {
+            let (ids, _) = browser_profile_choices(BrowserKind::Firefox);
+            if let Ok(mut s) = state_f.lock() {
+                s.settings.firefox_profile = ids
+                    .get(idx.max(0) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "auto".to_string());
+                let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        let tx = tx_cmd.clone();
+        dashboard.on_download_assistant(move || {
+            let _ = tx.try_send(OrchestratorCommand::DownloadAssistant);
+        });
+    }
+    {
+        let tx = tx_cmd.clone();
+        dashboard.on_download_tts(move || {
+            let _ = tx.try_send(OrchestratorCommand::DownloadTts);
+        });
+    }
+    {
+        let tx = tx_cmd.clone();
+        dashboard.on_select_assistant_option(move |choice_num| {
+            let _ = tx.try_send(OrchestratorCommand::AssistantSelectOption(
+                choice_num.max(1) as usize,
+            ));
         });
     }
     {
@@ -9882,6 +10174,88 @@ fn dock_hop(
             dashboard.set_sidebar_width(s.settings.dash_sidebar_width.clamp(225, 280) as i32);
             dashboard.set_sidebar_collapsed(s.settings.dash_sidebar_collapsed);
             dashboard.set_history_enabled(s.settings.history_enabled);
+
+            // Sync Voice Assistant & Browser Media settings + options
+            dashboard.set_assistant_enabled(s.settings.assistant_enabled);
+            dashboard.set_tts_enabled(s.settings.tts_enabled);
+            dashboard.set_browser_pref_index(browser_pref_to_index(&s.settings.browser_pref));
+            dashboard.set_media_platform_index(
+                if s.settings.default_media_platform.eq_ignore_ascii_case("spotify") {
+                    1
+                } else {
+                    0
+                },
+            );
+            dashboard.set_assistant_model_ready(
+                quickstt_core::models::assistant::AssistantEngine::assets_present(),
+            );
+            dashboard.set_tts_model_ready(
+                quickstt_core::models::tts::TtsEngine::assets_present(),
+            );
+            if dashboard.get_assistant_status().as_str() != s.assistant_status {
+                dashboard.set_assistant_status(s.assistant_status.clone().into());
+            }
+            if adapt_tick % 10 == 0 {
+                use quickstt_core::actions::media::BrowserKind;
+                let sync_profiles = |kind: BrowserKind, cur: &str, labels_cur: &ModelRc<slint::SharedString>| {
+                    let (ids, labels) = browser_profile_choices(kind);
+                    let existing: Vec<String> = (0..labels_cur.row_count())
+                        .filter_map(|r| labels_cur.row_data(r))
+                        .map(|v| v.to_string())
+                        .collect();
+                    let changed = existing != labels;
+                    let idx = ids.iter().position(|id| id == cur).unwrap_or(0) as i32;
+                    let rc: ModelRc<slint::SharedString> = ModelRc::new(VecModel::from_slice(
+                        &labels.into_iter().map(Into::into).collect::<Vec<_>>(),
+                    ));
+                    (changed, rc, idx)
+                };
+                let (cb, rb, ib) = sync_profiles(
+                    BrowserKind::Brave,
+                    &s.settings.brave_profile,
+                    &dashboard.get_brave_profiles(),
+                );
+                if cb {
+                    dashboard.set_brave_profiles(rb);
+                }
+                if dashboard.get_selected_brave_profile() != ib {
+                    dashboard.set_selected_brave_profile(ib);
+                }
+                let (cc, rc, ic) = sync_profiles(
+                    BrowserKind::Chrome,
+                    &s.settings.chrome_profile,
+                    &dashboard.get_chrome_profiles(),
+                );
+                if cc {
+                    dashboard.set_chrome_profiles(rc);
+                }
+                if dashboard.get_selected_chrome_profile() != ic {
+                    dashboard.set_selected_chrome_profile(ic);
+                }
+                let (cf, rf, i_f) = sync_profiles(
+                    BrowserKind::Firefox,
+                    &s.settings.firefox_profile,
+                    &dashboard.get_firefox_profiles(),
+                );
+                if cf {
+                    dashboard.set_firefox_profiles(rf);
+                }
+                if dashboard.get_selected_firefox_profile() != i_f {
+                    dashboard.set_selected_firefox_profile(i_f);
+                }
+                let opts: Vec<AssistantOptionRow> = s
+                    .assistant_options
+                    .iter()
+                    .take(5)
+                    .enumerate()
+                    .map(|(i, c)| AssistantOptionRow {
+                        index: (i + 1) as i32,
+                        title: c.title.clone().into(),
+                        subtitle: c.subtitle.clone().into(),
+                    })
+                    .collect();
+                dashboard.set_assistant_options(ModelRc::new(VecModel::from_slice(&opts)));
+            }
 
             // Adaptive rail (~4 Hz): collapse the sidebar to its icon rail
             // whenever the window is too narrow for the full panel, so the

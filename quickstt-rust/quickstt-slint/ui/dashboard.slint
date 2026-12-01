@@ -62,6 +62,12 @@ export struct HistRow {
     selected: bool,
 }
 
+export struct AssistantOptionRow {
+    index: int,
+    title: string,
+    subtitle: string,
+}
+
 // Row action button: 44x44 hit target (touch-friendly), plate + glyph
 // exactly centred in both axes. kind: 0 = copy (flips to a green tick while
 // "copied"), 1 = delete (red trash SVG from the supplied artwork),
@@ -264,6 +270,22 @@ export component DashboardWidget inherits Window {
     // 2 = SmolLM2 360M Q4 (llama.cpp), 3 = Gemma 3 270M Q4 (llama.cpp).
     in property <int> disfluency-engine: 0;
 
+    // Voice Assistant (Needle 3) & Pocket TTS (Eve)
+    in property <bool> assistant-enabled: true;
+    in property <bool> tts-enabled: true;
+    in property <int> browser-pref-index: 0;
+    in property <int> media-platform-index: 0;
+    in property <[string]> brave-profiles: ["Auto (default)"];
+    in property <int> selected-brave-profile: 0;
+    in property <[string]> chrome-profiles: ["Auto (default)"];
+    in property <int> selected-chrome-profile: 0;
+    in property <[string]> firefox-profiles: ["Auto (default)"];
+    in property <int> selected-firefox-profile: 0;
+    in property <bool> assistant-model-ready: false;
+    in property <bool> tts-model-ready: false;
+    in property <string> assistant-status: "";
+    in property <[AssistantOptionRow]> assistant-options: [];
+
     // Sidebar: collapsible to icons via the chevron, drag-resizable 150-280px.
     in-out property <bool> sidebar-collapsed: false;
     in-out property <int> sidebar-width: 200;
@@ -378,6 +400,17 @@ export component DashboardWidget inherits Window {
     callback set-model-param-choice(string, string);
     /// Free-text parameter writeback (e.g. the Groq API key).
     callback set-model-param-text(string, string);
+    // Voice assistant & browser media callbacks
+    callback set-assistant-enabled(bool);
+    callback set-tts-enabled(bool);
+    callback set-browser-pref(int);
+    callback set-media-platform(int);
+    callback set-brave-profile(int);
+    callback set-chrome-profile(int);
+    callback set-firefox-profile(int);
+    callback download-assistant();
+    callback download-tts();
+    callback select-assistant-option(int);
     /// Provider group picker (above the Model dropdown). Filtering is a
     /// view over the catalog; the active model is preserved when possible.
     callback set-provider(string);
@@ -1097,6 +1130,208 @@ export component DashboardWidget inherits Window {
                                         dl_cleanup := TouchArea {
                                             clicked => { root.download-cleanup-model(root.disfluency-engine); }
                                             mouse-cursor: pointer;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Group 5: Local AI Voice Assistant & Browser Media (Ctrl+Alt+Space)
+                        Rectangle {
+                            background: #0E0E0E;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #262626;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+
+                                Text { text: "Voice Assistant & Browser Media (Ctrl+Alt+Space)"; font-size: 16px; font-weight: 600; color: #FFFFFF; }
+                                Text {
+                                    text: "Hold Ctrl+Alt+Space to control screen brightness, speaker volume, or play music on YouTube & Spotify (browser priority: Brave → Chrome → Firefox).";
+                                    font-size: 13.5px;
+                                    color: #9A9A9A;
+                                    wrap: word-wrap;
+                                }
+
+                                CheckBox {
+                                    height: 40px;
+                                    text: "Enable local Needle 3 voice assistant (Ctrl+Alt+Space)";
+                                    checked: root.assistant-enabled;
+                                    toggled => { root.set-assistant-enabled(self.checked); }
+                                }
+
+                                CheckBox {
+                                    height: 40px;
+                                    text: "Speak assistant replies using Kyutai Pocket TTS (Eve voice)";
+                                    checked: root.tts-enabled;
+                                    toggled => { root.set-tts-enabled(self.checked); }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Browser Order:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 130px; }
+                                    ChevronDropdown {
+                                        model: ["Auto (Brave → Chrome → Firefox)", "Brave", "Chrome", "Firefox"];
+                                        current-index: root.browser-pref-index;
+                                        selected(v) => { root.set-browser-pref(self.current-index); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Default Music Site:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 130px; }
+                                    ChevronDropdown {
+                                        model: ["YouTube", "Spotify"];
+                                        current-index: root.media-platform-index;
+                                        selected(v) => { root.set-media-platform(self.current-index); }
+                                    }
+                                }
+
+                                if root.brave-profiles.length > 1 : HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Brave Profile:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 130px; }
+                                    ChevronDropdown {
+                                        model: root.brave-profiles;
+                                        current-index: root.selected-brave-profile;
+                                        selected(v) => { root.set-brave-profile(self.current-index); }
+                                    }
+                                }
+
+                                if root.chrome-profiles.length > 1 : HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Chrome Profile:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 130px; }
+                                    ChevronDropdown {
+                                        model: root.chrome-profiles;
+                                        current-index: root.selected-chrome-profile;
+                                        selected(v) => { root.set-chrome-profile(self.current-index); }
+                                    }
+                                }
+
+                                if root.firefox-profiles.length > 1 : HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "Firefox Profile:"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 130px; }
+                                    ChevronDropdown {
+                                        model: root.firefox-profiles;
+                                        current-index: root.selected-firefox-profile;
+                                        selected(v) => { root.set-firefox-profile(self.current-index); }
+                                    }
+                                }
+
+                                // Offline Model Status & Downloads (Needle 3 + Pocket TTS Eve)
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: root.assistant-model-ready ? "Needle 3 AI: Ready" : "Needle 3 AI: Not installed";
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        color: root.assistant-model-ready ? #FFFFFF : #9A9A9A;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    if !root.assistant-model-ready : Rectangle {
+                                        width: 170px;
+                                        height: 34px;
+                                        border-radius: 15px;
+                                        background: dl_asst.has-hover ? #E4E4E4 : #FFFFFF;
+                                        animate background { duration: 130ms; easing: ease-out; }
+                                        Text {
+                                            text: "Download Needle 3";
+                                            font-size: 13.5px;
+                                            font-weight: 700;
+                                            color: #000000;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        dl_asst := TouchArea {
+                                            clicked => { root.download-assistant(); }
+                                            mouse-cursor: pointer;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: root.tts-model-ready ? "Pocket TTS (Eve): Ready" : "Pocket TTS (Eve): Not installed";
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        color: root.tts-model-ready ? #FFFFFF : #9A9A9A;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    if !root.tts-model-ready : Rectangle {
+                                        width: 170px;
+                                        height: 34px;
+                                        border-radius: 15px;
+                                        background: dl_tts.has-hover ? #E4E4E4 : #FFFFFF;
+                                        animate background { duration: 130ms; easing: ease-out; }
+                                        Text {
+                                            text: "Download Eve Voice";
+                                            font-size: 13.5px;
+                                            font-weight: 700;
+                                            color: #000000;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        dl_tts := TouchArea {
+                                            clicked => { root.download-tts(); }
+                                            mouse-cursor: pointer;
+                                        }
+                                    }
+                                }
+
+                                if root.assistant-status != "" : Rectangle {
+                                    background: #141414;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: #2A2A2A;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.assistant-status;
+                                            font-size: 14px;
+                                            color: #EDEDED;
+                                            wrap: word-wrap;
+                                        }
+                                        for opt in root.assistant-options : Rectangle {
+                                            height: 40px;
+                                            border-radius: 8px;
+                                            background: opt_hit.has-hover ? #242424 : #1B1B1B;
+                                            border-width: 1px;
+                                            border-color: #303030;
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                spacing: 10px;
+                                                Text {
+                                                    text: "[" + opt.index + "]";
+                                                    font-size: 14px;
+                                                    font-weight: 700;
+                                                    color: #FFFFFF;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: opt.title;
+                                                    font-size: 14px;
+                                                    color: #E6E6E6;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: opt.subtitle;
+                                                    font-size: 12.5px;
+                                                    color: #9A9A9A;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            opt_hit := TouchArea {
+                                                clicked => { root.select-assistant-option(opt.index); }
+                                                mouse-cursor: pointer;
+                                            }
                                         }
                                     }
                                 }
@@ -2404,6 +2639,16 @@ export component DashboardWidget inherits Window {
                                     alignment: space-between;
                                     Text { text: "Speech Recognition:"; font-size: 15px; color: #9A9A9A; }
                                     Text { text: "Vosk Native & ONNX"; font-size: 15px; font-weight: 600; color: #FFFFFF; }
+                                }
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "Assistant Engine:"; font-size: 15px; color: #9A9A9A; }
+                                    Text { text: "Cactus Needle 3 (Native C)"; font-size: 15px; font-weight: 600; color: #FFFFFF; }
+                                }
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "Text-to-Speech:"; font-size: 15px; color: #9A9A9A; }
+                                    Text { text: "Kyutai Pocket TTS (Eve ONNX)"; font-size: 15px; font-weight: 600; color: #FFFFFF; }
                                 }
                                 HorizontalLayout {
                                     alignment: space-between;

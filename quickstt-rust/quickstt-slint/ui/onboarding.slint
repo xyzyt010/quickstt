@@ -70,9 +70,9 @@ export component OnboardingWidget inherits Window {
     // Same blue mic as every other window / the exe / the tray.
     icon: @image-url("../../assets/app_icon.svg");
     preferred-width: 800px;
-    preferred-height: 580px;
+    preferred-height: 650px;
     min-width: 640px;
-    min-height: 520px;
+    min-height: 540px;
     background: #050505;
 
     // ── state driven from Rust ──
@@ -87,6 +87,10 @@ export component OnboardingWidget inherits Window {
     in property <int> ctrl-space-output: 0;
     in property <bool> history-enabled: true;
     in property <string> version: "";
+    in property <[string]> browsers: ["Auto (Brave → Chrome → Firefox)", "Brave", "Chrome", "Firefox"];
+    in property <int> selected-browser: 0;
+    in property <[string]> browser-profiles: ["Auto (default)"];
+    in property <int> selected-browser-profile: 0;
 
     // ── actions (Rust applies + persists them) ──
     callback next();
@@ -97,6 +101,8 @@ export component OnboardingWidget inherits Window {
     callback set-wakeword(bool);
     callback set-output(int);
     callback set-history(bool);
+    callback set-browser(int);
+    callback set-browser-profile(int);
 
     // ── internal ──
     property <int> steps: 6;
@@ -629,16 +635,36 @@ export component OnboardingWidget inherits Window {
                         }
                     }
                     CheckBox {
-                        height: 42px;
+                        height: 38px;
                         text: "Back up every turn in History (text + audio)";
                         checked: root.history-enabled;
                         toggled => { root.set-history(self.checked); }
                     }
                     CheckBox {
-                        height: 42px;
+                        height: 38px;
                         text: "Listen for wake words in the background";
                         checked: root.wakeword-enabled;
                         toggled => { root.set-wakeword(self.checked); }
+                    }
+                    Text {
+                        text: "Voice Assistant browser & profile (Ctrl+Alt+Space):";
+                        font-size: 14px;
+                        color: #E6E6E6;
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        ChevronDropdown {
+                            horizontal-stretch: 1;
+                            model: root.browsers;
+                            current-index: root.selected-browser;
+                            selected(v) => { root.set-browser(self.current-index); }
+                        }
+                        ChevronDropdown {
+                            horizontal-stretch: 1;
+                            model: root.browser-profiles;
+                            current-index: root.selected-browser-profile;
+                            selected(v) => { root.set-browser-profile(self.current-index); }
+                        }
                     }
                 }
             }

@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0-alpha.59] — 2026-12-01
+
+Local AI voice assistant (`Ctrl+Alt+Space`) with Kyutai Pocket TTS (Eve) and native OS + browser controls.
+
+### Desktop — Added
+- **Local Needle 3 AI voice assistant (`Ctrl+Alt+Space`)**: holds/releases microphone like `Ctrl+Space` and routes transcripts through Cactus Compute **Needle 3** (`needle3.cact` + `libcactus` via native C FFI) instead of typing into active apps.
+- **Screen brightness & speaker volume**: native Win32 COM (`IAudioEndpointVolume`) volume, DDC/CI (`dxva2.dll`) + WMI brightness on Windows; `pactl`/`wpctl`/`amixer` and `gdbus`/sysfs/`xrandr` on Linux, with clear spoken unreachable messages when unsupported.
+- **YouTube & Spotify browser playback**: InnerTube search picking top-viewed results directly and DuckDuckGo + oEmbed track lookup for Spotify. Browser preference ladder (`Brave -> Chrome -> Firefox`, or spoken browser override), profile auto-detection (Chromium `Local State` + Firefox `profiles.ini`), and OS-level window focus (`SetForegroundWindow` / `xdotool`).
+- **Kyutai Pocket TTS (Eve voice)**: isolated raw ONNX Runtime C API synthesis + Unigram tokenizer + safetensors Eve voice conditioning (`cpal` speaker playback, OS TTS fallback before weights are downloaded).
+- **Dashboard & Onboarding controls**: browser priority & per-browser profile selection in onboarding Step 5 and General tab, media option selection UI + voice (`"option 2"`), conversational controls (`done`, `cancel`, `help`), and explicit Needle 3 / Pocket TTS downloads.
+
 ## [1.0.0] — 2026-11-28
 
 First final release. Supersedes the 2.0.0-alpha line (kept: alpha.58/alpha.57

@@ -158,6 +158,27 @@ pub struct Settings {
     /// hotkeys and wakewords keep running, and any trigger re-shows it.
     #[serde(default = "default_show_widget")]
     pub show_widget: bool,
+    /// Enable the local Needle 3 voice assistant (Ctrl+Alt+Space).
+    #[serde(default = "default_assistant_enabled")]
+    pub assistant_enabled: bool,
+    /// Speak assistant replies via Kyutai Pocket TTS (Eve voice).
+    #[serde(default = "default_tts_enabled")]
+    pub tts_enabled: bool,
+    /// Preferred browser for media playback ("auto", "brave", "chrome", "firefox").
+    #[serde(default = "default_browser_pref")]
+    pub browser_pref: String,
+    /// Selected Brave browser profile id ("auto" or e.g. "Default", "Profile 1").
+    #[serde(default = "default_profile_auto")]
+    pub brave_profile: String,
+    /// Selected Chrome browser profile id ("auto" or e.g. "Default", "Profile 4").
+    #[serde(default = "default_profile_auto")]
+    pub chrome_profile: String,
+    /// Selected Firefox profile name ("auto" or profile name from profiles.ini).
+    #[serde(default = "default_profile_auto")]
+    pub firefox_profile: String,
+    /// Default media platform when user does not specify one ("youtube" or "spotify").
+    #[serde(default = "default_media_platform")]
+    pub default_media_platform: String,
     /// extra unknown keys preserved for forward compat
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub extra: HashMap<String, String>,
@@ -184,6 +205,11 @@ fn default_snap_action() -> u32 { 0 }
 fn default_transient_action() -> u32 { 0 }
 fn default_selected_language() -> String { "Auto".to_string() }
 fn default_show_widget() -> bool { true }
+fn default_assistant_enabled() -> bool { true }
+fn default_tts_enabled() -> bool { true }
+fn default_browser_pref() -> String { "auto".to_string() }
+fn default_profile_auto() -> String { "auto".to_string() }
+fn default_media_platform() -> String { "youtube".to_string() }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -264,6 +290,13 @@ impl Default for Settings {
             model_priority: 0,
             model_params: HashMap::new(),
             show_widget: true,
+            assistant_enabled: true,
+            tts_enabled: true,
+            browser_pref: "auto".to_string(),
+            brave_profile: "auto".to_string(),
+            chrome_profile: "auto".to_string(),
+            firefox_profile: "auto".to_string(),
+            default_media_platform: "youtube".to_string(),
             extra: HashMap::new(),
         }
     }
@@ -485,6 +518,13 @@ impl Settings {
             .unwrap_or(0)
             .min(2);
         settings.show_widget = read_bool(key, "showWidget").unwrap_or(true);
+        settings.assistant_enabled = read_bool(key, "assistantEnabled").unwrap_or(true);
+        settings.tts_enabled = read_bool(key, "ttsEnabled").unwrap_or(true);
+        settings.browser_pref = read_string(key, "browserPref").unwrap_or_else(|| "auto".to_string());
+        settings.brave_profile = read_string(key, "braveProfile").unwrap_or_else(|| "auto".to_string());
+        settings.chrome_profile = read_string(key, "chromeProfile").unwrap_or_else(|| "auto".to_string());
+        settings.firefox_profile = read_string(key, "firefoxProfile").unwrap_or_else(|| "auto".to_string());
+        settings.default_media_platform = read_string(key, "defaultMediaPlatform").unwrap_or_else(|| "youtube".to_string());
 
         // Migrate legacy extra keys if Registry had them as strings
         Self::migrate_extra(&mut settings);
@@ -721,6 +761,17 @@ impl Settings {
             "showWidget" | "show_widget" => {
                 self.show_widget = value.eq_ignore_ascii_case("true") || value == "1"
             }
+            "assistantEnabled" | "assistant_enabled" => {
+                self.assistant_enabled = value.eq_ignore_ascii_case("true") || value == "1"
+            }
+            "ttsEnabled" | "tts_enabled" => {
+                self.tts_enabled = value.eq_ignore_ascii_case("true") || value == "1"
+            }
+            "browserPref" | "browser_pref" => self.browser_pref = value.to_string(),
+            "braveProfile" | "brave_profile" => self.brave_profile = value.to_string(),
+            "chromeProfile" | "chrome_profile" => self.chrome_profile = value.to_string(),
+            "firefoxProfile" | "firefox_profile" => self.firefox_profile = value.to_string(),
+            "defaultMediaPlatform" | "default_media_platform" => self.default_media_platform = value.to_string(),
             _ => { self.extra.insert(key.to_string(), value.to_string()); }
         }
     }
@@ -972,6 +1023,13 @@ impl Settings {
             let _ = write_str("selectedMicrophone", &self.selected_microphone);
             let _ = write_str("modelPriority", &self.model_priority.to_string());
             let _ = write_str("showWidget", if self.show_widget { "true" } else { "false" });
+            let _ = write_str("assistantEnabled", if self.assistant_enabled { "true" } else { "false" });
+            let _ = write_str("ttsEnabled", if self.tts_enabled { "true" } else { "false" });
+            let _ = write_str("browserPref", &self.browser_pref);
+            let _ = write_str("braveProfile", &self.brave_profile);
+            let _ = write_str("chromeProfile", &self.chrome_profile);
+            let _ = write_str("firefoxProfile", &self.firefox_profile);
+            let _ = write_str("defaultMediaPlatform", &self.default_media_platform);
             unsafe { let _ = RegCloseKey(key); }
             let _ = self.save_to_toml();
             return Ok(());
@@ -979,6 +1037,16 @@ impl Settings {
         #[cfg(not(target_os = "windows"))]
         {
             return self.save_to_toml();
+        }
+    }
+
+    /// Build `MediaPrefs` from current browser/profile settings.
+    pub fn media_prefs(&self) -> crate::actions::media::MediaPrefs {
+        crate::actions::media::MediaPrefs {
+            browser_pref: self.browser_pref.clone(),
+            brave_profile: self.brave_profile.clone(),
+            chrome_profile: self.chrome_profile.clone(),
+            firefox_profile: self.firefox_profile.clone(),
         }
     }
 
@@ -1157,9 +1225,20 @@ mod tests {
         let mut s = Settings::default();
         s.selected_model = "Vosk Small En".into();
         s.pill_width = 400;
+        s.assistant_enabled = false;
+        s.browser_pref = "chrome".into();
+        s.chrome_profile = "Profile 2".into();
+        s.default_media_platform = "spotify".into();
         let toml_str = toml::to_string(&s).unwrap();
         let back: Settings = toml::from_str(&toml_str).unwrap();
         assert_eq!(back.selected_model, "Vosk Small En");
         assert_eq!(back.pill_width, 400);
+        assert!(!back.assistant_enabled);
+        assert_eq!(back.browser_pref, "chrome");
+        assert_eq!(back.chrome_profile, "Profile 2");
+        assert_eq!(back.default_media_platform, "spotify");
+        let mp = back.media_prefs();
+        assert_eq!(mp.profile_for(crate::actions::media::BrowserKind::Chrome), Some("Profile 2"));
+        assert_eq!(mp.profile_for(crate::actions::media::BrowserKind::Brave), None);
     }
 }
