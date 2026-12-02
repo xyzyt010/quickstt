@@ -20,7 +20,7 @@ i-slint-renderer-software = { path = "tools/slint-software" }
 tract-linalg = { path = "tools/tract-linalg-0.22.2" }
 
 [workspace.package]
-version = "2.0.0-alpha.64"
+version = "2.0.0-alpha.65"
 edition = "2021"
 authors = ["QuickSTT Team <support@quickstt.com>"]
 license = "MIT"

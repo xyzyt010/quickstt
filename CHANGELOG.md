@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0-alpha.65] — 2026-12-03
+
+### Desktop — Fixed
+- **Silent exit a few seconds after launch (auto-offload crash)**: `PocketTtsRuntime` declared the ONNX Runtime bindings **first**, and Rust drops struct fields in declaration order — so every unload (idle auto-offload, or switching speaker) released the ORT **environment and memory-info before the four sessions**. Calling `ReleaseSession` against a destroyed environment is an access violation, so the process vanished with no dialog ~5 s after start (the first idle offload), even with the UI untouched. The runtime bindings are now dropped **last**; Pocket TTS/Needle 3 offload cleanly and reload on the next command.
+- Also confirms the alpha.64 download/voice work on Windows: logs show `Pocket TTS loaded cleanly (voice=eve)` and `Needle 3 initialized` before the crash, so only the unload path was at fault.
+
 ## [2.0.0-alpha.64] — 2026-12-03
 
 ### Desktop — Fixed

@@ -768,7 +768,6 @@ struct ManifestEntry {
 }
 
 struct PocketTtsRuntime {
-    ort: OrtBindings,
     text_cond: OrtSessionWrap,
     flow_main: OrtSessionWrap,
     flow_flow: OrtSessionWrap,
@@ -779,6 +778,14 @@ struct PocketTtsRuntime {
     eve_state: HashMap<String, TensorData>,
     /// Speaker embedding this runtime was built with (`eve`, `anna`, ...).
     voice: String,
+    /// MUST stay the last field. Rust drops struct fields in declaration
+    /// order: the sessions above must be released BEFORE this value's `Drop`
+    /// destroys the ONNX Runtime env/memory-info they were created from.
+    /// With `ort` declared first, every unload (idle auto-offload, voice
+    /// switch) released the env first and then called ReleaseSession on a
+    /// destroyed env — an access violation that silently closed the app
+    /// ~5 s after launch on Windows.
+    ort: OrtBindings,
 }
 
 impl PocketTtsRuntime {
