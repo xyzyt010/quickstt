@@ -669,7 +669,10 @@ fn flush_pending_utterance(
     };
     let descriptor = match catalog::all_descriptors().into_iter().find(|d| d.name == name) {
         Some(d) => d,
-        None => return,
+        None => {
+            let _ = tx_cmd.try_send(OrchestratorCommand::TextRecognized(String::new()));
+            return;
+        }
     };
     // Mark transcribing instantly so the pill swaps mic->spinner with no delay.
     {
@@ -760,6 +763,10 @@ fn close_audio(
         s.mic_open = false;
         s.closing_audio
             .store(false, std::sync::atomic::Ordering::Release);
+        if s.pending_transcribes == 0 && s.mode == AppMode::Transcribing {
+            s.mode = AppMode::Idle;
+            s.status_message = "Ready".into();
+        }
     }
     info!("Foreground audio capture closed");
 }
@@ -2041,6 +2048,10 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str) {
         }) {
             warn!("Needle 3 auto-download failed: {}", e);
         }
+    }
+
+    if tts_enabled && !TtsEngine::assets_present() {
+        spawn_tts_download(Arc::clone(state));
     }
 
     let action = match AssistantEngine::global().process_command(query_text) {

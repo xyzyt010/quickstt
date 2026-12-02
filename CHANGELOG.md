@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.0-alpha.63] — 2026-12-02
+
+### Desktop — Fixed
+- **Linux `whisper-cli` portability**: added `-DGGML_NATIVE=OFF` to the Linux x86_64 `whisper.cpp` CMake build in `release-desktop.yml` so release binaries no longer emit AVX-512 `%zmm` instructions (`SIGILL` / `Illegal instruction` on non-AVX-512 CPUs such as Intel 8th-gen i5-8250U).
+- **Empty-flush Transcribing hang (`close_audio`)**: reset `AppMode::Transcribing` back to `AppMode::Idle` when `flush_pending_utterance` produces no utterance and `pending_transcribes == 0`, preventing a 150s hang until watchdog timeout.
+- **Automatic Pocket TTS (Eve) download**: trigger `spawn_tts_download` automatically in the background when Agentic Mode runs with TTS enabled and Eve weights are not yet present on disk.
+
 ## [2.0.0-alpha.62] — 2026-12-02
 
 ### Desktop — Fixed
