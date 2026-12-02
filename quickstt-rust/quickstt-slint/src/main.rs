@@ -4525,6 +4525,12 @@ fn dock_hop(
         rect: None,
     }));
     let menu2_open_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+    // Last requested pill-menu position (physical px). The 50ms poll
+    // re-asserts it while the menu is visible: on X11 the winit backend (or
+    // the WM at first map) can re-apply its own placement right after we move
+    // the window, which is exactly what left the Mint menu centred at
+    // (624,279) instead of the pill.
+    let menu_target: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
     let show_pillmenu = {
         let pm = pillmenu.as_weak();
         let pill_wm = pill.as_weak();
@@ -4532,6 +4538,7 @@ fn dock_hop(
         let pin = menu_pin.clone();
         let ui = flyout_ui.clone();
         let opened = menu2_open_at.clone();
+        let target = menu_target.clone();
         // Right-click opens the pill menu. `Some((px, py, pw, ph))` anchors
         // from this rect directly — use it when the caller just moved the
         // pill synchronously (a synchronous place_pill doesn't reflect in
@@ -4638,6 +4645,7 @@ fn dock_hop(
                 }
             };
             m.set_menu_op(0.0);
+            *mlock(&target) = Some((nx, ny));
             m.window()
                 .set_position(slint::PhysicalPosition { x: nx, y: ny });
             widget_platform::show_widget(m.window());
@@ -5330,6 +5338,10 @@ fn dock_hop(
     let textboard_w = textboard.as_weak();
     let pillmenu_w = pillmenu.as_weak();
     let flyout_w = flyout.as_weak();
+    let menu_target_timer = menu_target.clone();
+    // Used only by the non-Windows poll re-assert below.
+    #[cfg(target_os = "windows")]
+    let _ = &menu_target_timer;
     let tb_closed_timer = tb_closed.clone();
     // Mirrors the finished-turn moment for the mic button's dismiss state.
     let turn_done_at_timer = turn_done_at.clone();
@@ -6535,6 +6547,14 @@ fn dock_hop(
                         if m.get_menu_op() < 1.0 {
                             m.set_menu_op(1.0);
                         }
+                        // Keep the menu pinned to the position we computed.
+                        // X11 backends re-apply their own placement just after
+                        // the first map; one direct ConfigureWindow per tick is
+                        // idempotent and cheap.
+                        #[cfg(not(target_os = "windows"))]
+                        if let Some((tx, ty)) = *mlock(&menu_target_timer) {
+                            widget_platform::place_window(m.window(), tx, ty);
+                        }
                         if let Some(f) = flyout_w.upgrade() {
                             if f.window().is_visible() {
                                 if f.get_fly_op() < 1.0 {
@@ -6610,6 +6630,16 @@ fn dock_hop(
                             .lock()
                             .map(|u| u.rect)
                             .unwrap_or(None);
+                        // Keep the submenu pinned to its computed spot (same
+                        // X11 first-map re-placement as the pill menu).
+                        #[cfg(not(target_os = "windows"))]
+                        if let Some((fx, fy, _, _)) = fly_rect {
+                            if let Some(f) = flyout_w.upgrade() {
+                                if f.window().is_visible() {
+                                    widget_platform::place_window(f.window(), fx, fy);
+                                }
+                            }
+                        }
 
                         // Generous bridge corridor between menu and flyout so
                         // diagonal cursor travel never drops submenu hover.

@@ -1617,6 +1617,22 @@ pub fn place_window(window: &slint::Window, x: i32, y: i32) {
     window.set_position(slint::PhysicalPosition { x, y });
     #[cfg(not(target_os = "windows"))]
     if let Some(xid) = xid_of(window) {
+        // Log only when the target changes (this is re-asserted every poll
+        // tick while a menu is open, so per-call logging would flood).
+        use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
+        static LAST: StdOnceLock<StdMutex<Option<(u32, i32, i32)>>> = StdOnceLock::new();
+        let changed = LAST
+            .get_or_init(|| StdMutex::new(None))
+            .lock()
+            .map(|mut l| {
+                let c = *l != Some((xid, x, y));
+                *l = Some((xid, x, y));
+                c
+            })
+            .unwrap_or(false);
+        if changed {
+            crate::log_line(&format!("place_window xid={xid} -> {x},{y}"));
+        }
         x11q::move_to(xid, x, y);
     }
 }
