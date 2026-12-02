@@ -7,11 +7,11 @@
 //! dynamic C FFI (`libloading`, isolated from `ort-tract` wakeword globals) and
 //! outputs 24 kHz mono audio directly to speakers via `cpal`.
 
+use crate::models::fetch;
 use anyhow::{Context, Result};
 use libloading::Library;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
-use std::io::{Read, Write};
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,6 +21,101 @@ const ONNX_BASE_URL: &str =
     "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04";
 const KYUTAI_BASE_URL: &str =
     "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04";
+
+/// Every speaker embedding published with the official Kyutai english
+/// bundle. The engine (ONNX graph, ~125 MB) is ONE download; a voice is a
+/// small (~4-8 MB) `.safetensors` the user can pick and download separately.
+/// Order matches the upstream repo listing; Eve stays the default.
+pub const TTS_VOICES: &[&str] = &[
+    "eve",
+    "alba",
+    "anna",
+    "azelma",
+    "bill_boerst",
+    "caro_davy",
+    "charles",
+    "cosette",
+    "daan",
+    "eponine",
+    "estelle",
+    "fantine",
+    "george",
+    "giovanni",
+    "jane",
+    "javert",
+    "jean",
+    "juergen",
+    "lola",
+    "marius",
+    "mary",
+    "michael",
+    "paul",
+    "peter_yearsley",
+    "rafael",
+    "stuart_bell",
+    "vera",
+];
+
+pub const DEFAULT_TTS_VOICE: &str = "eve";
+
+/// Human label for a voice id: `bill_boerst` → `Bill Boerst`.
+pub fn voice_label(id: &str) -> String {
+    id.split('_')
+        .map(|part| {
+            let mut c = part.chars();
+            match c.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// ONNX Runtime shared library, fetched from the `csukuangfj/onnxruntime-libs`
+/// mirror (the upstream `microsoft/onnxruntime` release URLs the old code used
+/// are gone — HTTP 404 on every platform, which is why Pocket TTS never went
+/// "ready" on Linux Mint). The Linux builds are `glibc2_17`, so the same
+/// download works on Debian/Ubuntu/Mint, Fedora, Arch, openSUSE, Gentoo — any
+/// distro with glibc ≥ 2.17 — and the Windows archives ship the official DLL
+/// for both x64 and ARM64.
+const ONNXRUNTIME_TAG: &str = "v1.23.2";
+const ONNXRUNTIME_BASE: &str =
+    "https://github.com/csukuangfj/onnxruntime-libs/releases/download";
+
+/// Platform-specific ONNX Runtime archives, most-preferred first. Both
+/// `.zip` (Linux/macOS) and `.tar.bz2` (Windows) are handled.
+fn onnxruntime_archives() -> Vec<&'static str> {
+    if cfg!(target_os = "windows") {
+        if cfg!(target_arch = "aarch64") {
+            vec![
+                "onnxruntime-win-arm64-MD-Release-1.23.2.tar.bz2",
+                "onnxruntime-win-arm64-MD-MinSizeRel-1.23.2.tar.bz2",
+            ]
+        } else {
+            vec![
+                "onnxruntime-win-x64-MD-Release-1.23.2.tar.bz2",
+                "onnxruntime-win-x64-MD-MinSizeRel-1.23.2.tar.bz2",
+            ]
+        }
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            vec!["onnxruntime-osx-arm64-1.23.2.zip"]
+        } else {
+            vec!["onnxruntime-osx-x86_64-1.23.2.zip"]
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        vec![
+            "onnxruntime-linux-aarch64-glibc2_17-Release-1.23.2.zip",
+            "onnxruntime-linux-aarch64-glibc2_17-MinSizeRel-1.23.2.zip",
+        ]
+    } else {
+        vec![
+            "onnxruntime-linux-x64-glibc2_17-Release-1.23.2.zip",
+            "onnxruntime-linux-x64-glibc2_17-MinSizeRel-1.23.2.zip",
+        ]
+    }
+}
 
 const SAMPLE_RATE: u32 = 24_000;
 const LATENT_DIM: usize = 32;
@@ -682,10 +777,12 @@ struct PocketTtsRuntime {
     flow_manifest: Vec<ManifestEntry>,
     mimi_manifest: Vec<ManifestEntry>,
     eve_state: HashMap<String, TensorData>,
+    /// Speaker embedding this runtime was built with (`eve`, `anna`, ...).
+    voice: String,
 }
 
 impl PocketTtsRuntime {
-    fn load() -> Result<Self> {
+    fn load(voice: &str) -> Result<Self> {
         let model_dir = find_tts_model_dir()
             .context("Pocket TTS model weights are not installed yet.")?;
         let ort_path = find_onnxruntime_dylib()
@@ -708,11 +805,14 @@ impl PocketTtsRuntime {
             serde_json::from_value(bundle["mimi_state_manifest"].clone())?;
 
         let tokenizer = UnigramTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
-        let eve_tensors = load_safetensors(&model_dir.join("eve.safetensors"))?;
-        let eve_state = build_voice_state(&flow_manifest, &eve_tensors);
+        let voice_file = resolve_voice_file(&model_dir, voice).with_context(|| {
+            format!("Pocket TTS voice '{voice}' is not downloaded yet")
+        })?;
+        let tensors = load_safetensors(&voice_file)?;
+        let eve_state = build_voice_state(&flow_manifest, &tensors);
 
         info!(
-            "Pocket TTS (Eve) loaded cleanly in {} ms (threads={})",
+            "Pocket TTS loaded cleanly (voice={voice}) in {} ms (threads={})",
             t0.elapsed().as_millis(),
             threads
         );
@@ -727,6 +827,7 @@ impl PocketTtsRuntime {
             flow_manifest,
             mimi_manifest,
             eve_state,
+            voice: voice.to_string(),
         })
     }
 
@@ -1070,6 +1171,8 @@ impl FastGaussian {
 pub struct TtsEngine {
     runtime: Mutex<Option<PocketTtsRuntime>>,
     busy_dl: Arc<Mutex<bool>>,
+    /// Speaker selected in the dashboard ("eve", "anna", ...).
+    voice: Mutex<String>,
 }
 
 impl TtsEngine {
@@ -1078,16 +1181,56 @@ impl TtsEngine {
         TTS.get_or_init(|| Self {
             runtime: Mutex::new(None),
             busy_dl: Arc::new(Mutex::new(false)),
+            voice: Mutex::new(DEFAULT_TTS_VOICE.to_string()),
         })
     }
 
-    /// True if all Pocket TTS Eve files & ONNX Runtime shared lib are ready.
+    /// True if the Pocket TTS *engine* (ONNX graph + ONNX Runtime) is ready.
+    /// The voice is a separate, small download (`voice_ready`).
     pub fn assets_present() -> bool {
         find_tts_model_dir().is_some() && find_onnxruntime_dylib().is_some()
     }
 
-    /// Download the Pocket TTS English 2026-04 INT8 ONNX bundle (~125 MB),
-    /// Eve embeddings (6.5 MB), tokenizer.json, and ONNX Runtime if missing.
+    /// Set the active speaker. Drops a resident runtime built for a different
+    /// voice so the next reply loads the newly selected one (same on-demand /
+    /// offload lifecycle as every other engine).
+    pub fn set_voice(&self, voice: &str) {
+        let v = if TTS_VOICES.contains(&voice) {
+            voice
+        } else {
+            DEFAULT_TTS_VOICE
+        };
+        let changed = self
+            .voice
+            .lock()
+            .map(|mut g| {
+                if g.as_str() == v {
+                    false
+                } else {
+                    *g = v.to_string();
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if changed {
+            self.unload();
+        }
+    }
+
+    pub fn selected_voice(&self) -> String {
+        self.voice
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| DEFAULT_TTS_VOICE.to_string())
+    }
+
+    /// True when the selected voice's embedding is on disk.
+    pub fn voice_ready(&self) -> bool {
+        voice_present(&self.selected_voice())
+    }
+
+    /// Download the Pocket TTS English 2026-04 INT8 ONNX engine (~125 MB)
+    /// plus the ONNX Runtime shared library if missing. Voices are separate.
     pub fn download_assets<F>(mut on_progress: F) -> Result<()>
     where
         F: FnMut(&str, u8),
@@ -1095,75 +1238,133 @@ impl TtsEngine {
         let dir = tts_dir();
         std::fs::create_dir_all(&dir)?;
 
-        let items: &[(&str, &str)] = &[
-            ("bundle.json", "Downloading Pocket TTS config…"),
-            ("tokenizer.json", "Downloading Pocket TTS tokenizer…"),
-            ("eve.safetensors", "Downloading Eve voice profile (6.5 MB)…"),
-            ("text_conditioner.onnx", "Downloading text conditioner (16 MB)…"),
-            ("flow_lm_flow_int8.onnx", "Downloading flow module (10 MB)…"),
-            ("mimi_decoder_int8.onnx", "Downloading Mimi codec (23 MB)…"),
-            ("flow_lm_main_int8.onnx", "Downloading Pocket TTS core (76 MB)…"),
+        // Approximate file weights so the bar advances smoothly by bytes
+        // instead of jumping once per file.
+        let items: &[(&str, &str, u64)] = &[
+            ("bundle.json", "Downloading Pocket TTS config...", 24),
+            ("tokenizer.json", "Downloading Pocket TTS tokenizer...", 239),
+            ("text_conditioner.onnx", "Downloading text conditioner...", 16_004),
+            ("flow_lm_flow_int8.onnx", "Downloading flow module...", 9_729),
+            ("mimi_decoder_int8.onnx", "Downloading Mimi codec...", 22_152),
+            ("flow_lm_main_int8.onnx", "Downloading Pocket TTS core...", 74_552),
         ];
+        let total_kb: u64 = items.iter().map(|(_, _, kb)| *kb).sum::<u64>().max(1);
+        let mut done_kb: u64 = 0;
 
-        for (idx, (fname, label)) in items.iter().enumerate() {
+        for (fname, label, kb) in items.iter() {
             let dest = dir.join(fname);
-            if dest.exists() && std::fs::metadata(&dest).map(|m| m.len() > 200).unwrap_or(false) {
+            if dest.exists()
+                && std::fs::metadata(&dest)
+                    .map(|m| m.len() > 200)
+                    .unwrap_or(false)
+            {
+                done_kb += *kb;
                 continue;
             }
-            let pct = 5 + ((idx * 85) / items.len()) as u8;
-            on_progress(label, pct);
             let url = match *fname {
                 "tokenizer.json" => format!("{}/tokenizer.json", KYUTAI_BASE_URL),
-                "eve.safetensors" => format!("{}/embeddings/eve.safetensors", KYUTAI_BASE_URL),
                 other => format!("{}/{}", ONNX_BASE_URL, other),
             };
-            download_to_file(&url, &dest)?;
+            on_progress(label, pct_of(done_kb, total_kb, 0, 85));
+            let base = done_kb;
+            let kb_this = *kb;
+            fetch::fetch_to_file(&url, &dest, |received, total| {
+                let frac = if total > 0 {
+                    (received as f64 / total as f64).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let pct = pct_of(base, total_kb, (frac * kb_this as f64) as u64, 85);
+                on_progress(label, pct);
+            })?;
+            done_kb += *kb;
         }
 
         if find_onnxruntime_dylib().is_none() {
-            on_progress("Downloading ONNX Runtime library…", 92);
+            on_progress("Downloading ONNX Runtime library...", 88);
             download_onnxruntime_into(&dir)?;
         }
 
-        on_progress("Pocket TTS (Eve) ready", 100);
+        on_progress("Pocket TTS engine ready - now pick a voice", 100);
         Ok(())
     }
 
-    /// Release resident Pocket TTS sessions to free RAM.
+    /// Download one speaker embedding (~4-8 MB) into `voices/<id>.safetensors`.
+    pub fn download_voice<F>(voice: &str, mut on_progress: F) -> Result<()>
+    where
+        F: FnMut(&str, u8),
+    {
+        if !TTS_VOICES.contains(&voice) {
+            anyhow::bail!("Unknown Pocket TTS voice '{voice}'");
+        }
+        if voice_present(voice) {
+            on_progress(&format!("{} voice ready", voice_label(voice)), 100);
+            return Ok(());
+        }
+        let dest = tts_dir().join("voices").join(format!("{voice}.safetensors"));
+        let url = format!("{}/embeddings/{voice}.safetensors", KYUTAI_BASE_URL);
+        let label = format!("Downloading {} voice...", voice_label(voice));
+        on_progress(&label, 1);
+        fetch::fetch_to_file(&url, &dest, |received, total| {
+            let pct = if total > 0 {
+                ((received as f64 / total as f64) * 100.0).clamp(1.0, 100.0) as u8
+            } else {
+                30
+            };
+            on_progress(&label, pct);
+        })?;
+        on_progress(&format!("{} voice ready", voice_label(voice)), 100);
+        Ok(())
+    }
+
+    /// Release resident Pocket TTS sessions to free RAM (auto-offload).
     pub fn unload(&self) {
         if let Ok(mut g) = self.runtime.lock() {
             if g.take().is_some() {
-                info!("Pocket TTS (Eve) unloaded");
+                info!("Pocket TTS unloaded (auto-offload)");
             }
         }
     }
 
-    /// Pre-load Pocket TTS ONNX sessions + Eve voice state so first reply is instant.
+    /// Mark a TTS download worker active/inactive (read by the dashboard
+    /// guard and the poll loop).
+    pub fn set_downloading(&self, active: bool) {
+        if let Ok(mut b) = self.busy_dl.lock() {
+            *b = active;
+        }
+    }
+
+    /// Pre-load Pocket TTS ONNX sessions + the selected voice so the first
+    /// reply is instant (same on-demand load as the STT engines).
     pub fn ensure_loaded(&self) -> Result<()> {
+        let voice = self.selected_voice();
         let mut g = self
             .runtime
             .lock()
             .map_err(|_| anyhow::anyhow!("TTS lock poisoned"))?;
-        if g.is_none() {
-            *g = Some(PocketTtsRuntime::load()?);
+        let stale = g.as_ref().map(|r| r.voice != voice).unwrap_or(true);
+        if stale {
+            *g = Some(PocketTtsRuntime::load(&voice)?);
         }
         Ok(())
     }
 
-    /// Synthesize text into 24 kHz mono f32 PCM samples using Kyutai Pocket TTS (Eve).
+    /// Synthesize text into 24 kHz mono f32 PCM samples with the selected voice.
     pub fn synthesize_to_pcm(&self, text: &str) -> Result<Vec<f32>> {
+        let voice = self.selected_voice();
         let mut g = self
             .runtime
             .lock()
             .map_err(|_| anyhow::anyhow!("TTS lock poisoned"))?;
-        if g.is_none() {
-            *g = Some(PocketTtsRuntime::load()?);
+        let stale = g.as_ref().map(|r| r.voice != voice).unwrap_or(true);
+        if stale {
+            *g = Some(PocketTtsRuntime::load(&voice)?);
         }
         let rt = g.as_ref().context("Pocket TTS runtime unavailable")?;
         let t0 = std::time::Instant::now();
         let pcm = rt.synthesize(text)?;
         info!(
-            "Pocket TTS (Eve) synthesized {:.2}s audio in {} ms",
+            "Pocket TTS ({voice}) synthesized {:.2}s audio in {} ms",
             pcm.len() as f32 / SAMPLE_RATE as f32,
             t0.elapsed().as_millis()
         );
@@ -1358,7 +1559,6 @@ fn speak_platform(text: &str) -> Result<()> {
 const REQUIRED_TTS_FILES: &[&str] = &[
     "bundle.json",
     "tokenizer.json",
-    "eve.safetensors",
     "text_conditioner.onnx",
     "flow_lm_main_int8.onnx",
     "flow_lm_flow_int8.onnx",
@@ -1381,6 +1581,42 @@ pub fn find_tts_model_dir() -> Option<PathBuf> {
     candidates.into_iter().find(|d| has_all_files(d))
 }
 
+/// Voice embedding for `voice` inside `dir`, or `None` when not downloaded.
+/// Accepts the legacy flat `eve.safetensors` layout as well as `voices/`.
+pub fn resolve_voice_file(dir: &Path, voice: &str) -> Option<PathBuf> {
+    let candidates = [
+        dir.join("voices").join(format!("{voice}.safetensors")),
+        dir.join(format!("{voice}.safetensors")),
+    ];
+    candidates.into_iter().find(|p| {
+        p.exists() && std::fs::metadata(p).map(|m| m.len() > 200).unwrap_or(false)
+    })
+}
+
+/// True when the voice embedding is installed (engine dir or the legacy
+/// verification fixture).
+pub fn voice_present(voice: &str) -> bool {
+    find_tts_model_dir()
+        .map(|d| resolve_voice_file(&d, voice).is_some())
+        .unwrap_or(false)
+        || resolve_voice_file(&std::env::temp_dir().join("pocket_tts_verify"), voice).is_some()
+}
+
+/// Every voice that is downloaded on this device (in catalog order).
+pub fn installed_voices() -> Vec<String> {
+    TTS_VOICES
+        .iter()
+        .filter(|v| voice_present(v))
+        .map(|v| v.to_string())
+        .collect()
+}
+
+/// Map `done + partial` file weights onto `0..=hi` percent.
+fn pct_of(done_kb: u64, total_kb: u64, partial_kb: u64, hi: u8) -> u8 {
+    let pct = (((done_kb + partial_kb) as f64 / total_kb as f64) * hi as f64).round();
+    pct.clamp(0.0, hi as f64) as u8
+}
+
 pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     let models_root = crate::models::catalog::models_root();
@@ -1400,7 +1636,18 @@ pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
         candidates.push(models_root.join("runtimes/parakeet/onnxruntime.dll"));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(tts_dir().join("libonnxruntime.dylib"));
+        candidates.push(models_root.join("runtimes/parakeet/libonnxruntime.dylib"));
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("libonnxruntime.dylib"));
+            }
+        }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         candidates.push(tts_dir().join("libonnxruntime.so"));
         candidates.push(models_root.join("runtimes/parakeet/libonnxruntime.so"));
@@ -1417,90 +1664,75 @@ pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-fn download_to_file(url: &str, dest: &Path) -> Result<()> {
-    let resp = ureq::get(url)
-        .set("User-Agent", "QuickSTT/1.0")
-        .timeout(std::time::Duration::from_secs(300))
-        .call()
-        .with_context(|| format!("GET {} failed", url))?;
-    let part = dest.with_extension("part");
-    if let Some(parent) = part.parent() {
-        std::fs::create_dir_all(parent)?;
+fn ort_lib_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "onnxruntime.dll"
+    } else if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else {
+        "libonnxruntime.so"
     }
-    {
-        let mut r = resp.into_reader();
-        let mut out = std::fs::File::create(&part)?;
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = r.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])?;
-        }
-        out.flush()?;
-    }
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-    std::fs::rename(&part, dest)?;
-    Ok(())
 }
 
+/// Pick the real shared library inside an ORT archive (not headers, not the
+/// static `.a`, not symlink stubs).
+fn is_ort_member(name: &str, size: u64) -> bool {
+    let file = name.rsplit('/').next().unwrap_or(name);
+    if file == ort_lib_name() {
+        return size > 1024;
+    }
+    if file.starts_with("libonnxruntime.so.") {
+        return size > 1024 * 1024;
+    }
+    if file.starts_with("libonnxruntime.") && file.ends_with(".dylib") {
+        return size > 1024 * 1024;
+    }
+    if file == "onnxruntime.dll" {
+        return size > 1024 * 1024;
+    }
+    false
+}
+
+/// Fetch + extract the ONNX Runtime shared library for THIS platform.
+///
+/// The URLs point at the `csukuangfj/onnxruntime-libs` mirror: the upstream
+/// `microsoft/onnxruntime` download URLs the old code used are gone (HTTP
+/// 404 on every OS, which is exactly why Pocket TTS never finished on Linux
+/// Mint). The Linux builds are glibc 2.17, so one download works on any
+/// distro; Windows x64/ARM64 archives contain the official DLL.
 fn download_onnxruntime_into(dir: &Path) -> Result<()> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let (url, target_name) = if cfg!(target_arch = "aarch64") {
-            (
-                "https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-linux-aarch64-1.19.2.tgz",
-                "libonnxruntime.so",
-            )
-        } else {
-            (
-                "https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-linux-x64-1.19.2.tgz",
-                "libonnxruntime.so",
-            )
-        };
-        let tgz = dir.join("ort.tgz.part");
-        download_to_file(url, &tgz)?;
-        let f = std::fs::File::open(&tgz)?;
-        let dec = flate2::read::GzDecoder::new(f);
-        let mut tar = tar::Archive::new(dec);
-        for entry in tar.entries()? {
-            let mut e = entry?;
-            let path = e.path()?.to_path_buf();
-            if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-                if fname == "libonnxruntime.so.1.19.2" || fname == "libonnxruntime.so" {
-                    let mut out = std::fs::File::create(dir.join(target_name))?;
-                    std::io::copy(&mut e, &mut out)?;
-                    break;
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&tgz);
+    let target = ort_lib_name();
+    let dest = dir.join(target);
+    if dest.exists() {
+        return Ok(());
     }
-    #[cfg(target_os = "windows")]
-    {
-        let url = if cfg!(target_arch = "aarch64") {
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-win-arm64-1.19.2.zip"
-        } else {
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-win-x64-1.19.2.zip"
-        };
-        let zip_p = dir.join("ort.zip.part");
-        download_to_file(url, &zip_p)?;
-        let f = std::fs::File::open(&zip_p)?;
-        let mut arc = zip::ZipArchive::new(f)?;
-        for i in 0..arc.len() {
-            let mut e = arc.by_index(i)?;
-            if e.name().ends_with("onnxruntime.dll") {
-                let mut out = std::fs::File::create(dir.join("onnxruntime.dll"))?;
-                std::io::copy(&mut e, &mut out)?;
-                break;
-            }
+    let mut last_err: Option<String> = None;
+    for name in onnxruntime_archives() {
+        let url = format!("{ONNXRUNTIME_BASE}/{ONNXRUNTIME_TAG}/{name}");
+        let archive = dir.join(name);
+        if let Err(e) = fetch::fetch_to_file(&url, &archive, |_, _| {}) {
+            last_err = Some(format!("{name}: {e}"));
+            continue;
         }
-        let _ = std::fs::remove_file(&zip_p);
+        let extracted = if name.ends_with(".zip") {
+            fetch::extract_from_zip(&archive, &dest, is_ort_member)
+        } else {
+            fetch::extract_from_tar_bz2(&archive, &dest, is_ort_member)
+        };
+        let _ = std::fs::remove_file(&archive);
+        match extracted {
+            Ok(n) if n > 0 => {
+                info!("Installed ONNX Runtime {} ({} bytes) from {}", target, n, name);
+                return Ok(());
+            }
+            Ok(_) => last_err = Some(format!("{name}: no {target} in archive")),
+            Err(e) => last_err = Some(format!("{name}: {e}")),
+        }
     }
-    Ok(())
+    anyhow::bail!(
+        "Could not install the ONNX Runtime library ({target}): {}",
+        last_err.unwrap_or_else(|| "no download source available".into())
+    )
 }
 
 fn num_cpus() -> usize {

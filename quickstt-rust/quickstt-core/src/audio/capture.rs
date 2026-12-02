@@ -7,14 +7,13 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use tokio::sync::mpsc;
 
-/// True when a device name looks like a real microphone (vs. monitor /
-/// loopback / virtual sinks and playback-only cards that ALSA enumerates
-/// as "inputs").
+/// Linux only: ALSA/PipeWire enumerate every monitor source, loopback and
+/// playback-only card as an "input", plus piles of pseudo-devices. A real
+/// capture device must avoid the non-mic markers AND carry one of the
+/// microphone hints (the OS default itself is added by the menu).
+#[cfg(target_os = "linux")]
 fn looks_like_mic(name: &str) -> bool {
     let n = name.to_lowercase();
-    // Monitor sources, loopback cables, virtual/placeholder devices: never
-    // microphones. This is what made the Linux list look "completely
-    // unrelated" — PipeWire exposes every monitor source as an input.
     const NON_MIC: &[&str] = &[
         "monitor",
         "loopback",
@@ -29,10 +28,6 @@ fn looks_like_mic(name: &str) -> bool {
         "virtual-audio",
         "turtle",
         "play valve",
-        // Playback-only cards/devices ALSA still lists as capture-capable.
-        // A real mic is an analog input ("analog"), never a digital
-        // surround/HDMI output. "default" duplicates the System Default row
-        // the menus add themselves — never list it as its own entry.
         "hdmi",
         "surround",
         "digital",
@@ -40,7 +35,8 @@ fn looks_like_mic(name: &str) -> bool {
         "output",
         "speaker",
         "headphone",
-        "headset",
+        // No "headset": a Bluetooth headset's HFP microphone is a real
+        // capture device, and "headset mic" is one of the MIC_HINT markers.
         "camera",
         "v4l2",
         "video",
@@ -53,12 +49,6 @@ fn looks_like_mic(name: &str) -> bool {
     if n.trim() == "default" || n.trim() == "pulse" || n.trim() == "pipewire" {
         return false;
     }
-    // Allowlist: ALSA/PipeWire enumerate many pseudo-devices ("PipeWire
-    // Stream", "PulseAudio Volume", "JACK", "default:CARD", ...). A real
-    // capture device always carries one of these markers — the Mint
-    // result "a bunch of weird non-existent mic options" was those
-    // pseudo-devices. The OS default itself (always a real capture) is
-    // added separately by the caller.
     const MIC_HINT: &[&str] = &[
         "mic",
         "microphone",
@@ -68,10 +58,33 @@ fn looks_like_mic(name: &str) -> bool {
         "builtin",
         "headset mic",
     ];
-    if MIC_HINT.iter().any(|p| n.contains(p)) {
-        return true;
-    }
-    false
+    MIC_HINT.iter().any(|p| n.contains(p))
+}
+
+/// Windows / macOS: WASAPI and CoreAudio enumerate real capture endpoints
+/// only — there is no monitor/loopback storm and no per-(device, rate)
+/// duplication. A plain "obviously not a microphone" blacklist is correct
+/// here. Running the Linux allowlist on these names (the old shared
+/// function) silently dropped every WASAPI device that did not literally
+/// contain "mic"/"array"/"analog" — e.g. "Headset (Hands-Free AG Audio)" —
+/// which is why Windows showed only "System default".
+#[cfg(not(target_os = "linux"))]
+fn looks_like_mic(name: &str) -> bool {
+    let n = name.to_lowercase();
+    const NON_MIC: &[&str] = &[
+        "monitor",
+        "loopback",
+        "stereo mix",
+        "what u hear",
+        "what you hear",
+        "wave out",
+        "sound mapper",
+        "virtual",
+        "aggregate",
+        "null",
+        "dummy",
+    ];
+    !NON_MIC.iter().any(|p| n.contains(p))
 }
 
 #[cfg(target_os = "linux")]
@@ -154,11 +167,15 @@ pub fn list_input_devices() -> Vec<String> {
         for d in devices {
             if let Ok(n) = d.name() {
                 let n = n.trim().to_string();
-                if !n.is_empty() && looks_like_mic(&n) {
+                if n.is_empty() || !looks_like_mic(&n) {
+                    continue;
+                }
+                #[cfg(target_os = "linux")]
+                {
                     // ALSA enumerates the same card once per (device, sample
                     // format, rate) — e.g. "HDA Intel PCH: ALC236 Analog
                     // (hw:0,0)" and "... (hw:0,1)" are the one mic seen
-                    // twice. Dedupe on the name stripped of its "(hw…)"
+                    // twice. Dedupe on the name stripped of its "(hw...)"
                     // suffix so the menu shows the mic once.
                     let key: String = n
                         .split('(')
@@ -176,19 +193,31 @@ pub fn list_input_devices() -> Vec<String> {
                     }) {
                         continue;
                     }
-                    names.push(n);
                 }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    // WASAPI endpoints are unique; only collapse a genuinely
+                    // identical repeat, never "Microphone (Realtek)" vs
+                    // "Microphone (USB Audio)".
+                    if names.iter().any(|e: &String| e.eq_ignore_ascii_case(&n)) {
+                        continue;
+                    }
+                }
+                names.push(n);
             }
         }
     }
-    // One physical analog mic seen under several ALSA names ("… Analog
-    // (hw…)" + "Built-in Audio Analog Stereo") is still one mic: keep a
-    // single analog entry so the menu does not list it twice.
-    if let Some(first_entry) = names.iter().find(|n| n.to_lowercase().contains("analog")) {
-        let keep = first_entry.clone();
-        names.retain(|n| n == &keep || !n.to_lowercase().contains("analog"));
+    #[cfg(target_os = "linux")]
+    {
+        // One physical analog mic seen under several ALSA names ("... Analog
+        // (hw...)" + "Built-in Audio Analog Stereo") is still one mic: keep a
+        // single analog entry so the menu does not list it twice.
+        if let Some(first_entry) = names.iter().find(|n| n.to_lowercase().contains("analog")) {
+            let keep = first_entry.clone();
+            names.retain(|n| n == &keep || !n.to_lowercase().contains("analog"));
+        }
     }
-    // OS default first (when present) so "System default" ~= names[0].
+        // OS default first (when present) so "System default" ~= names[0].
     if let Some(def) = host.default_input_device() {
         if let Ok(dn) = def.name() {
             if let Some(i) = names.iter().position(|n| n == &dn) {

@@ -9,10 +9,10 @@ use crate::actions::brightness::{apply_brightness, BrightnessOp};
 use crate::actions::media::{open_candidate, play_media, MediaPrefs};
 use crate::actions::volume::{apply_volume, VolumeOp};
 use crate::actions::{ActionOutcome, MediaCandidate};
+use crate::models::fetch;
 use anyhow::{Context, Result};
 use libloading::Library;
 use std::ffi::{CStr, CString};
-use std::io::{Read, Write};
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -204,7 +204,9 @@ impl AssistantEngine {
         find_library().is_some() && find_model().is_some()
     }
 
-    /// Download `needle3.cact` and extract `libcactus.{dll,so}` from the official wheel.
+    /// Download `needle3.cact` and extract `libcactus.{dll,so}` from the
+    /// official wheel. Byte-accurate progress: the 35 MB model fills 0-80%,
+    /// the runtime wheel 82-95%, then "ready".
     pub fn download_assets<F>(mut on_progress: F) -> Result<()>
     where
         F: FnMut(&str, u8),
@@ -212,21 +214,37 @@ impl AssistantEngine {
         let dir = assistant_dir();
         std::fs::create_dir_all(&dir)?;
 
-        // 1. Download needle3.cact if not already present (35.3 MB).
+        // 1. Model weights (35.3 MB).
         let model_dest = dir.join("needle3.cact");
         if find_model().is_none() {
-            on_progress("Downloading Needle 3 model (35 MB)…", 10);
-            download_to_file(NEEDLE3_URL, &model_dest)?;
+            let label = "Downloading Needle 3 model (35 MB)...";
+            on_progress(label, 1);
+            fetch::fetch_to_file(NEEDLE3_URL, &model_dest, |received, total| {
+                let pct = if total > 0 {
+                    ((received as f64 / total as f64) * 80.0).clamp(1.0, 80.0) as u8
+                } else {
+                    40
+                };
+                on_progress(label, pct);
+            })?;
             info!("Downloaded needle3.cact to {}", model_dest.display());
         }
 
-        // 2. Download & extract libcactus from cactus_runtime wheel (~2 MB).
+        // 2. Cactus runtime shared library from the official wheel (~2 MB).
         let lib_dest = dir.join(lib_filename());
         if find_library().is_none() {
-            on_progress("Downloading Cactus runtime library…", 75);
+            let label = "Downloading Cactus runtime library...";
+            on_progress(label, 82);
             let whl_url = cactus_wheel_url()?;
-            let whl_tmp = dir.join("cactus_runtime.whl.part");
-            download_to_file(whl_url, &whl_tmp)?;
+            let whl_tmp = dir.join("cactus_runtime.whl");
+            fetch::fetch_to_file(whl_url, &whl_tmp, |received, total| {
+                let pct = if total > 0 {
+                    (80.0 + (received as f64 / total as f64) * 15.0) as u8
+                } else {
+                    88
+                };
+                on_progress(label, pct.min(95));
+            })?;
             extract_cactus_lib_from_wheel(&whl_tmp, &lib_dest)?;
             let _ = std::fs::remove_file(&whl_tmp);
             info!("Extracted {} to {}", lib_filename(), lib_dest.display());
@@ -702,58 +720,15 @@ pub fn find_model() -> Option<PathBuf> {
         .find(|p| p.exists() && std::fs::metadata(p).map(|m| m.len() > 1_000_000).unwrap_or(false))
 }
 
-fn download_to_file(url: &str, dest: &Path) -> Result<()> {
-    let resp = ureq::get(url)
-        .set("User-Agent", "QuickSTT/1.0")
-        .timeout(std::time::Duration::from_secs(300))
-        .call()
-        .with_context(|| format!("GET {} failed", url))?;
-    let part = dest.with_extension("part");
-    if let Some(parent) = part.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    {
-        let mut reader = resp.into_reader();
-        let mut out = std::fs::File::create(&part)?;
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])?;
-        }
-        out.flush()?;
-    }
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-    std::fs::rename(&part, dest)?;
-    Ok(())
-}
-
 fn extract_cactus_lib_from_wheel(whl_path: &Path, dest: &Path) -> Result<()> {
-    let f = std::fs::File::open(whl_path)?;
-    let mut archive = zip::ZipArchive::new(f)?;
-    let target_name = lib_filename();
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        if entry.name().ends_with(target_name) {
-            let mut out = std::fs::File::create(dest)?;
-            std::io::copy(&mut entry, &mut out)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(m) = std::fs::metadata(dest) {
-                    let mut p = m.permissions();
-                    p.set_mode(p.mode() | 0o755);
-                    let _ = std::fs::set_permissions(dest, p);
-                }
-            }
-            return Ok(());
-        }
+    let target = lib_filename();
+    let n = fetch::extract_from_zip(whl_path, dest, |name, size| {
+        name.rsplit('/').next() == Some(target) && size > 4096
+    })?;
+    if n == 0 {
+        anyhow::bail!("{} not found inside cactus wheel", target);
     }
-    anyhow::bail!("{} not found inside cactus wheel", target_name)
+    Ok(())
 }
 
 fn num_cpus() -> usize {

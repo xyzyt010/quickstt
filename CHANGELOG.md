@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.0.0-alpha.64] — 2026-12-03
+
+### Desktop — Fixed
+- **Pocket TTS / Needle 3 runtime downloads on every OS**: the shared downloader no longer deletes its own `.part` file. `dest.with_extension("part")` returned the SAME path when the destination already ended in `.part` (`cactus_runtime.whl.part`, `ort.zip.part`), so the code deleted the fresh download and then failed the rename — the 125 MB TTS weights landed on Linux Mint but `libcactus.so` / `libonnxruntime.so` never did. Downloads now stream to `<dest>.part`, rename atomically and have no whole-file timeout.
+- **Dead ONNX Runtime URLs replaced**: `microsoft/onnxruntime` release assets return HTTP 404 on every platform (the repo is gone). Pocket TTS now fetches the official shared library from `csukuangfj/onnxruntime-libs` — **glibc 2.17** builds for Linux x64/ARM64 (works on any distro) and the official DLL archives for Windows x64/ARM64 — with a `.zip`/`.tar.bz2` fallback list.
+- **Windows microphone list**: the Linux-only ALSA/PipeWire allowlist no longer runs on WASAPI. It silently dropped every endpoint whose name lacked "mic"/"array"/"analog" (e.g. "Headset (Hands-Free AG Audio)"), which is why Windows showed only "System default". Windows/macOS now enumerate all real capture devices with a plain non-mic blacklist; Linux keeps its monitor/loopback filtering.
+- **Linux Mint right-click menu position**: the pill menu, submenu flyout and tray menu re-apply their geometry after the X11 override-redirect remap. `set_position()` before the first map is a no-op on X11, so the menu opened centred on Mint; it now opens anchored to the pill/cursor exactly like Windows.
+
+### Desktop — Added & Improved
+- **Pocket TTS split into engine + voice**: "Download Pocket TTS" fetches the ~125 MB ONNX engine with a real 0-100% progress bar; a speaker dropdown lists all 27 official voices and "Download Voice" fetches only the selected speaker embedding (~4-8 MB), also with a 0-100% bar. Eve stays the default. Selection persists (`ttsVoice`).
+- **Needle 3 download progress**: explicit 0-100% progress bar in the Agentic section (model 0-80%, Cactus runtime 82-95%).
+- **Long menu lists scroll**: Microphone/Model submenus are capped at 9 rows (~1.3x the 264px menu), scroll with the wheel/drag, and show a thin edge scrollbar — a 2px faint position line when idle that grows into a 5px thumb while the pointer is over the edge.
+- **"Active" marker fixed**: the submenu marker is now the full word "Active" in subtle grey (no longer clipped to "activ").
+- **One onboard/offload contract**: Needle 3 and Pocket TTS release their RAM on the same idle auto-offload as the STT engines and reload on the next command/reply.
+
 ## [2.0.0-alpha.63] — 2026-12-02
 
 ### Desktop — Fixed

@@ -161,9 +161,13 @@ pub struct Settings {
     /// Enable the local Needle 3 voice assistant (Ctrl+Alt+Space).
     #[serde(default = "default_assistant_enabled")]
     pub assistant_enabled: bool,
-    /// Speak assistant replies via Kyutai Pocket TTS (Eve voice).
+    /// Speak assistant replies via Kyutai Pocket TTS.
     #[serde(default = "default_tts_enabled")]
     pub tts_enabled: bool,
+    /// Selected Pocket TTS speaker id (`eve`, `anna`, `mary`, ...). The voice
+    /// embedding is a small separate download; the engine is shared.
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
     /// Preferred browser for media playback ("auto", "brave", "chrome", "firefox").
     #[serde(default = "default_browser_pref")]
     pub browser_pref: String,
@@ -219,6 +223,7 @@ fn default_selected_language() -> String { "Auto".to_string() }
 fn default_show_widget() -> bool { true }
 fn default_assistant_enabled() -> bool { true }
 fn default_tts_enabled() -> bool { true }
+fn default_tts_voice() -> String { "eve".to_string() }
 fn default_browser_pref() -> String { "auto".to_string() }
 fn default_profile_auto() -> String { "auto".to_string() }
 fn default_media_platform() -> String { "youtube".to_string() }
@@ -304,6 +309,7 @@ impl Default for Settings {
             show_widget: true,
             assistant_enabled: true,
             tts_enabled: true,
+            tts_voice: "eve".to_string(),
             browser_pref: "auto".to_string(),
             brave_profile: "auto".to_string(),
             chrome_profile: "auto".to_string(),
@@ -535,6 +541,9 @@ impl Settings {
         settings.show_widget = read_bool(key, "showWidget").unwrap_or(true);
         settings.assistant_enabled = read_bool(key, "assistantEnabled").unwrap_or(true);
         settings.tts_enabled = read_bool(key, "ttsEnabled").unwrap_or(true);
+        settings.tts_voice = read_string(key, "ttsVoice")
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(default_tts_voice);
         settings.browser_pref = read_string(key, "browserPref").unwrap_or_else(|| "auto".to_string());
         settings.brave_profile = read_string(key, "braveProfile").unwrap_or_else(|| "auto".to_string());
         settings.chrome_profile = read_string(key, "chromeProfile").unwrap_or_else(|| "auto".to_string());
@@ -789,6 +798,11 @@ impl Settings {
             }
             "ttsEnabled" | "tts_enabled" => {
                 self.tts_enabled = value.eq_ignore_ascii_case("true") || value == "1"
+            }
+            "ttsVoice" | "tts_voice" => {
+                if !value.trim().is_empty() {
+                    self.tts_voice = value.to_string();
+                }
             }
             "browserPref" | "browser_pref" => self.browser_pref = value.to_string(),
             "braveProfile" | "brave_profile" => self.brave_profile = value.to_string(),
@@ -1048,6 +1062,7 @@ impl Settings {
             let _ = write_str("showWidget", if self.show_widget { "true" } else { "false" });
             let _ = write_str("assistantEnabled", if self.assistant_enabled { "true" } else { "false" });
             let _ = write_str("ttsEnabled", if self.tts_enabled { "true" } else { "false" });
+            let _ = write_str("ttsVoice", &self.tts_voice);
             let _ = write_str("browserPref", &self.browser_pref);
             let _ = write_str("braveProfile", &self.brave_profile);
             let _ = write_str("chromeProfile", &self.chrome_profile);

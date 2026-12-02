@@ -217,6 +217,12 @@ export component PillMenu inherits Window {
 
 // MenuFlyout — submenu panel shared by Microphone + Model. Rust sets the
 // header, items, selection, size and screen position on every open.
+//
+// Long lists (30 microphones, 40 models) never grow past ~1.3x the
+// right-click menu height: the panel is capped at `visible_count` rows and
+// the rest scrolls. The scrollbar is an edge bar: a 2px faint position line
+// while idle, growing into a smooth 5px thumb when the pointer is over the
+// right edge.
 export component MenuFlyout inherits Window {
     title: "";
     width: 264px;
@@ -230,8 +236,17 @@ export component MenuFlyout inherits Window {
     in property <[string]> items: [];
     in property <int> item_count: 0;
     in property <int> selected_idx: -1;
+    /// Rows that fit before scrolling (Rust caps this at 9 = ~1.3x menu).
+    in property <int> visible_count: 9;
+    /// Two-way with the Flickable: Rust reads it to place the thin thumb.
+    in-out property <length> scroll_pos: 0px;
+    /// 0..1 scroll position of the visible window (set by Rust each tick).
+    in property <float> scroll_frac: 0.0;
+    in-out property <bool> edge_hover: false;
 
     callback item_clicked(int);
+
+    property <int> vc: visible_count <= 0 ? 1 : visible_count;
 
     Rectangle {
         x: 0;
@@ -245,7 +260,7 @@ export component MenuFlyout inherits Window {
         x: 0px;
         y: 0px;
         width: 264px;
-        height: (44 + item_count * 32) * 1px;
+        height: (44 + vc * 32) * 1px;
         border-radius: 12px;
         background: #1B1B1C;
         opacity: fly_op;
@@ -266,42 +281,74 @@ export component MenuFlyout inherits Window {
         }
         Rectangle { x: 12px; y: 31px; width: 240px; height: 1px; background: #2A2A2C; }
 
-        VerticalLayout {
+        // Scrollable rows (wheel + drag); the panel itself stays capped.
+        flick := Flickable {
             x: 6px;
             y: 38px;
             width: 252px;
-            spacing: 0px;
-            for i in item_count: Rectangle {
-                height: 32px;
-                border-radius: 7px;
-                background: fi.has-hover ? #3A3A3E : (i == selected_idx ? #454545 : transparent);
-                animate background { duration: 100ms; }
-                fi := TouchArea {
-                    clicked => { item_clicked(i); }
-                    mouse-cursor: pointer;
-                }
-                Text {
-                    x: 10px;
-                    width: 196px;
+            height: vc * 32px;
+            viewport-height: item_count * 32px;
+            viewport-y <=> root.scroll_pos;
+            interactive: item_count > vc;
+
+            VerticalLayout {
+                spacing: 0px;
+                for i in item_count: Rectangle {
                     height: 32px;
-                    text: items[i];
-                    color: #FFFFFF;
-                    font-size: 14px;
-                    font-weight: i == selected_idx ? 700 : 400;
-                    vertical-alignment: center;
-                    overflow: elide;
+                    border-radius: 7px;
+                    background: fi.has-hover ? #3A3A3E : (i == selected_idx ? #454545 : transparent);
+                    animate background { duration: 100ms; }
+                    fi := TouchArea {
+                        clicked => { item_clicked(i); }
+                        mouse-cursor: pointer;
+                    }
+                    Text {
+                        x: 10px;
+                        width: 186px;
+                        height: 32px;
+                        text: items[i];
+                        color: #FFFFFF;
+                        font-size: 14px;
+                        font-weight: i == selected_idx ? 700 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if i == selected_idx: Text {
+                        x: 194px;
+                        width: 52px;
+                        height: 32px;
+                        text: "Active";
+                        color: #8A8A8A;
+                        font-size: 11px;
+                        font-weight: 500;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
                 }
-                if i == selected_idx: Text {
-                    x: 206px;
-                    width: 36px;
-                    height: 32px;
-                    text: "ACTIVE";
-                    color: #FFFFFF;
-                    font-size: 12px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
+            }
+        }
+
+        // Thin edge scrollbar: faint 2px line → 5px thumb on edge hover.
+        Rectangle {
+            x: 257px;
+            y: 38px;
+            width: root.edge_hover ? 5px : 2px;
+            height: vc * 32px;
+            background: transparent;
+            animate width { duration: 120ms; easing: ease-out; }
+            TouchArea {
+                changed has-hover => { root.edge_hover = self.has-hover; }
+            }
+            Rectangle {
+                x: 1px;
+                y: (parent.height - self.height) * root.scroll_frac;
+                width: parent.width - 2px;
+                height: (item_count <= root.vc)
+                    ? parent.height
+                    : max(18px, parent.height * (1.0 * root.vc / (item_count <= 0 ? 1 : item_count)));
+                border-radius: 3px;
+                background: root.edge_hover ? #B0B0B0 : #3C3C40;
+                animate background { duration: 120ms; }
             }
         }
     }

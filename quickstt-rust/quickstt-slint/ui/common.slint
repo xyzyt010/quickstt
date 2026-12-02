@@ -39,7 +39,12 @@ export component ChevronDropdown inherits Rectangle {
     in-out property <bool> expanded: false;
     callback selected(string);
 
-    height: root.expanded && root.enabled ? (42px + root.model.length * 38px + 6px) : 40px;
+    // Long catalogs (e.g. 27 Pocket TTS voices) scroll inside the dropdown
+    // instead of growing the card by a thousand pixels.
+    property <int> max-rows: 8;
+    property <int> shown-rows: root.model.length <= root.max-rows ? root.model.length : root.max-rows;
+    property <length> list-height: (root.model.length <= root.max-rows ? root.model.length : root.max-rows) * 38px;
+    height: root.expanded && root.enabled ? (42px + root.list-height + 6px) : 40px;
     animate height { duration: 160ms; easing: ease-out; }
     border-radius: 8px;
     background: #141414;
@@ -81,11 +86,15 @@ export component ChevronDropdown inherits Rectangle {
         }
     }
 
-    // Options list (only when expanded)
-    if root.expanded : VerticalLayout {
+    // Options list (only when expanded). Flickable so long lists scroll.
+    if root.expanded : Flickable {
         x: 4px;
         y: 44px;
         width: parent.width - 8px;
+        height: root.list-height;
+        viewport-height: root.model.length * 38px;
+        interactive: root.model.length > root.max-rows;
+        VerticalLayout {
         spacing: 2px;
         for opt[i] in root.model : Rectangle {
             height: 36px;
@@ -112,6 +121,7 @@ export component ChevronDropdown inherits Rectangle {
                 }
                 mouse-cursor: pointer;
             }
+        }
         }
     }
 }

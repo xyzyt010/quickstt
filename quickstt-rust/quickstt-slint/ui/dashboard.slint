@@ -283,6 +283,18 @@ export component DashboardWidget inherits Window {
     in property <int> selected-firefox-profile: 0;
     in property <bool> assistant-model-ready: false;
     in property <bool> tts-model-ready: false;
+    // 0-100 progress bars for the three explicit downloads. Separate from
+    // `download-progress` (the STT model bar) so nothing overlaps.
+    in property <bool> assistant-downloading: false;
+    in property <int> assistant-progress: 0;
+    in property <bool> tts-engine-downloading: false;
+    in property <int> tts-engine-progress: 0;
+    in property <bool> tts-voice-downloading: false;
+    in property <int> tts-voice-progress: 0;
+    in property <bool> tts-voice-ready: false;
+    // Pocket TTS speakers (labels) + the selected one.
+    in property <[string]> tts-voices: ["Eve"];
+    in property <int> tts-voice-index: 0;
     in property <string> assistant-status: "";
     in property <[AssistantOptionRow]> assistant-options: [];
     in property <int> agent-wakeword-index: 0;
@@ -414,6 +426,8 @@ export component DashboardWidget inherits Window {
     callback set-firefox-profile(int);
     callback download-assistant();
     callback download-tts();
+    callback download-tts-voice();
+    callback set-tts-voice(int);
     callback select-assistant-option(int);
     callback set-agent-wakeword(int);
     callback set-stt-sleepword(string);
@@ -1255,65 +1269,187 @@ export component DashboardWidget inherits Window {
                                     }
                                 }
 
-                                // Offline Model Status & Downloads (Needle 3 + Pocket TTS Eve)
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    Text {
-                                        text: root.assistant-model-ready ? "Needle 3 AI: Ready" : "Needle 3 AI: Not installed";
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        color: root.assistant-model-ready ? #FFFFFF : #9A9A9A;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-                                    if !root.assistant-model-ready : Rectangle {
-                                        width: 170px;
-                                        height: 34px;
-                                        border-radius: 15px;
-                                        background: dl_asst.has-hover ? #E4E4E4 : #FFFFFF;
-                                        animate background { duration: 130ms; easing: ease-out; }
+                                // Offline model status & downloads: Needle 3 and
+                                // the Pocket TTS engine + selected voice. Each
+                                // download owns a thin 0-100% bar.
+                                VerticalLayout {
+                                    spacing: 8px;
+                                    // ── Needle 3 ──
+                                    HorizontalLayout {
+                                        spacing: 12px;
                                         Text {
-                                            text: "Download Needle 3";
-                                            font-size: 13.5px;
+                                            text: root.assistant-model-ready ? "Needle 3 AI: Ready" : "Needle 3 AI: Not installed";
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            color: root.assistant-model-ready ? #FFFFFF : #9A9A9A;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        if !root.assistant-model-ready && !root.assistant-downloading : Rectangle {
+                                            width: 170px;
+                                            height: 34px;
+                                            border-radius: 15px;
+                                            background: dl_asst.has-hover ? #E4E4E4 : #FFFFFF;
+                                            animate background { duration: 130ms; easing: ease-out; }
+                                            Text {
+                                                text: "Download Needle 3";
+                                                font-size: 13.5px;
+                                                font-weight: 700;
+                                                color: #000000;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            dl_asst := TouchArea {
+                                                clicked => { root.download-assistant(); }
+                                                mouse-cursor: pointer;
+                                            }
+                                        }
+                                    }
+                                    if root.assistant-downloading : HorizontalLayout {
+                                        spacing: 10px;
+                                        Rectangle {
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: #1F1F1F;
+                                            horizontal-stretch: 1;
+                                            Rectangle {
+                                                x: 0px; y: 0px;
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                width: parent.width * root.assistant-progress / 100;
+                                                background: #FFFFFF;
+                                            }
+                                        }
+                                        Text {
+                                            text: root.assistant-progress + "%";
+                                            font-size: 13px;
                                             font-weight: 700;
-                                            color: #000000;
-                                            horizontal-alignment: center;
+                                            color: #FFFFFF;
+                                            min-width: 44px;
                                             vertical-alignment: center;
                                         }
-                                        dl_asst := TouchArea {
-                                            clicked => { root.download-assistant(); }
-                                            mouse-cursor: pointer;
-                                        }
                                     }
-                                }
 
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    Text {
-                                        text: root.tts-model-ready ? "Pocket TTS (Eve): Ready" : "Pocket TTS (Eve): Not installed";
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        color: root.tts-model-ready ? #FFFFFF : #9A9A9A;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-                                    if !root.tts-model-ready : Rectangle {
-                                        width: 170px;
-                                        height: 34px;
-                                        border-radius: 15px;
-                                        background: dl_tts.has-hover ? #E4E4E4 : #FFFFFF;
-                                        animate background { duration: 130ms; easing: ease-out; }
+                                    // ── Pocket TTS engine ──
+                                    HorizontalLayout {
+                                        spacing: 12px;
                                         Text {
-                                            text: "Download Eve Voice";
-                                            font-size: 13.5px;
+                                            text: root.tts-model-ready ? "Pocket TTS: Ready" : "Pocket TTS: Not installed";
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            color: root.tts-model-ready ? #FFFFFF : #9A9A9A;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        if !root.tts-model-ready && !root.tts-engine-downloading : Rectangle {
+                                            width: 200px;
+                                            height: 34px;
+                                            border-radius: 15px;
+                                            background: dl_tts.has-hover ? #E4E4E4 : #FFFFFF;
+                                            animate background { duration: 130ms; easing: ease-out; }
+                                            Text {
+                                                text: "Download Pocket TTS";
+                                                font-size: 13.5px;
+                                                font-weight: 700;
+                                                color: #000000;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            dl_tts := TouchArea {
+                                                clicked => { root.download-tts(); }
+                                                mouse-cursor: pointer;
+                                            }
+                                        }
+                                    }
+                                    if root.tts-engine-downloading : HorizontalLayout {
+                                        spacing: 10px;
+                                        Rectangle {
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: #1F1F1F;
+                                            horizontal-stretch: 1;
+                                            Rectangle {
+                                                x: 0px; y: 0px;
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                width: parent.width * root.tts-engine-progress / 100;
+                                                background: #FFFFFF;
+                                            }
+                                        }
+                                        Text {
+                                            text: root.tts-engine-progress + "%";
+                                            font-size: 13px;
                                             font-weight: 700;
-                                            color: #000000;
-                                            horizontal-alignment: center;
+                                            color: #FFFFFF;
+                                            min-width: 44px;
                                             vertical-alignment: center;
                                         }
-                                        dl_tts := TouchArea {
-                                            clicked => { root.download-tts(); }
-                                            mouse-cursor: pointer;
+                                    }
+
+                                    // ── Pocket TTS voice (engine must be ready) ──
+                                    if root.tts-model-ready : HorizontalLayout {
+                                        spacing: 12px;
+                                        Text {
+                                            text: "Voice:";
+                                            font-size: 14px;
+                                            color: #9A9A9A;
+                                            vertical-alignment: center;
+                                            min-width: 52px;
+                                        }
+                                        ChevronDropdown {
+                                            model: root.tts-voices;
+                                            current-index: root.tts-voice-index;
+                                            selected(v) => { root.set-tts-voice(self.current-index); }
+                                        }
+                                        if root.tts-voice-ready : Text {
+                                            text: "Downloaded";
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            color: #7A7A7A;
+                                            vertical-alignment: center;
+                                        }
+                                        if !root.tts-voice-ready && !root.tts-voice-downloading : Rectangle {
+                                            width: 160px;
+                                            height: 34px;
+                                            border-radius: 15px;
+                                            background: dl_voice.has-hover ? #E4E4E4 : #FFFFFF;
+                                            animate background { duration: 130ms; easing: ease-out; }
+                                            Text {
+                                                text: "Download Voice";
+                                                font-size: 13.5px;
+                                                font-weight: 700;
+                                                color: #000000;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            dl_voice := TouchArea {
+                                                clicked => { root.download-tts-voice(); }
+                                                mouse-cursor: pointer;
+                                            }
+                                        }
+                                    }
+                                    if root.tts-voice-downloading : HorizontalLayout {
+                                        spacing: 10px;
+                                        Rectangle {
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: #1F1F1F;
+                                            horizontal-stretch: 1;
+                                            Rectangle {
+                                                x: 0px; y: 0px;
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                width: parent.width * root.tts-voice-progress / 100;
+                                                background: #FFFFFF;
+                                            }
+                                        }
+                                        Text {
+                                            text: root.tts-voice-progress + "%";
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                            color: #FFFFFF;
+                                            min-width: 44px;
+                                            vertical-alignment: center;
                                         }
                                     }
                                 }

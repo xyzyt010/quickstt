@@ -129,10 +129,21 @@ pub struct AppState {
     pub assistant_options: Vec<crate::actions::MediaCandidate>,
     /// Bumped each time a new assistant reply lands so the UI shows a brief pill alert.
     pub assistant_reply_seq: u64,
+    /// Pocket TTS *engine* download (dashboard progress bar, 0-100).
+    pub tts_engine_downloading: bool,
+    pub tts_engine_progress: u8,
+    /// Selected Pocket TTS *voice* download (dashboard progress bar, 0-100).
+    pub tts_voice_downloading: bool,
+    pub tts_voice_progress: u8,
+    /// Needle 3 model + runtime download (dashboard progress bar, 0-100).
+    pub assistant_downloading: bool,
+    pub assistant_download_progress: u8,
 }
 
 impl AppState {
     pub fn new(settings: Settings) -> Self {
+        // Restore the persisted Pocket TTS speaker before anything can speak.
+        crate::models::tts::TtsEngine::global().set_voice(&settings.tts_voice);
         Self {
             mode: AppMode::Idle,
             transcript_buffer: String::new(),
@@ -184,6 +195,12 @@ impl AppState {
             assistant_last_reply: String::new(),
             assistant_options: Vec::new(),
             assistant_reply_seq: 0,
+            tts_engine_downloading: false,
+            tts_engine_progress: 0,
+            tts_voice_downloading: false,
+            tts_voice_progress: 0,
+            assistant_downloading: false,
+            assistant_download_progress: 0,
         }
     }
 }
@@ -239,8 +256,12 @@ pub enum OrchestratorCommand {
     AssistantSelectOption(usize),
     /// Download Needle 3 + Cactus runtime assets in the background.
     DownloadAssistant,
-    /// Download Kyutai Pocket TTS (Eve voice) + ONNX runtime in the background.
+    /// Download the Kyutai Pocket TTS engine + ONNX runtime in the background.
     DownloadTts,
+    /// Select the Pocket TTS speaker (persisted) and drop a stale runtime.
+    SelectTtsVoice(String),
+    /// Download the selected speaker embedding in the background.
+    DownloadTtsVoice,
 }
 
 pub struct AppOrchestrator {
@@ -271,6 +292,12 @@ fn unload_all_workers() {
     crate::models::engine::canary_unload();
     crate::models::engine::canary_qwen_unload();
     crate::models::engine::photon_unload();
+    // The Agentic assistant (Needle 3) and Pocket TTS follow the SAME
+    // onboard/offload contract as the STT workers: they load on first use and
+    // release their RAM on the configured idle offload, re-arming lazily on
+    // the next command/reply. `unload()` is a cheap no-op when not resident.
+    crate::models::assistant::AssistantEngine::global().unload();
+    crate::models::tts::TtsEngine::global().unload();
 }
 
 fn model_name_matches(configured: &str, catalog_name: &str) -> bool {    let configured = configured.trim();
@@ -2016,6 +2043,20 @@ impl AppOrchestrator {
                 OrchestratorCommand::DownloadTts => {
                     spawn_tts_download(Arc::clone(&state));
                 }
+                OrchestratorCommand::SelectTtsVoice(voice) => {
+                    crate::models::tts::TtsEngine::global().set_voice(&voice);
+                    if let Ok(mut s) = state.lock() {
+                        s.settings.tts_voice = voice;
+                        let _ = s.settings.save_all();
+                    }
+                }
+                OrchestratorCommand::DownloadTtsVoice => {
+                    let voice = state
+                        .lock()
+                        .map(|s| s.settings.tts_voice.clone())
+                        .unwrap_or_else(|_| crate::models::tts::DEFAULT_TTS_VOICE.to_string());
+                    spawn_tts_voice_download(Arc::clone(&state), voice);
+                }
             }
         }
     }
@@ -2039,19 +2080,35 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str) {
 
     if !AssistantEngine::assets_present() {
         if let Ok(mut s) = state.lock() {
-            s.assistant_status = "Downloading Needle 3 model…".into();
+            s.assistant_downloading = true;
+            s.assistant_download_progress = 0;
+            s.assistant_status = "Downloading Needle 3 model...".into();
         }
-        if let Err(e) = AssistantEngine::download_assets(|msg, pct| {
-            if let Ok(mut s) = state.lock() {
+        let st_cb = Arc::clone(state);
+        let res = AssistantEngine::download_assets(move |msg, pct| {
+            if let Ok(mut s) = st_cb.lock() {
+                s.assistant_download_progress = pct;
                 s.assistant_status = format!("{} ({}%)", msg, pct);
             }
-        }) {
+        });
+        if let Ok(mut s) = state.lock() {
+            s.assistant_downloading = false;
+            if res.is_ok() {
+                s.assistant_download_progress = 100;
+            }
+        }
+        if let Err(e) = res {
             warn!("Needle 3 auto-download failed: {}", e);
         }
     }
 
-    if tts_enabled && !TtsEngine::assets_present() {
-        spawn_tts_download(Arc::clone(state));
+    if tts_enabled {
+        if !TtsEngine::assets_present() {
+            spawn_tts_download(Arc::clone(state));
+        } else if !TtsEngine::global().voice_ready() {
+            let voice = TtsEngine::global().selected_voice();
+            spawn_tts_voice_download(Arc::clone(state), voice);
+        }
     }
 
     let action = match AssistantEngine::global().process_command(query_text) {
@@ -2179,7 +2236,10 @@ fn spawn_assistant_download(state: Arc<Mutex<AppState>>) {
         }
         return;
     }
-    let busy = state.lock().map(|s| s.is_downloading).unwrap_or(false);
+    let busy = state
+        .lock()
+        .map(|s| s.assistant_downloading || s.is_downloading)
+        .unwrap_or(false);
     if busy {
         return;
     }
@@ -2187,29 +2247,30 @@ fn spawn_assistant_download(state: Arc<Mutex<AppState>>) {
         .name("dl-needle3".to_string())
         .spawn(move || {
             if let Ok(mut s) = state.lock() {
-                s.is_downloading = true;
+                s.assistant_downloading = true;
+                s.assistant_download_progress = 0;
                 s.download_name = "Needle 3 AI".into();
-                s.download_progress = 0;
-                s.download_status = "Starting Needle 3 download…".into();
+                s.download_status = "Starting Needle 3 download...".into();
                 s.assistant_status = s.download_status.clone();
             }
             let st_cb = Arc::clone(&state);
             let res = AssistantEngine::download_assets(move |msg, pct| {
                 if let Ok(mut s) = st_cb.lock() {
-                    s.download_progress = pct;
+                    s.assistant_download_progress = pct;
                     s.download_status = msg.to_string();
                     s.assistant_status = msg.to_string();
                 }
             });
             if let Ok(mut s) = state.lock() {
-                s.is_downloading = false;
+                s.assistant_downloading = false;
                 match res {
                     Ok(()) => {
-                        s.download_progress = 100;
+                        s.assistant_download_progress = 100;
                         s.download_status = "Needle 3 AI ready".into();
                         s.assistant_status = "Needle 3 AI ready".into();
                     }
                     Err(e) => {
+                        s.assistant_download_progress = 0;
                         s.download_status = format!("Needle 3 download failed: {e}");
                         s.assistant_status = s.download_status.clone();
                     }
@@ -2219,46 +2280,119 @@ fn spawn_assistant_download(state: Arc<Mutex<AppState>>) {
         .ok();
 }
 
+/// Download the Pocket TTS engine (ONNX graph + ONNX Runtime).
 fn spawn_tts_download(state: Arc<Mutex<AppState>>) {
     use crate::models::tts::TtsEngine;
     if TtsEngine::assets_present() {
         if let Ok(mut s) = state.lock() {
-            s.assistant_status = "Pocket TTS (Eve) ready".into();
+            s.assistant_status = "Pocket TTS engine ready".into();
         }
         return;
     }
-    let busy = state.lock().map(|s| s.is_downloading).unwrap_or(false);
+    let busy = state
+        .lock()
+        .map(|s| s.tts_engine_downloading || s.tts_voice_downloading || s.is_downloading)
+        .unwrap_or(false);
     if busy || TtsEngine::global().is_downloading() {
         return;
     }
+    TtsEngine::global().set_downloading(true);
     std::thread::Builder::new()
         .name("dl-pocket-tts".to_string())
         .spawn(move || {
             if let Ok(mut s) = state.lock() {
-                s.is_downloading = true;
-                s.download_name = "Pocket TTS (Eve)".into();
-                s.download_progress = 0;
-                s.download_status = "Starting Pocket TTS download…".into();
+                s.tts_engine_downloading = true;
+                s.tts_engine_progress = 0;
+                s.download_name = "Pocket TTS".into();
+                s.download_status = "Starting Pocket TTS download...".into();
                 s.assistant_status = s.download_status.clone();
             }
             let st_cb = Arc::clone(&state);
             let res = TtsEngine::download_assets(move |msg, pct| {
                 if let Ok(mut s) = st_cb.lock() {
-                    s.download_progress = pct;
+                    s.tts_engine_progress = pct;
                     s.download_status = msg.to_string();
                     s.assistant_status = msg.to_string();
                 }
             });
             if let Ok(mut s) = state.lock() {
-                s.is_downloading = false;
+                s.tts_engine_downloading = false;
                 match res {
                     Ok(()) => {
-                        s.download_progress = 100;
-                        s.download_status = "Pocket TTS (Eve) ready".into();
-                        s.assistant_status = "Pocket TTS (Eve) ready".into();
+                        s.tts_engine_progress = 100;
+                        s.download_status = "Pocket TTS engine ready".into();
+                        s.assistant_status = "Pocket TTS engine ready — download a voice".into();
                     }
                     Err(e) => {
+                        s.tts_engine_progress = 0;
                         s.download_status = format!("Pocket TTS download failed: {e}");
+                        s.assistant_status = s.download_status.clone();
+                    }
+                }
+            }
+            TtsEngine::global().set_downloading(false);
+        })
+        .ok();
+}
+
+/// Download the selected speaker embedding (a few MB) for Pocket TTS.
+fn spawn_tts_voice_download(state: Arc<Mutex<AppState>>, voice: String) {
+    use crate::models::tts::TtsEngine;
+    if !TtsEngine::assets_present() {
+        if let Ok(mut s) = state.lock() {
+            s.assistant_status = "Download the Pocket TTS engine first".into();
+        }
+        return;
+    }
+    if crate::models::tts::voice_present(&voice) {
+        if let Ok(mut s) = state.lock() {
+            s.tts_voice_progress = 100;
+            s.assistant_status = format!(
+                "{} voice ready",
+                crate::models::tts::voice_label(&voice)
+            );
+        }
+        return;
+    }
+    let busy = state
+        .lock()
+        .map(|s| s.tts_voice_downloading || s.tts_engine_downloading || s.is_downloading)
+        .unwrap_or(false);
+    if busy {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("dl-tts-voice".to_string())
+        .spawn(move || {
+            if let Ok(mut s) = state.lock() {
+                s.tts_voice_downloading = true;
+                s.tts_voice_progress = 0;
+                s.download_name = format!("Pocket TTS voice: {}", crate::models::tts::voice_label(&voice));
+                s.download_status = "Starting voice download...".into();
+                s.assistant_status = s.download_status.clone();
+            }
+            let st_cb = Arc::clone(&state);
+            let res = TtsEngine::download_voice(&voice, move |msg, pct| {
+                if let Ok(mut s) = st_cb.lock() {
+                    s.tts_voice_progress = pct;
+                    s.download_status = msg.to_string();
+                    s.assistant_status = msg.to_string();
+                }
+            });
+            if let Ok(mut s) = state.lock() {
+                s.tts_voice_downloading = false;
+                match res {
+                    Ok(()) => {
+                        s.tts_voice_progress = 100;
+                        s.download_status = format!(
+                            "{} voice ready",
+                            crate::models::tts::voice_label(&voice)
+                        );
+                        s.assistant_status = s.download_status.clone();
+                    }
+                    Err(e) => {
+                        s.tts_voice_progress = 0;
+                        s.download_status = format!("Voice download failed: {e}");
                         s.assistant_status = s.download_status.clone();
                     }
                 }

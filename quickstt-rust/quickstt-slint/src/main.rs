@@ -369,6 +369,9 @@ const PM_MOD_Y1: i32 = 175;
 const FLY_W: i32 = 264;
 const FLY_BASE_H: i32 = 44;
 const FLY_ROW_H: i32 = 32;
+/// Long lists scroll instead of growing: 9 rows + header = 332px, about
+/// 1.3x the 264px right-click menu. The rest is a smooth edge scrollbar.
+const FLY_MAX_ROWS: i32 = 9;
 
 /// Native Windows tray menu item IDs (muda). Same four rows as the
 /// previous Slint-rendered menu: Dashboard / Show Widget / Hide Widget /
@@ -950,13 +953,16 @@ fn hide_pill_menus_tagged(
 }
 
 /// Size the flyout window to its row count (Slint lays out from props).
+/// Lists longer than `FLY_MAX_ROWS` keep that height and scroll inside.
 fn set_flyout_footprint(f: &MenuFlyout, n: i32) {
-    let h = FLY_BASE_H + n * FLY_ROW_H;
+    let visible = n.clamp(0, FLY_MAX_ROWS).max(1);
+    let h = FLY_BASE_H + visible * FLY_ROW_H;
     f.window().set_size(slint::LogicalSize {
         width: FLY_W as f32,
         height: h as f32,
     });
     f.set_item_count(n);
+    f.set_visible_count(visible);
 }
 
 /// Fill + place + show the flyout (fade-in completes on the next poll tick).
@@ -974,6 +980,9 @@ fn show_flyout(
             items.iter().map(slint::SharedString::from).collect();
         f.set_items(ModelRc::new(VecModel::from_slice(&v)));
         f.set_selected_idx(selected);
+        // A new list always opens at the top.
+        f.set_scroll_pos(0.0);
+        f.set_scroll_frac(0.0);
         set_flyout_footprint(&f, items.len() as i32);
         f.set_fly_op(0.0);
         f.window().set_position(slint::PhysicalPosition { x, y });
@@ -999,6 +1008,10 @@ fn show_flyout(
         // Menus must join the true-widget layer (override-redirect) or the
         // WM stacks them below the override-redirect pill on Linux.
         widget_platform::ensure_widget_top(f.window());
+        // X11 drops set_position() issued before the first map (and the
+        // override-redirect remap above re-maps the window): apply the real
+        // position now so the flyout lands next to the menu, not centred.
+        widget_platform::place_window(f.window(), x, y);
         widget_platform::raise_above_all(f.window());
         f.window().request_redraw();
         menu_trace_line(&format!(
@@ -1015,7 +1028,9 @@ fn show_flyout(
 fn mic_menu_items(state: &Arc<Mutex<AppState>>) -> (Vec<String>, i32) {
     let mut names = vec!["System default".to_string()];
     for d in quickstt_core::audio::capture::list_input_devices() {
-        if names.len() >= 11 {
+        // The flyout scrolls, so a machine with many inputs lists them all
+        // (was capped at 11, which hid devices on USB/Bluetooth-heavy setups).
+        if names.len() >= 40 {
             break;
         }
         if !names.contains(&d) {
@@ -1141,8 +1156,10 @@ fn open_submenu(
     let mw = (PM_W as f32 * scale).round() as i32;
     let (wl, wt, wr, wb) = widget_platform::work_area();
     let fw = (FLY_W as f32 * scale).round() as i32;
-    let fh =
-        ((FLY_BASE_H + items.len() as i32 * FLY_ROW_H) as f32 * scale).round() as i32;
+    // Long lists are capped exactly like the window: the dismissal rect and
+    // the hover corridor must match what is actually on screen.
+    let rows_visible = (items.len() as i32).clamp(1, FLY_MAX_ROWS);
+    let fh = ((FLY_BASE_H + rows_visible * FLY_ROW_H) as f32 * scale).round() as i32;
     let band = if mode == SubMode::Mic {
         PM_MIC_Y0
     } else {
@@ -4473,6 +4490,9 @@ fn dock_hop(
                     .set_position(slint::PhysicalPosition { x: nx, y: ny });
             }
             widget_platform::ensure_widget_top(t.window());
+            // Linux: same first-map/override-redirect position loss as the
+            // pill menu — re-apply the geometry once the window exists.
+            widget_platform::place_window(t.window(), nx, ny);
             widget_platform::raise_above_all(t.window());
             t.window().request_redraw();
             *mlock(&menu_open_at) = Some(std::time::Instant::now());
@@ -4645,6 +4665,9 @@ fn dock_hop(
             #[cfg(not(target_os = "windows"))]
             let _ = &PM_FIRST_PRESENT;
             widget_platform::ensure_widget_top(m.window());
+            // Re-apply AFTER the X11 override-redirect remap (see show_flyout):
+            // the Linux menu used to open centred because this was missing.
+            widget_platform::place_window(m.window(), nx, ny);
             widget_platform::raise_above_all(m.window());
             m.window().request_redraw();
             *mlock(&opened) = Some(std::time::Instant::now());
@@ -6513,8 +6536,27 @@ fn dock_hop(
                             m.set_menu_op(1.0);
                         }
                         if let Some(f) = flyout_w.upgrade() {
-                            if f.window().is_visible() && f.get_fly_op() < 1.0 {
-                                f.set_fly_op(1.0);
+                            if f.window().is_visible() {
+                                if f.get_fly_op() < 1.0 {
+                                    f.set_fly_op(1.0);
+                                }
+                                // Drive the thin edge scrollbar from the
+                                // Flickable's live position (Slint lengths are
+                                // f32 physical-independent pixels here).
+                                let rows = f.get_item_count();
+                                let vc = f.get_visible_count().max(1);
+                                if rows > vc {
+                                    let track = (vc * FLY_ROW_H) as f32;
+                                    let content = (rows * FLY_ROW_H) as f32;
+                                    let max_scroll = (content - track).max(1.0);
+                                    let frac =
+                                        (f.get_scroll_pos() / max_scroll).clamp(0.0, 1.0);
+                                    if (f.get_scroll_frac() - frac).abs() > 0.004 {
+                                        f.set_scroll_frac(frac);
+                                    }
+                                } else if f.get_scroll_frac() != 0.0 {
+                                    f.set_scroll_frac(0.0);
+                                }
                             }
                         }
                         let scale = widget_platform::window_scale(p.window()).max(0.5);
@@ -9401,6 +9443,22 @@ fn dock_hop(
     }
     {
         let tx = tx_cmd.clone();
+        dashboard.on_download_tts_voice(move || {
+            let _ = tx.try_send(OrchestratorCommand::DownloadTtsVoice);
+        });
+    }
+    {
+        let tx = tx_cmd.clone();
+        dashboard.on_set_tts_voice(move |idx| {
+            let voice = quickstt_core::models::tts::TTS_VOICES
+                .get(idx.max(0) as usize)
+                .copied()
+                .unwrap_or(quickstt_core::models::tts::DEFAULT_TTS_VOICE);
+            let _ = tx.try_send(OrchestratorCommand::SelectTtsVoice(voice.to_string()));
+        });
+    }
+    {
+        let tx = tx_cmd.clone();
         dashboard.on_select_assistant_option(move |choice_num| {
             let _ = tx.try_send(OrchestratorCommand::AssistantSelectOption(
                 choice_num.max(1) as usize,
@@ -10390,9 +10448,44 @@ fn dock_hop(
             dashboard.set_assistant_model_ready(
                 quickstt_core::models::assistant::AssistantEngine::assets_present(),
             );
-            dashboard.set_tts_model_ready(
-                quickstt_core::models::tts::TtsEngine::assets_present(),
-            );
+            // Pocket TTS: engine + voice are separate downloads, each with
+            // its own progress bar; the voice list is the official catalogs.
+            {
+                use quickstt_core::models::tts as ttsm;
+                quickstt_core::models::tts::TtsEngine::global()
+                    .set_voice(&s.settings.tts_voice);
+                dashboard.set_tts_model_ready(ttsm::TtsEngine::assets_present());
+                dashboard.set_tts_engine_downloading(s.tts_engine_downloading);
+                if dashboard.get_tts_engine_progress() != s.tts_engine_progress as i32 {
+                    dashboard.set_tts_engine_progress(s.tts_engine_progress as i32);
+                }
+                dashboard.set_tts_voice_downloading(s.tts_voice_downloading);
+                if dashboard.get_tts_voice_progress() != s.tts_voice_progress as i32 {
+                    dashboard.set_tts_voice_progress(s.tts_voice_progress as i32);
+                }
+                dashboard.set_tts_voice_ready(
+                    ttsm::TtsEngine::assets_present()
+                        && quickstt_core::models::tts::voice_present(&s.settings.tts_voice),
+                );
+                if dashboard.get_tts_voices().row_count() != ttsm::TTS_VOICES.len() {
+                    let labels: Vec<slint::SharedString> = ttsm::TTS_VOICES
+                        .iter()
+                        .map(|v| ttsm::voice_label(v).into())
+                        .collect();
+                    dashboard.set_tts_voices(ModelRc::new(VecModel::from_slice(&labels)));
+                }
+                let v_idx = ttsm::TTS_VOICES
+                    .iter()
+                    .position(|v| *v == s.settings.tts_voice)
+                    .unwrap_or(0) as i32;
+                if dashboard.get_tts_voice_index() != v_idx {
+                    dashboard.set_tts_voice_index(v_idx);
+                }
+                dashboard.set_assistant_downloading(s.assistant_downloading);
+                if dashboard.get_assistant_progress() != s.assistant_download_progress as i32 {
+                    dashboard.set_assistant_progress(s.assistant_download_progress as i32);
+                }
+            }
             if dashboard.get_assistant_status().as_str() != s.assistant_status {
                 dashboard.set_assistant_status(s.assistant_status.clone().into());
             }

@@ -1605,6 +1605,22 @@ pub fn hide_show_cycle(window: &slint::Window, hold_ms: u64) {
     window.request_redraw();
 }
 
+/// Place a widget at an explicit physical position, AFTER it is mapped.
+///
+/// Slint's `Window::set_position()` before the native window exists is a
+/// no-op on the X11 backend: the window is created on first `show()` and the
+/// window manager places it (centred). Windows masked this with the
+/// hide/show re-present cycle; Linux did not, so the right-click menu opened
+/// in the middle of the screen on Mint. On X11 this applies the geometry
+/// directly to the native window via ConfigureWindow, which always sticks.
+pub fn place_window(window: &slint::Window, x: i32, y: i32) {
+    window.set_position(slint::PhysicalPosition { x, y });
+    #[cfg(not(target_os = "windows"))]
+    if let Some(xid) = xid_of(window) {
+        x11q::move_to(xid, x, y);
+    }
+}
+
 /// Raise the window above managed X11 siblings. Override-redirect (the pill)
 /// siblings always win on their own — menus must therefore be raised ABOVE
 /// after the pill's raise to sit above it (last raise wins). Leaves
@@ -1934,6 +1950,20 @@ mod x11q {
                 .configure_window(xid, &aux)
                 .ok()
                 .and_then(|c| c.check().ok());
+            Some(())
+        });
+    }
+
+    /// Move an already-mapped X11 window. Position requests sent before the
+    /// first map are dropped by the WM, so menus re-apply theirs here.
+    pub fn move_to(xid: u32, x: i32, y: i32) {
+        let _ = with_conn(|conn, _root| {
+            let aux = ConfigureWindowAux::new().x(x).y(y);
+            let _ = conn
+                .configure_window(xid, &aux)
+                .ok()
+                .and_then(|c| c.check().ok());
+            let _ = conn.flush();
             Some(())
         });
     }
