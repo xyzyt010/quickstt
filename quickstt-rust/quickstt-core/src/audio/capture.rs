@@ -74,8 +74,80 @@ fn looks_like_mic(name: &str) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn pactl_input_sources() -> Vec<(String, String, bool)> {
+    // Returns Vec<(pactl_name, human_description, is_default)> for non-monitor sources.
+    let default_name = std::process::Command::new("pactl")
+        .args(["get-default-source"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let out = match std::process::Command::new("pactl")
+        .args(["list", "sources"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut sources: Vec<(String, String, bool)> = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_desc: Option<String> = None;
+    let mut cur_monitor = false;
+
+    let flush = |name: &mut Option<String>,
+                 desc: &mut Option<String>,
+                 monitor: &mut bool,
+                 sources: &mut Vec<(String, String, bool)>| {
+        if let Some(n) = name.take() {
+            let d = desc.take().unwrap_or_else(|| n.clone());
+            if !*monitor && !n.ends_with(".monitor") {
+                let is_def = !default_name.is_empty() && n == default_name;
+                sources.push((n, d, is_def));
+            }
+        }
+        *desc = None;
+        *monitor = false;
+    };
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with("Source #") {
+            flush(&mut cur_name, &mut cur_desc, &mut cur_monitor, &mut sources);
+        } else if let Some(rest) = line.strip_prefix("Name:") {
+            cur_name = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Description:") {
+            cur_desc = Some(rest.trim().to_string());
+        } else if line.starts_with("Monitor of Sink:") {
+            let v = line.strip_prefix("Monitor of Sink:").unwrap_or("").trim();
+            if !v.is_empty() && !v.eq_ignore_ascii_case("n/a") {
+                cur_monitor = true;
+            }
+        }
+    }
+    flush(&mut cur_name, &mut cur_desc, &mut cur_monitor, &mut sources);
+
+    // Put OS default first.
+    if let Some(idx) = sources.iter().position(|(_, _, is_def)| *is_def) {
+        let def = sources.remove(idx);
+        sources.insert(0, def);
+    }
+    sources
+}
+
 /// List OS input (microphone) device names in enumeration order.
 pub fn list_input_devices() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let pactl_sources = pactl_input_sources();
+        if !pactl_sources.is_empty() {
+            return pactl_sources.into_iter().map(|(_, desc, _)| desc).collect();
+        }
+    }
+
     let host = cpal::default_host();
     let mut names = Vec::new();
     if let Ok(devices) = host.input_devices() {
@@ -132,6 +204,19 @@ pub fn list_input_devices() -> Vec<String> {
 /// fall back to the OS default input.
 pub fn resolve_input_device(host: &cpal::Host, preferred: &str) -> Option<cpal::Device> {
     let preferred = preferred.trim();
+    #[cfg(target_os = "linux")]
+    if !preferred.is_empty() && !preferred.eq_ignore_ascii_case("System default") {
+        let pactl_sources = pactl_input_sources();
+        if let Some((name, _, _)) = pactl_sources
+            .into_iter()
+            .find(|(n, d, _)| d == preferred || n == preferred)
+        {
+            let _ = std::process::Command::new("pactl")
+                .args(["set-default-source", &name])
+                .status();
+            return host.default_input_device();
+        }
+    }
     if !preferred.is_empty() && !preferred.eq_ignore_ascii_case("System default") {
         if let Ok(devices) = host.input_devices() {
             for d in devices {

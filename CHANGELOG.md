@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0-alpha.62] — 2026-12-02
+
+### Desktop — Fixed
+- **Windows Tray Icon**: Retry `TrayIconBuilder::build()` inside the running Win32 event loop when `Shell_NotifyIconW` fails before the message pump starts (`os error -2147467259`).
+- **Linux Microphone Enumeration**: Query `pactl list sources` / `pactl get-default-source` on Linux so the microphone list matches the OS PipeWire/PulseAudio input devices (excluding monitor sources) and `resolve_input_device` sets the selected PipeWire/PulseAudio source cleanly.
+
 ## [2.0.0-alpha.61] — 2026-12-02
 
 ### Desktop — Fixed

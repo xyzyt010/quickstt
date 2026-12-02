@@ -4373,7 +4373,7 @@ fn dock_hop(
     // Linux uses the SNI tray below (libappindicator needs a panel
     // Indicator Plugin most XFCE panels lack, so it stays invisible).
     #[cfg(not(target_os = "linux"))]
-    let _tray = {
+    let tray_handle: std::rc::Rc<std::cell::RefCell<Option<tray_icon::TrayIcon>>> = {
         let icon_for_retry = load_tray_icon();
         let mut last_err = String::new();
         let mut tray_result = None;
@@ -4407,11 +4407,13 @@ fn dock_hop(
         }
         if tray_result.is_none() {
             log_line(&format!(
-                "tray: notification area unavailable ({last_err}); running in widget-only mode"
+                "tray: notification area unavailable at startup ({last_err}); will retry in event loop"
             ));
         }
-        tray_result
+        std::rc::Rc::new(std::cell::RefCell::new(tray_result))
     };
+    #[cfg(not(target_os = "linux"))]
+    let tray_retry_ticks = std::rc::Rc::new(std::cell::Cell::new(0u32));
     // SNI tray (Linux): polled below next to the TrayIconEvent pump.
     #[cfg(target_os = "linux")]
     let sni_rx = sni_tray::spawn(load_tray_icon());
@@ -6213,6 +6215,36 @@ fn dock_hop(
             // the NATIVE muda tray menu (attached at build) — the OS shows
             // and dismisses it, so we only take Slint menus down here and
             // never open our own (no double menus, no focus fights).
+            #[cfg(not(target_os = "linux"))]
+            {
+                if tray_handle.borrow().is_none() {
+                    let ticks = tray_retry_ticks.get().saturating_add(1);
+                    tray_retry_ticks.set(ticks);
+                    if ticks <= 600 && ticks % 40 == 0 {
+                        let mut b = tray_icon::TrayIconBuilder::new().with_tooltip("QuickSTT");
+                        if let Some((rgba, w, h)) = load_tray_icon() {
+                            if let Ok(ic) = tray_icon::Icon::from_rgba(rgba, w, h) {
+                                b = b.with_icon(ic);
+                            }
+                        }
+                        match b.build() {
+                            Ok(tray) => {
+                                *tray_handle.borrow_mut() = Some(tray);
+                                log_line(&format!(
+                                    "tray icon created on event-loop retry #{}",
+                                    ticks / 40
+                                ));
+                            }
+                            Err(e) => {
+                                log_line(&format!(
+                                    "tray icon event-loop retry #{} failed: {e}",
+                                    ticks / 40
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
                 log_line(&format!("tray ev: {ev:?}"));
                 match ev {
