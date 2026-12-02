@@ -328,12 +328,14 @@ export component MenuFlyout inherits Window {
             }
         }
 
-        // Thin edge scrollbar: faint 2px line → 5px thumb on edge hover.
+        // Thin edge scrollbar: only when the list actually overflows; a faint
+        // 2px line while idle that grows to a 5px thumb on edge hover.
         Rectangle {
             x: 257px;
             y: 38px;
             width: root.edge_hover ? 5px : 2px;
             height: vc * 32px;
+            visible: item_count > root.vc;
             background: transparent;
             animate width { duration: 120ms; easing: ease-out; }
             TouchArea {
