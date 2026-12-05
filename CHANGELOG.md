@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.0.0-alpha.66] — 2026-12-05
+
+### Desktop — Fixed
+- **Push-to-talk did not obey the setting (transcription "didn't close", behaved like toggle)** — one root cause, three symptoms. `AudioControlCommand::Close` was treated as a **no-op when the mic was already down**, but `StopListening` sets `closing_audio = true` *before* sending it — and only `close_audio()` ever cleared that flag. So after a stop raced an already-closed stream (a double stop, a silence auto-close, a stop in the assistant tail) `closing_audio` stayed latched **true forever**, and the UI's "transcribing" state includes it. That latched tail is what kept the pill wide open with a red mic and a dead "Transcribing…" long after the release — exactly the "it keeps listening after I let go" report. It is also what masked the next turn's start from the poll, so the previous turn's auto-stop timers stayed pointed at the new one. The idle `Close` branch now settles the flags (`mic_open`, `closing_audio`, and `Transcribing…` → `Ready` when nothing is in flight).
+- **`StopListening` flipped a settled turn back to "Transcribing…"**: the old `if pending > 0 || closing_audio` branch was *always* true (the flag is set two lines above), so a stop re-armed a spinner the UI could catch and re-expand the pill with. Only genuinely in-flight work may hold the turn now; `close_audio()` — the only place that knows whether the flush produced real work — sets the final state.
+- **Missed session start (stale auto-stop timers, phantom "session start")**: a turn's start was detected from the rendered `was_live` edge. When the previous turn's "Transcribing…" tail was still latched, the flip never happened, so the new turn inherited the old one's silence clock — and "auto-close on silence" fired *inside a held push-to-talk session*, cutting the user off mid-hold. The core now carries a `session_seq` generation counter bumped on every real start (PTT, Agentic PTT, wakeword, clap) and the UI triggers the turn's birth from that or the liveness flip.
+- **Auto-close rules no longer latch at birth**: `sess_triggered` is recomputed every tick as `!ptt && !mic_on`, so a held push-to-talk session can never be treated as a triggered (auto-closing) turn again.
+- **Stale press repair**: a latched PTT/mic press with nothing behind it (capture failed to open, a lost Released event while the core was idle) kept the pill expanded with a dead red mic forever. When the physical keys are up and the core is idle for 300 ms the latch is dropped, so the pill collapses and the mic icon matches the app.
+
+### Desktop — Changed
+- **Wakeword + VAD sensitivity now default to 100%** (were 50). The OWW heads ship calibrated thresholds and a 100 default never misses a wakeword; VAD at 100 keeps quiet talkers' syllables. Stored settings are untouched — only the default for a fresh profile.
+- **Sub-menu scrollbar is always visible**: a faint edge track plus a readable thumb at the live scroll position, both widening and brightening when the pointer reaches the right edge. A long list can no longer look like a complete one.
+
 ## [2.0.0-alpha.65] — 2026-12-03
 
 ### Desktop — Fixed

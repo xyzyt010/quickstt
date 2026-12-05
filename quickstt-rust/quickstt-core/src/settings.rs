@@ -206,8 +206,17 @@ fn default_ctrl_space_mode() -> u32 { DEFAULT_CTRL_SPACE_MODE }
 fn default_ctrl_space_output() -> u32 { DEFAULT_CTRL_SPACE_OUTPUT }
 fn default_on_command_transcription() -> bool { DEFAULT_ON_COMMAND_TRANSCRIPTION }
 fn default_wake_word_mode() -> String { DEFAULT_WAKE_WORD_MODE.to_string() }
-fn default_wakeword_sensitivity() -> u32 { 50 }
-fn default_vad_sensitivity() -> u32 { 50 }
+/// Wake-word detection sensitivity. Default FULL (100): the OWW heads ship
+/// their own calibrated thresholds, and a mid-scale default made the default
+/// install almost deaf — "alexa" needed a loud, close, clean voice before it
+/// fired. 100 = never miss a wakeword; the per-phrase threshold and the
+/// engine's own noise floor still reject background chatter.
+fn default_wakeword_sensitivity() -> u32 { 100 }
+/// Voice-activity detection sensitivity. Default FULL (100): VAD decides both
+/// what gets transcribed and whether a turn "heard anything", and a mid-scale
+/// default dropped quiet talkers' syllables (partial first words, words
+/// clipped at the start). 100 = keep the mic as open as it can be.
+fn default_vad_sensitivity() -> u32 { 100 }
 fn default_auto_stop_silence() -> bool { false }
 fn default_silence_duration() -> u32 { 8 }
 fn default_clean_disfluencies() -> bool { true }
@@ -285,8 +294,8 @@ impl Default for Settings {
             ctrl_space_output: DEFAULT_CTRL_SPACE_OUTPUT,
             on_command_transcription: DEFAULT_ON_COMMAND_TRANSCRIPTION,
             wake_word_mode: DEFAULT_WAKE_WORD_MODE.to_string(),
-            wakeword_sensitivity: 50,
-            vad_sensitivity: 50,
+            wakeword_sensitivity: default_wakeword_sensitivity(),
+            vad_sensitivity: default_vad_sensitivity(),
             auto_stop_silence: false,
             silence_duration: 8,
             clean_disfluencies: true,
@@ -492,9 +501,9 @@ impl Settings {
         settings.wake_word_mode =
             read_string(key, "wakeWordMode").unwrap_or_else(|| DEFAULT_WAKE_WORD_MODE.to_string());
         settings.wakeword_sensitivity =
-            read_dword(key, "wakewordSensitivity").unwrap_or(50);
+            read_dword(key, "wakewordSensitivity").unwrap_or(default_wakeword_sensitivity());
         settings.vad_sensitivity =
-            read_dword(key, "vadSensitivity").unwrap_or(50);
+            read_dword(key, "vadSensitivity").unwrap_or(default_vad_sensitivity());
         settings.auto_stop_silence =
             read_bool(key, "autoStopSilence").unwrap_or(false);
         settings.silence_duration =
@@ -1301,6 +1310,25 @@ mod tests {
         assert_eq!(settings.pill_height, DEFAULT_PILL_HEIGHT);
         assert!(settings.first_launch);
         assert!(!settings.setup_completed);
+    }
+    /// Wakeword + VAD sensitivity must default FULL (100): a mid-scale
+    /// default made the default install almost deaf (wakewords needed a
+    /// loud, close voice; quiet talkers lost syllables).
+    #[test]
+    fn test_sensitivity_defaults_full() {
+        let settings = Settings::default();
+        assert_eq!(settings.wakeword_sensitivity, 100);
+        assert_eq!(settings.vad_sensitivity, 100);
+        assert_eq!(default_wakeword_sensitivity(), 100);
+        assert_eq!(default_vad_sensitivity(), 100);
+        // Serialization round-trips through the serde defaults too, so a
+        // fresh config that omits both keys lands on 100 as well.
+        let toml = toml::to_string(&settings).unwrap();
+        let raw = toml.replace("wakeword_sensitivity = 100", "");
+        let raw = raw.replace("vad_sensitivity = 100", "");
+        let back: Settings = toml::from_str(&raw).unwrap();
+        assert_eq!(back.wakeword_sensitivity, 100);
+        assert_eq!(back.vad_sensitivity, 100);
     }
     #[test] fn test_data_root() {
         let root = Settings::data_root();

@@ -5225,6 +5225,20 @@ fn dock_hop(
     let mut tick: u32 = 0;
     let mut prev_transcribing = false;
     let mut was_live = false;
+    // Last core session-generation the UI saw (the core bumps `session_seq`
+    // on every real start: PTT press, agentic PTT, wakeword, clap). A turn's
+    // start is detected from THAT, not from rendered liveness: the old
+    // `was_live` edge detector missed a restart whenever the previous turn's
+    // "Transcribing…" tail was still latched, which is what let the previous
+    // turn's silence timers fire inside the new (held push-to-talk) one, and
+    // what produced the phantom "session start" that re-expanded the pill
+    // right after the turn had finished.
+    let mut last_session_seq: Option<u64> = None;
+    // Stale-press repair: a latched PTT/mic press with nothing behind it
+    // (capture failed to open, a lost Released event while the core was
+    // idle) would otherwise keep the pill expanded with a dead red mic
+    // forever — the classic "mic icon does not match the app".
+    let mut idle_latch_since: Option<std::time::Instant> = None;
     // Hold-mode watchdog debounce: first tick the keys are seen up waits
     // this long before forcing stop (one 50ms X query hiccup must not cut
     // a dictation mid-sentence).
@@ -6926,6 +6940,56 @@ fn dock_hop(
                     *mlock(&mic_live_timer) = false;
                     mic_on = false;
                 }
+                // Push-to-talk policy: the silence setting and the safety
+                // floors only own TRIGGER-opened turns (wakeword / clap / the
+                // mic capsule). A HOLD-mode push-to-talk turn belongs to the
+                // user's finger and must never be ended by a timer. Recomputed
+                // EVERY tick — never latched at birth — so a stale `true`
+                // left over from the previous turn can no longer make a held
+                // PTT turn obey "auto-close on silence" (the reported bug:
+                // PTT cut the user off mid-hold and behaved like toggle).
+                sess_triggered = !ptt && !mic_on;
+                // Stale press repair: a latched press with NOTHING behind it
+                // (capture failed to open, a Lost Released event while the
+                // core was idle) kept the pill expanded with a dead red mic
+                // forever. When the physical keys are up and the core is
+                // genuinely idle for 300ms, drop the latch so the pill
+                // collapses and the mic icon finally matches the app.
+                if (ptt || mic_on) && !recording && !transcribing && !s.mic_open {
+                    let now_latch = std::time::Instant::now();
+                    let keys_up = if ptt {
+                        if asst_ptt {
+                            widget_platform::assistant_hotkey_down()
+                        } else {
+                            widget_platform::ctrl_space_down()
+                        }
+                    } else {
+                        // Mic capsule tap: no hotkey is involved, the core
+                        // state above is the whole truth.
+                        Some(true)
+                    };
+                    match keys_up {
+                        Some(false) => idle_latch_since = None,
+                        _ => {
+                            let t0 = *idle_latch_since.get_or_insert(now_latch);
+                            if now_latch.duration_since(t0)
+                                > std::time::Duration::from_millis(300)
+                            {
+                                log_line(
+                                    "stale PTT/mic latch cleared (nothing recording)",
+                                );
+                                *mlock(&ptt_held_timer) = false;
+                                *mlock(&assistant_ptt_held_timer) = false;
+                                *mlock(&mic_live_timer) = false;
+                                ptt_key_down_timer.store(false, Ordering::Release);
+                                asst_key_down_timer.store(false, Ordering::Release);
+                                idle_latch_since = None;
+                            }
+                        }
+                    }
+                } else {
+                    idle_latch_since = None;
+                }
                 let live_session =
                     recording || transcribing || ptt || mic_on || s.mic_open;
                 // Birth tick: the session just opened. sess_start_t still
@@ -6933,7 +6997,19 @@ fn dock_hop(
                 // runs further down, so every age check below must treat
                 // this tick as age zero (a stale sess_start_t once
                 // instantly expired fresh triggers — the flash-die glitch).
-                let is_birth = live_session && !was_live;
+                // Birth tick: a NEW turn really opened. Two independent signals, either of
+                // which is enough: the rendered liveness flipped, or the core
+                // started a new session (its generation counter) — the second
+                // catches the restart the first misses, when the previous
+                // turn's "Transcribing…" tail was still latched while the user
+                // had already started a fresh dictation. That missed edge was
+                // what left the previous turn's silence timers pointing at the
+                // new turn (auto-close firing inside a held push-to-talk
+                // session) and what produced the phantom "session start" that
+                // re-expanded the pill right after a turn had finished.
+                let is_birth =
+                    live_session && (!was_live || last_session_seq != Some(s.session_seq));
+                last_session_seq = Some(s.session_seq);
 
                 if !live_session {
                     capture_current_fg_window(&last_external_fg_timer);

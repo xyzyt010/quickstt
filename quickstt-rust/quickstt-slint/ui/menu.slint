@@ -220,9 +220,9 @@ export component PillMenu inherits Window {
 //
 // Long lists (30 microphones, 40 models) never grow past ~1.3x the
 // right-click menu height: the panel is capped at `visible_count` rows and
-// the rest scrolls. The scrollbar is an edge bar: a 2px faint position line
-// while idle, growing into a smooth 5px thumb when the pointer is over the
-// right edge.
+// the rest scrolls. The scrollbar is an edge bar that is ALWAYS drawn: a
+// faint 2px track plus a readable thumb at the live scroll position, both
+// widening and brightening while the pointer sits on the right edge.
 export component MenuFlyout inherits Window {
     title: "";
     width: 264px;
@@ -285,7 +285,7 @@ export component MenuFlyout inherits Window {
         flick := Flickable {
             x: 6px;
             y: 38px;
-            width: 252px;
+            width: 248px;
             height: vc * 32px;
             viewport-height: item_count * 32px;
             viewport-y <=> root.scroll_pos;
@@ -328,28 +328,37 @@ export component MenuFlyout inherits Window {
             }
         }
 
-        // Thin edge scrollbar: only when the list actually overflows; a faint
-        // 2px line while idle that grows to a 5px thumb on edge hover.
+        // Scrollbar: ALWAYS visible while the flyout is open. A faint 2px edge
+        // line marks the track, and a clearly readable thumb sits on it at
+        // the live scroll position, so a long list can never look like a
+        // complete one. Both widen and brighten when the pointer reaches
+        // the right edge (2px -> 4px thumb, 5px hit area) so the strip is
+        // easy to aim at without covering a whole row.
         Rectangle {
             x: 257px;
             y: 38px;
-            width: root.edge_hover ? 5px : 2px;
+            width: root.edge_hover ? 7px : 3px;
             height: vc * 32px;
-            visible: item_count > root.vc;
             background: transparent;
             animate width { duration: 120ms; easing: ease-out; }
             TouchArea {
                 changed has-hover => { root.edge_hover = self.has-hover; }
             }
             Rectangle {
-                x: 1px;
-                y: (parent.height - self.height) * root.scroll_frac;
+                x: root.edge_hover ? 1px : 1px;
                 width: parent.width - 2px;
+                height: parent.height;
+                background: root.edge_hover ? #4A4A50 : #34343A;
+            }
+            Rectangle {
+                x: root.edge_hover ? 1px : 0px;
+                y: (parent.height - self.height) * root.scroll_frac;
+                width: root.edge_hover ? 5px : 3px;
                 height: (item_count <= root.vc)
                     ? parent.height
                     : max(18px, parent.height * (1.0 * root.vc / (item_count <= 0 ? 1 : item_count)));
                 border-radius: 3px;
-                background: root.edge_hover ? #B0B0B0 : #3C3C40;
+                background: root.edge_hover ? #E4E4E6 : #9C9CA4;
                 animate background { duration: 120ms; }
             }
         }

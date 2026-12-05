@@ -138,6 +138,16 @@ pub struct AppState {
     /// Needle 3 model + runtime download (dashboard progress bar, 0-100).
     pub assistant_downloading: bool,
     pub assistant_download_progress: u8,
+    /// Session generation counter, bumped by the core on EVERY real session
+    /// start (PTT press, agentic PTT, wakeword/clap trigger). The UI uses it
+    /// to detect the start of a turn deterministically instead of guessing
+    /// from derived display state: the old `was_live` edge detector could miss
+    /// a restart when the previous turn's "Transcribing…" tail was still
+    /// latched, which left the previous turn's auto-stop timers pointing at
+    /// the new session. That is the bug that made "auto-close on silence"
+    /// fire inside a held push-to-talk turn, and the phantom "session start"
+    /// that re-expanded the pill right after the turn had finished.
+    pub session_seq: u64,
 }
 
 impl AppState {
@@ -201,6 +211,7 @@ impl AppState {
             tts_voice_progress: 0,
             assistant_downloading: false,
             assistant_download_progress: 0,
+            session_seq: 0,
         }
     }
 }
@@ -471,7 +482,29 @@ fn run_audio_control_thread(
                     open_audio(&mut ctrl, &state, audio_tx, ptt_mode);
                 }
                 Ok(AudioControlCommand::Close) => {
-                    // No-op: already idle.
+                    // Already idle — NOT a no-op. `StopListening` sets
+                    // `closing_audio = true` before sending this, and only
+                    // `close_audio()` used to clear it. When the stream had
+                    // already been torn down (double stop, silence
+                    // auto-close after the mic was already closed, a stop
+                    // during the assistant tail) the flag stayed latched true
+                    // forever, and the UI's "transcribing" includes it — so
+                    // the pill sat in "Transcribing…" with a dead mic until
+                    // the next real open/close cycle. That latched tail is
+                    // also what hid the next turn's birth from the poll and
+                    // left the previous turn's auto-stop timers pointing at
+                    // it (silence auto-close firing inside a held
+                    // push-to-talk turn, phantom "session start" re-expanding
+                    // the pill). Settle the flags here too.
+                    if let Ok(mut s) = state.lock() {
+                        s.mic_open = false;
+                        s.closing_audio
+                            .store(false, std::sync::atomic::Ordering::Release);
+                        if s.pending_transcribes == 0 && s.mode == AppMode::Transcribing {
+                            s.mode = AppMode::Idle;
+                            s.status_message = "Ready".into();
+                        }
+                    }
                 }
                 Err(_) => return,
             }
@@ -1440,6 +1473,7 @@ impl AppOrchestrator {
                         s.sleepword_triggered = false;
                         s.closing_audio
                             .store(false, std::sync::atomic::Ordering::Release);
+                        s.session_seq = s.session_seq.wrapping_add(1);
                         info!("Mode → Recording");
                     }
                     #[cfg(feature = "audio-capture")]
@@ -1461,6 +1495,7 @@ impl AppOrchestrator {
                         s.sleepword_triggered = false;
                         s.closing_audio
                             .store(false, std::sync::atomic::Ordering::Release);
+                        s.session_seq = s.session_seq.wrapping_add(1);
                         info!("Mode → Recording (Agentic Assistant)");
                     }
                     #[cfg(feature = "audio-capture")]
@@ -1481,7 +1516,16 @@ impl AppOrchestrator {
                         let _ = audio_control_tx.send(AudioControlCommand::Close);
                     }
                     let mut s = state.lock().unwrap();
-                    if s.pending_transcribes > 0 || s.closing_audio.load(std::sync::atomic::Ordering::Acquire) {
+                    // Only real in-flight work may hold the turn in
+                    // "Transcribing…". The old `|| closing_audio` made this
+                    // branch ALWAYS true (the flag is set two lines above),
+                    // so a stop flipped the just-settled "Ready" state back to
+                    // "Transcribing…" for one poll tick — the pill re-expanded
+                    // with a dead spinner right after the turn had finished.
+                    // `close_audio()` is the only place that knows whether the
+                    // flush actually produced work; it sets Transcribing when
+                    // it does and Idle when it does not.
+                    if s.pending_transcribes > 0 {
                         s.mode = AppMode::Transcribing;
                         s.status_message = "Transcribing…".into();
                     } else {
@@ -1718,6 +1762,7 @@ impl AppOrchestrator {
                     s.sleepword_triggered = false;
                     s.closing_audio
                         .store(false, std::sync::atomic::Ordering::Release);
+                    s.session_seq = s.session_seq.wrapping_add(1);
                     s.mode = AppMode::Recording;
                     s.status_message = if is_agentic {
                         "Agentic listening…".into()
@@ -1778,6 +1823,7 @@ impl AppOrchestrator {
                     s.sleepword_triggered = false;
                     s.closing_audio
                         .store(false, std::sync::atomic::Ordering::Release);
+                    s.session_seq = s.session_seq.wrapping_add(1);
                     s.mode = AppMode::Recording;
                     s.status_message = "Listening...".into();
                     s.widget_visible = true;

@@ -239,10 +239,10 @@ export component DashboardWidget inherits Window {
 
     // Wakeword & VAD Properties
     in property <bool> wakeword-enabled: false;
-    in property <int> wakeword-sensitivity: 50;
+    in property <int> wakeword-sensitivity: 100;
     // Exact enforced trigger rule, pushed from Rust (threshold × 3 hits).
     in property <string> wakeword-threshold-text: "";
-    in property <int> vad-sensitivity: 50;
+    in property <int> vad-sensitivity: 100;
     in property <int> live-audio-level: 0;
     in property <bool> ww-hey-jarvis: true;
     in property <bool> ww-jarvis: true;
