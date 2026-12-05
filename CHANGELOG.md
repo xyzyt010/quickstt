@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0-alpha.69] — 2026-12-05
+
+### Desktop — Fixed
+- **Railed/dead mic gate backstopped at the engine call**: the chunk-level gate has a ~160 ms warm-up (the conditioner needs a couple of 80 ms frames before its verdict is meaningful), and one segment could slip out inside that window and be transcribed into a hallucinated turn. Both engine-call sites (the segmenter's UtteranceComplete and the release lush) now refuse the engine outright while the input is railed or dead, so the noise wall can no longer reach transcription from any timing.
+- Saturation warm-up halved (4 chunks → 2), so the verdict lands sooner.
+
 ## [2.0.0-alpha.68] — 2026-12-05
 
 ### Desktop — Fixed
