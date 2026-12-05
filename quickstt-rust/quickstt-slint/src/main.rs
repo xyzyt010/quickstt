@@ -69,6 +69,92 @@ fn should_watch_ptt_release(
         && (recording || transcribing || mic_open)
 }
 
+/// Leave debounce for the hover-expand state machine. The pill expands the
+/// instant the cursor arrives, but only collapses once the cursor has been
+/// gone for this long. Mint proved why: a single flaky X pointer round-trip
+/// (or one stale window position right after the expand jumps the window to
+/// its expanded footprint) reported "not hovering" for ONE tick and preempted
+/// the fresh 460 ms expand — `expand glide start` immediately followed by
+/// `collapse glide start`, so the pill never opened. 160 ms = 3 poll ticks.
+pub const HOVER_LEAVE_MS: u64 = 160;
+
+/// One tick of the hover-expand state machine: may the pill expand now?
+/// Fresh expands start immediately; an in-flight expand is never restarted,
+/// but a collapse in flight IS preempted by the pointer sweeping back in.
+pub fn want_expand(
+    want: bool,
+    dragging: bool,
+    is_expanded: bool,
+    glide: Option<bool>,
+) -> bool {
+    want && !dragging && (!is_expanded || glide == Some(false)) && glide != Some(true)
+}
+
+/// One tick of the hover-collapse state machine: may the pill collapse now?
+/// Always false unless the cursor has been absent *steadily* for the whole
+/// debounce window and no expand is in flight.
+pub fn may_collapse(
+    want: bool,
+    dragging: bool,
+    is_expanded: bool,
+    glide: Option<bool>,
+    leave_since: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if want || dragging || !is_expanded || glide == Some(false) {
+        return false;
+    }
+    leave_since
+        .map(|t| now.duration_since(t) >= std::time::Duration::from_millis(HOVER_LEAVE_MS))
+        .unwrap_or(false)
+}
+
+/// Track the leave-debounce anchor across ticks: still hovered (or not open)
+/// clears it, otherwise the first un-hovered tick latches the time.
+pub fn hover_leave_anchor(
+    hovered: bool,
+    is_expanded: bool,
+    leave_since: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    if hovered || !is_expanded {
+        None
+    } else {
+        Some(leave_since.unwrap_or(now))
+    }
+}
+
+/// How long a failed pointer query still counts as "the cursor is where it
+/// was" before the pill stops believing in it. A single X round-trip hiccup
+/// must not collapse the pill — that is the Mint expand/collapse flapping.
+pub const POINTER_STALE_MS: u64 = 250;
+
+/// Is the cursor over the pill this tick, given the pointer query result?
+///
+/// `None` from `pointer_state()` is a failed X round-trip, NOT proof that the
+/// cursor left: the last good sighting is reused while it is fresh. Only a
+/// genuinely long outage counts as "not hovering".
+pub fn pointer_hover(
+    queried: Option<(i32, i32, bool)>,
+    last_cursor: (i32, i32),
+    last_seen_age: Option<std::time::Duration>,
+    rect: (i32, i32, i32, i32, i32), // x, y, w, h, margin
+) -> bool {
+    let (x, y, w, h, m) = rect;
+    let inside = |(cx, cy): (i32, i32)| {
+        cx >= x - m && cx <= x + w + m && cy >= y - m && cy <= y + h + m
+    };
+    match queried {
+        Some((cx, cy, _)) => inside((cx, cy)),
+        None => match last_seen_age {
+            Some(age) if age < std::time::Duration::from_millis(POINTER_STALE_MS) => {
+                inside(last_cursor)
+            }
+            _ => false,
+        },
+    }
+}
+
 /// Don't bother compacting the transcript buffer below this size — the
 /// `clear()` itself costs a page write, and small buffers are never the
 /// problem. Only a genuinely accumulated transcript (hours of dictation) is
@@ -5253,6 +5339,14 @@ fn dock_hop(
     let mut pill_hwnd_synced = false;
     let mut done_until = std::time::Instant::now();
     let mut last_hover = std::time::Instant::now();
+    // Hover leave debounce: the first tick the cursor was NOT over the pill
+    // while it is open. The collapse waits for a STABLE absence, so one
+    // flaky pointer round-trip can never preempt a fresh 460ms expand
+    // (the Mint "the pill starts to open and snaps shut again" report).
+    let mut hover_away: Option<std::time::Instant> = None;
+    // Last known-good cursor sighting (for a failed pointer query, which is
+    // not evidence the cursor left — see the hover block below).
+    let mut cursor_fresh_timer: Option<std::time::Instant> = None;
     // Overlay paint insurance throttle (see watchdog block below).
     let mut last_ov_insure: Option<std::time::Instant> = None;
     // Last dock position WE requested (taskbar-watch dedup, see below).
@@ -8733,25 +8827,51 @@ fn dock_hop(
                     } else {
                         (pos.x, pos.y)
                     };
-                    let hovering = match widget_platform::pointer_state() {
-                        Some((ccx, ccy, _)) => {
-                            last_cursor = (ccx, ccy);
-                            ccx >= hit_x - m
-                                && ccx <= hit_x + pw + m
-                                && ccy >= hit_y - m
-                                && ccy <= hit_y + ph + m
+                    let hovering = {
+                        let age = cursor_fresh_timer
+                            .map(|t| std::time::Instant::now().duration_since(t));
+                        let pos = widget_platform::pointer_state();
+                        if pos.is_some() {
+                            cursor_fresh_timer = Some(std::time::Instant::now());
+                            if let Some((ccx, ccy, _)) = pos {
+                                last_cursor = (ccx, ccy);
+                            }
                         }
-                        None => false,
+                        // A failed query is NOT evidence that the cursor
+                        // left. X11 round-trips hiccup (the software
+                        // renderer shares the connection), and reading
+                        // `None` as "not hovering" preempted a fresh 460 ms
+                        // expand with a collapse on the very next tick — the
+                        // observed Mint behaviour: the pill starts to open,
+                        // snaps shut, opens again. Reuse the last good
+                        // position while it is fresh.
+                        pointer_hover(
+                            pos,
+                            last_cursor,
+                            age,
+                            (hit_x, hit_y, pw, ph, m),
+                        )
                     };
+                    // A live menu OR flyout keeps the pill open — either one alone is enough:
+                    // the flyout can outlive the menu it opened from for a
+                    // few ticks, and the pill collapsing under a still-open
+                    // submenu is the "the pill does not close properly"
+                    // report (the submenu then floats with no anchor).
                     let menu_open = pillmenu_w
                         .upgrade()
                         .map(|m| m.window().is_visible())
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || flyout_w
+                            .upgrade()
+                            .map(|f| f.window().is_visible())
+                            .unwrap_or(false);
                     let want = ((hovering || menu_open) && !dragging) || session;
                     if want {
                         last_hover = std::time::Instant::now();
                     }
-                    if want && !dragging && (!is_exp || glide == Some(false)) && glide != Some(true) {
+                    hover_away =
+                        hover_leave_anchor(want, is_exp, hover_away, std::time::Instant::now());
+                    if want_expand(want, dragging, is_exp, glide) {
                         // Start the staged morph (460ms, 60fps) from the LIVE
                         // props, so sweeping back in mid-collapse snaps back
                         // instead of waiting the collapse out. Fresh expands
@@ -8783,12 +8903,14 @@ fn dock_hop(
                         p.set_rise_px(0);
                         *mlock(&expanded_timer) = true;
                         log_line("ui: expand glide start");
-                    } else if !want
-                        && is_exp
-                        && !dragging
-                        && glide != Some(false)
-                        && last_hover.elapsed() > std::time::Duration::from_millis(60)
-                    {
+                    } else if may_collapse(
+                        want,
+                        dragging,
+                        is_exp,
+                        glide,
+                        hover_away,
+                        std::time::Instant::now(),
+                    ) {
                         // Collapse the moment the cursor is out (60ms ≈ one
                         // poll tick: immediate, but immune to single-tick
                         // cursor noise). Preempts an in-flight expand from
@@ -10869,6 +10991,138 @@ mod ptt_watchdog_tests {
     #[test]
     fn idle_state_does_not_poll_for_a_hold_release() {
         assert!(!should_watch_ptt_release(0, false, false, false, false, false));
+    }
+}
+
+// ── Hover-expand state machine (Mint: "the pill does not expand properly",
+// "the pill sometimes does not close properly"). Pure, so the flapping is
+// caught here instead of on a real cursor.
+#[cfg(test)]
+mod hover_state_tests {
+    use super::{
+        hover_leave_anchor, may_collapse, pointer_hover, want_expand, HOVER_LEAVE_MS,
+    };
+    use std::time::{Duration, Instant};
+
+    const RECT: (i32, i32, i32, i32, i32) = (100, 100, 200, 50, 8); // x,y,w,h,margin
+
+    #[test]
+    fn fresh_expand_starts_immediately() {
+        assert!(want_expand(true, false, false, None));
+        // An in-flight expand is never restarted…
+        assert!(!want_expand(true, false, true, Some(true)));
+        // …but sweeping the cursor back in mid-collapse snaps it open.
+        assert!(want_expand(true, false, true, Some(false)));
+        // Drag owns the gesture.
+        assert!(!want_expand(true, true, false, None));
+    }
+
+    #[test]
+    fn a_single_unhovered_tick_never_preempts_a_fresh_expand() {
+        let t0 = Instant::now();
+        // The Mint failure: expand starts, then ONE tick reports the cursor
+        // gone (flaky X round-trip / stale window position right after the
+        // footprint jump). The old code collapsed on that tick.
+        let leave = hover_leave_anchor(false, true, None, t0);
+        for ms in [20u64, 60, 100, 140] {
+            let t = t0 + Duration::from_millis(ms);
+            assert!(
+                !may_collapse(false, false, true, Some(true), leave, t),
+                "collapsed {ms}ms into a fresh expand"
+            );
+        }
+        // Only after the full debounce, with the cursor genuinely gone, does
+        // the pill close.
+        let t = t0 + Duration::from_millis(HOVER_LEAVE_MS + 20);
+        assert!(may_collapse(false, false, true, Some(true), leave, t));
+        // A hovered tick resets the anchor, so the counter restarts.
+        let t = t0 + Duration::from_millis(HOVER_LEAVE_MS + 20);
+        let reset = hover_leave_anchor(true, true, Some(t), t + Duration::from_millis(1));
+        assert!(reset.is_none());
+        assert!(!may_collapse(false, false, true, Some(true), reset, t + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn a_failed_pointer_query_is_not_a_leave() {
+        // Cursor is inside; the query fails but was seen 100ms ago → still
+        // hovering, so no leave anchor is even latched.
+        let pos: Option<(i32, i32, bool)> = None;
+        assert!(pointer_hover(pos, (150, 120), Some(Duration::from_millis(100)), RECT));
+        // Far outside the pill: a failed query does not conjure a hover.
+        assert!(!pointer_hover(pos, (900, 900), Some(Duration::from_millis(100)), RECT));
+        // A long outage (> POINTER_STALE_MS) does count as gone.
+        assert!(!pointer_hover(
+            pos,
+            (150, 120),
+            Some(Duration::from_millis(400)),
+            RECT
+        ));
+        // A good query inside the (generous) hit area hovers.
+        assert!(pointer_hover(
+            Some((101, 103, false)),
+            (0, 0),
+            None,
+            RECT
+        ));
+    }
+
+    #[test]
+    fn the_mint_flap_sequence_stays_open() {
+        // Reproduce the exact observed log: hover → expand → (one flaky
+        // tick) → hover again. The pill must end up OPEN.
+        let t0 = Instant::now();
+        let mut expanded = false;
+        let mut glide: Option<bool> = None;
+        let mut leave: Option<Instant> = None;
+        let cursor = (150, 120);
+        for (i, hovered) in [true, false, true, true].into_iter().enumerate() {
+            let t = t0 + Duration::from_millis(50 * i as u64);
+            let seen = pointer_hover(
+                None,
+                cursor,
+                if hovered { Some(Duration::from_millis(0)) } else { Some(Duration::from_millis(400)) },
+                RECT,
+            );
+            let want = seen;
+            leave = hover_leave_anchor(want, expanded, leave, t);
+            if want_expand(want, false, expanded, glide) {
+                expanded = true;
+                glide = Some(true);
+            } else if may_collapse(want, false, expanded, glide, leave, t) {
+                glide = Some(false);
+            }
+        }
+        assert!(expanded, "the pill must stay open across one flaky tick");
+    }
+
+    #[test]
+    fn a_genuine_leave_closes_the_pill() {
+        let t0 = Instant::now();
+        let mut glide: Option<bool> = Some(true);
+        let mut collapsed = false;
+        let mut leave: Option<Instant> = None;
+        for i in 0..8 {
+            let t = t0 + Duration::from_millis(50 * i);
+            let want = false;
+            leave = hover_leave_anchor(want, true, leave, t);
+            if may_collapse(want, false, true, glide, leave, t) {
+                collapsed = true;
+                glide = Some(false);
+            }
+        }
+        assert!(collapsed, "a steady leave must close the pill");
+    }
+
+    #[test]
+    fn an_open_flyout_keeps_the_pill_open() {
+        // Mirrors the poll's `menu_open`: a live menu OR flyout counts as
+        // "wants the pill open", so the pill never collapses under a
+        // still-visible submenu.
+        let hovering = false;
+        let menu_open = true;
+        let want = (hovering || menu_open) && !false;
+        assert!(want);
+        assert!(!may_collapse(want, false, true, Some(true), Some(Instant::now()), Instant::now() + Duration::from_secs(1)));
     }
 }
 

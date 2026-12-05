@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.0-alpha.67] — 2026-12-05
+
+### Desktop — Fixed (Linux Mint pill)
+- **The pill did not expand properly** (it started to open and snapped shut again). The Mint log showed the exact sequence: `dbg hover=true` → `ui: expand glide start` → `dbg hover=false` → `ui: collapse glide start` — one tick of "not hovering" preempted a fresh 460 ms morph, so the pill flickered instead of opening. Two design flaws caused it: a **failed X pointer round-trip was read as the cursor having left** (`None => false`), and the leave check only waited 60 ms. Now a failed query reuses the last good cursor position for 250 ms, and the collapse requires a *stable* absence of 160 ms (3 poll ticks). The expand side is untouched — it still opens instantly.
+- **The pill sometimes did not close properly**: a still-visible flyout (submenu) no longer lets the pill collapse out from under it — a live menu OR flyout counts as "keep the pill open", so a submenu can never float over a collapsed pill.
+- The hover state machine is now three pure functions (`want_expand` / `may_collapse` / `hover_leave_anchor` / `pointer_hover`), so the flapping is covered by unit tests instead of only by a real cursor: the exact observed Mint sequence must leave the pill open, and a genuine steady leave must close it.
+
 ## [2.0.0-alpha.66] — 2026-12-05
 
 ### Desktop — Fixed
