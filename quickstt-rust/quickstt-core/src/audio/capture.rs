@@ -294,6 +294,10 @@ pub struct AudioCaptureManager {
     wakeword_stream: Option<Stream>,
     transcription_stream: Option<Stream>,
     host: cpal::Host,
+    /// Input health of the live stream (railed / dead / ok), published by
+    /// the capture callback. Without this the foreground dictation path
+    /// happily transcribed a wall of noise from an over-driven mic.
+    input_health: Arc<AtomicU8>,
 }
 
 impl AudioCaptureManager {
@@ -303,7 +307,13 @@ impl AudioCaptureManager {
             wakeword_stream: None,
             transcription_stream: None,
             host,
+            input_health: Arc::new(AtomicU8::new(crate::audio::conditioner::HEALTH_OK)),
         }
+    }
+
+    /// Input health of the live capture stream (see `conditioner::HEALTH_*`).
+    pub fn input_health(&self) -> u8 {
+        self.input_health.load(Ordering::Relaxed)
     }
 
     /// Starts a lightweight microphone stream and normalizes it to 16 kHz mono i16.
@@ -331,7 +341,8 @@ impl AudioCaptureManager {
         let err_fn = |err| tracing::error!("Wakeword audio stream error: {}", err);
         // Input health of the foreground stream: a railed or dead mic must
         // be reported instead of silently producing an empty transcript.
-        let health: Arc<AtomicU8> = Arc::new(AtomicU8::new(crate::audio::conditioner::HEALTH_OK));
+        let health = Arc::clone(&self.input_health);
+        health.store(crate::audio::conditioner::HEALTH_OK, Ordering::Relaxed);
         let stream = match sample_format {
             SampleFormat::F32 => {
                 let mut normalizer = InputNormalizer::new(channels, sample_rate);
@@ -436,6 +447,10 @@ impl AudioCaptureManager {
         if let Some(stream) = self.wakeword_stream.take() {
             let _ = stream.pause();
         }
+        // No stream, no verdict: a stale "over-driven" must not follow the
+        // next session that never opened a mic.
+        self.input_health
+            .store(crate::audio::conditioner::HEALTH_OK, Ordering::Relaxed);
         tracing::info!("Wakeword audio stream stopped.");
     }
 
@@ -549,6 +564,8 @@ impl AudioCaptureManager {
         if let Some(stream) = self.transcription_stream.take() {
             let _ = stream.pause();
         }
+        self.input_health
+            .store(crate::audio::conditioner::HEALTH_OK, Ordering::Relaxed);
         tracing::info!("Transcription audio stream stopped.");
     }
 }

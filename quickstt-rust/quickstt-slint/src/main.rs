@@ -7363,7 +7363,25 @@ fn dock_hop(
                         [sess_start_len.min(s.transcript_buffer.len())..]
                         .trim()
                         .to_string();
-                    if grown == 0 && sess_peak < 10 {
+                    // A broken input (over-driven railed mic / dead mic) explains a turn that
+                    // heard nothing: say so, with the actionable hint, instead
+                    // of the generic "Silent!" that reads like the mic is
+                    // muted. The core refuses to transcribe such a signal, so
+                    // this is the only explanation the user gets.
+                    if s.input_health != quickstt_core::audio::conditioner::HEALTH_OK {
+                        alert_msg = if s.input_health
+                            == quickstt_core::audio::conditioner::HEALTH_SATURATED
+                        {
+                            "Mic input is over-driven — lower the input gain (Settings → Sound → Input)".to_string()
+                        } else {
+                            "No audio from the mic — check the input in Settings → Microphone".to_string()
+                        };
+                        alert_until = now + std::time::Duration::from_millis(5000);
+                        log_line(&format!(
+                            "alert: input unusable (health={}) — turn not transcribed",
+                            s.input_health
+                        ));
+                    } else if grown == 0 && sess_peak < 10 {
                         alert_msg = "Silent!".to_string();
                         alert_until = now + std::time::Duration::from_millis(2500);
                         log_line("alert: nothing detected");
@@ -7908,6 +7926,24 @@ fn dock_hop(
                     alert_msg = "Ctrl+Space is used by another app".to_string();
                     alert_until = now + std::time::Duration::from_secs(4);
                     log_line("alert: hotkey busy");
+                }
+                // Broken input while a session is LIVE: tell the user immediately instead of
+                // letting them hold push-to-talk over a mic that cannot be
+                // used (an over-driven input hands the engine a wall of noise,
+                // so the core refuses to transcribe it — the user would
+                // otherwise just hear silence and think the app is broken).
+                if live_session
+                    && s.input_health != quickstt_core::audio::conditioner::HEALTH_OK
+                    && now >= alert_until
+                {
+                    alert_msg = if s.input_health
+                        == quickstt_core::audio::conditioner::HEALTH_SATURATED
+                    {
+                        "Mic over-driven — lower the input gain".to_string()
+                    } else {
+                        "No audio from the mic".to_string()
+                    };
+                    alert_until = now + std::time::Duration::from_secs(4);
                 }
                 // Clipboard fallback notice: no text box was focused when the
                 // turn ended, so the words went to the clipboard. Small, brief,

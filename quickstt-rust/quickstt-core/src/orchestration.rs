@@ -11,6 +11,12 @@ use crate::audio::capture::AudioCaptureManager;
 #[cfg(feature = "audio-capture")]
 use crate::audio::pipeline::{SegmenterEvent, SpeechSegmenter};
 
+/// Mirror of `audio::conditioner::HEALTH_OK` that exists without the
+/// `audio-capture` feature, so the `input_health` state field can always be
+/// constructed (only the capture path ever changes it).
+#[cfg(not(feature = "audio-capture"))]
+const HEALTH_OK: u8 = 0;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppMode {
     Idle,
@@ -148,6 +154,13 @@ pub struct AppState {
     /// fire inside a held push-to-talk turn, and the phantom "session start"
     /// that re-expanded the pill right after the turn had finished.
     pub session_seq: u64,
+    /// Live input health of the foreground capture stream (see
+    /// `audio::conditioner::HEALTH_*`): a railed/over-driven mic or a dead
+    /// one. The background wakeword path already refuses to trigger on it;
+    /// the foreground dictation path used to transcribe the noise wall
+    /// anyway (Mint: a railed mic produced a full hallucinated turn on every
+    /// push-to-talk). The UI surfaces it as an alert instead.
+    pub input_health: u8,
 }
 
 impl AppState {
@@ -212,6 +225,16 @@ impl AppState {
             assistant_downloading: false,
             assistant_download_progress: 0,
             session_seq: 0,
+            input_health: {
+                #[cfg(feature = "audio-capture")]
+                {
+                    crate::audio::conditioner::HEALTH_OK
+                }
+                #[cfg(not(feature = "audio-capture"))]
+                {
+                    HEALTH_OK
+                }
+            },
         }
     }
 }
@@ -838,6 +861,33 @@ fn process_audio_chunk(
     state: &Arc<Mutex<AppState>>,
     tx_cmd: &mpsc::Sender<OrchestratorCommand>,
 ) {
+    // 0. Broken input: a railed (over-driven) or dead mic must never reach the
+    // segmenter or the engine. The background wakeword/clap path already
+    // refuses to trigger on it (wakeword_service), and this mirrors that for
+    // the FOREGROUND path: on Mint an over-driven input handed the engine a
+    // wall of noise and every push-to-talk typed a full hallucinated turn.
+    // The health is published for the UI to alert on.
+    let health = ctrl
+        .capture
+        .as_ref()
+        .map(|c| c.input_health())
+        .unwrap_or(crate::audio::conditioner::HEALTH_OK);
+    if let Ok(mut s) = state.lock() {
+        if s.input_health != health {
+            s.input_health = health;
+            if health != crate::audio::conditioner::HEALTH_OK {
+                crate::audio::conditioner::warn_unhealthy(health);
+            }
+        }
+    }
+    if health != crate::audio::conditioner::HEALTH_OK {
+        // Still drive the level meter so the pill shows *something* is
+        // arriving, then stop: no segments, no engine calls.
+        let level = crate::audio::vad::audio_level_0_100(chunk);
+        let _ = tx_cmd.try_send(OrchestratorCommand::AudioLevel(level));
+        return;
+    }
+
     // 1. Update audio level meter.
     let level = crate::audio::vad::audio_level_0_100(chunk);
     let _ = tx_cmd.try_send(OrchestratorCommand::AudioLevel(level));
