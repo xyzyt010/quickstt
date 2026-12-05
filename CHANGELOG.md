@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0-alpha.68] — 2026-12-05
+
+### Desktop — Fixed
+- **A broken mic can no longer type garbage (Mint over-driven input)**: that machine capture level sits at the digital rail (RMS ~0.4, peak ~25k, VAD reporting speech every frame). The wakeword/clap path already refused to trigger on such a signal; the foreground dictation path did not, so every push-to-talk handed the engine a **wall of noise** and typed a full hallucinated turn (observed: "This is his place. I'm going to miss you. I'm going to miss you." twice, from pure noise). AudioCaptureManager now publishes the live input health and process_audio_chunk refuses to segment or transcribe while it is railed or dead, so the engine is never fed a noise wall.
+- **The pill says why instead of typing nothing**: a session on an unusable input now alerts *"Mic over-driven — lower the input gain"* (Linux: pactl set-source-volume <source> 50% / mixer -c 0 set Capture 20%; Windows: Settings → Sound → Input) or *"No audio from the mic"*, live and at turn end, instead of the generic "Silent!".
+
 ## [2.0.0-alpha.67] — 2026-12-05
 
 ### Desktop — Fixed (Linux Mint pill)
