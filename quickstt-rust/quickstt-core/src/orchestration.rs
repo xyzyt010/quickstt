@@ -861,15 +861,9 @@ fn close_audio(
     info!("Foreground audio capture closed");
 }
 
-#[cfg(feature = "audio-capture")]
-fn process_audio_chunk(
-    chunk: &[i16],
-    ctrl: &mut AudioControlState,
-    state: &Arc<Mutex<AppState>>,
-    tx_cmd: &mpsc::Sender<OrchestratorCommand>,
-) {
-    /// Live input health of the foreground capture stream (0/OK when there is no
+/// Live input health of the foreground capture stream (OK when there is no
 /// stream or the feature is off).
+#[cfg(feature = "audio-capture")]
 fn input_health_now(ctrl: &AudioControlState) -> u8 {
     ctrl.capture
         .as_ref()
@@ -877,13 +871,21 @@ fn input_health_now(ctrl: &AudioControlState) -> u8 {
         .unwrap_or(crate::audio::conditioner::HEALTH_OK)
 }
 
-/// True when the input canot be used for dictation (railed or dead). The
+/// True when the input cannot be used for dictation (railed or dead). The
 /// engine is never called on such a signal.
+#[cfg(feature = "audio-capture")]
 fn input_unhealthy(ctrl: &AudioControlState) -> bool {
     input_health_now(ctrl) != crate::audio::conditioner::HEALTH_OK
 }
 
-// 0. Broken input: a railed (over-driven) or dead mic must never reach the
+#[cfg(feature = "audio-capture")]
+fn process_audio_chunk(
+    chunk: &[i16],
+    ctrl: &mut AudioControlState,
+    state: &Arc<Mutex<AppState>>,
+    tx_cmd: &mpsc::Sender<OrchestratorCommand>,
+) {
+    // 0. Broken input: a railed (over-driven) or dead mic must never reach the
     // segmenter or the engine. The background wakeword/clap path already
     // refuses to trigger on it (wakeword_service), and this mirrors that for
     // the FOREGROUND path: on Mint an over-driven input handed the engine a
