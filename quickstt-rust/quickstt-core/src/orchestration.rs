@@ -736,6 +736,13 @@ fn flush_pending_utterance(
         Some(p) => p,
         None => return,
     };
+    // Same backstop as the segment path: never transcribe an unusable input.
+    if input_unhealthy(ctrl) {
+        info!("Flush dropped — input unusable, engine not called: {:?}", wav_path);
+        crate::audio::conditioner::warn_unhealthy(input_health_now(ctrl));
+        let _ = tx_cmd.try_send(OrchestratorCommand::TextRecognized(String::new()));
+        return;
+    }
     // Silent tap (no speech buffered): complete the turn silently without
     // ever invoking the engine — no spinner flash, no "yeah".
     if wav_is_silent(&wav_path) {
@@ -861,7 +868,22 @@ fn process_audio_chunk(
     state: &Arc<Mutex<AppState>>,
     tx_cmd: &mpsc::Sender<OrchestratorCommand>,
 ) {
-    // 0. Broken input: a railed (over-driven) or dead mic must never reach the
+    /// Live input health of the foreground capture stream (0/OK when there is no
+/// stream or the feature is off).
+fn input_health_now(ctrl: &AudioControlState) -> u8 {
+    ctrl.capture
+        .as_ref()
+        .map(|c| c.input_health())
+        .unwrap_or(crate::audio::conditioner::HEALTH_OK)
+}
+
+/// True when the input canot be used for dictation (railed or dead). The
+/// engine is never called on such a signal.
+fn input_unhealthy(ctrl: &AudioControlState) -> bool {
+    input_health_now(ctrl) != crate::audio::conditioner::HEALTH_OK
+}
+
+// 0. Broken input: a railed (over-driven) or dead mic must never reach the
     // segmenter or the engine. The background wakeword/clap path already
     // refuses to trigger on it (wakeword_service), and this mirrors that for
     // the FOREGROUND path: on Mint an over-driven input handed the engine a
@@ -980,6 +1002,17 @@ fn process_audio_chunk(
     if let Some(SegmenterEvent::UtteranceComplete(wav_path)) = event {
         if let Some(seg) = ctrl.segmenter.as_mut() {
             seg.reset();
+        }
+        // Engine-level backstop for a broken input: the chunk-level gate above
+        // has a short warm-up, and a railed mic can produce one segment inside
+        // it. Transcribing that segment is exactly the Mint bug (a full
+        // hallucinated turn typed from pure noise), so the engine is never
+        // called on an unusable input.
+        if input_unhealthy(ctrl) {
+            info!("Segment dropped — input unusable, engine not called: {:?}", wav_path);
+            crate::audio::conditioner::warn_unhealthy(input_health_now(ctrl));
+            let _ = tx_cmd.try_send(OrchestratorCommand::TextRecognized(String::new()));
+            return;
         }
         // Silence gate (same as flush): noise-only segments never reach the
         // engine, so they can never come back as "yeah".

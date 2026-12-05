@@ -46,8 +46,12 @@ const WINDOW: usize = 16;
 /// railed mic clips nearly everything.
 const SATURATED_FRACTION: f32 = 0.05;
 
-/// Chunks to wait before the saturation verdict is meaningful.
-const WARMUP_CHUNKS: u32 = 4;
+/// Chunks to wait before the saturation verdict is meaningful. Two 80 ms
+/// chunks (≈160 ms): a railed mic is railed from the first frame, so a long
+/// warm-up only widens the window in which the foreground path still feeds
+/// the engine (Mint: a session opened and one segment went out before the
+/// verdict turned).
+const WARMUP_CHUNKS: u32 = 2;
 
 /// Input health: the signal is usable.
 pub const HEALTH_OK: u8 = 0;
