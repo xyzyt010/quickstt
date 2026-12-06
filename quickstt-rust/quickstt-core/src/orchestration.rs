@@ -816,10 +816,20 @@ fn flush_pending_utterance(
                     } else {
                         text
                     };
-                    let _ = tx_clone.try_send(OrchestratorCommand::UtteranceTranscribed {
-                        text,
-                        wav_path: wav_path.clone(),
-                    });
+                    if tx_clone
+                        .try_send(OrchestratorCommand::UtteranceTranscribed {
+                            text: text.clone(),
+                            wav_path: wav_path.clone(),
+                        })
+                        .is_err()
+                    {
+                        // Command loop wedged/full: apply the result HERE so
+                        // the pending counter and the turn always complete.
+                        warn!("UtteranceTranscribed send failed (flush) — applying directly");
+                        if let Ok(mut s) = state_err.lock() {
+                            apply_utterance_direct(&mut s, &text, &wav_path.to_string_lossy());
+                        }
+                    }
                 }
                 Err(e) => {
                     // Complete the turn even on failure (empty result): the
@@ -853,7 +863,19 @@ fn close_audio(
         s.mic_open = false;
         s.closing_audio
             .store(false, std::sync::atomic::Ordering::Release);
-        if s.pending_transcribes == 0 && s.mode == AppMode::Transcribing {
+        // The turn is over whenever the capture is down and nothing is in
+        // flight — in EITHER phase. A transcript that lands while the
+        // streams are still being torn down (the release and the Close are
+        // two different threads, and the teardown can lag the transcript by
+        // hundreds of ms) sets mode=Recording, and the old
+        // `mode == Transcribing` check then skipped this fix-up entirely:
+        // the app stayed stranded in Recording with the mic closed, so the
+        // pill never collapsed and the turn was never delivered until the
+        // user pressed Ctrl+Space again. Recording with the mic down and
+        // nothing pending can never be legitimate.
+        if s.pending_transcribes == 0
+            && (s.mode == AppMode::Recording || s.mode == AppMode::Transcribing)
+        {
             s.mode = AppMode::Idle;
             s.status_message = "Ready".into();
         }
@@ -876,6 +898,36 @@ fn input_health_now(ctrl: &AudioControlState) -> u8 {
 #[cfg(feature = "audio-capture")]
 fn input_unhealthy(ctrl: &AudioControlState) -> bool {
     input_health_now(ctrl) != crate::audio::conditioner::HEALTH_OK
+}
+
+/// Deliver a transcribed utterance WITHOUT the command loop. Fallback for the
+/// day the command channel cannot accept the result: `try_send` on a full
+/// channel silently drops the `UtteranceTranscribed` message, and with it the
+/// `pending_transcribes` decrement — which strands the turn in
+/// "Transcribing…" forever (the pill never collapses, the text is never
+/// pasted, and only the 150 s watchdog ever clears it). Doing the bookkeeping
+/// here means the turn always completes, however the send failed.
+#[cfg(feature = "audio-capture")]
+fn apply_utterance_direct(s: &mut AppState, text: &str, wav_path: &str) {
+    s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
+    let _ = apply_recognized_text(s, text.to_string());
+    let norm = text.trim().to_lowercase();
+    #[cfg(feature = "audio-capture")]
+    let ghost = is_ghost_singleton(&norm);
+    #[cfg(not(feature = "audio-capture"))]
+    let ghost = false;
+    if !norm.is_empty() && !ghost && s.settings.history_enabled {
+        let pushed = crate::history::push_turn(
+            &mut s.history,
+            text.trim().to_string(),
+            Some(std::path::Path::new(wav_path)),
+        );
+        if pushed {
+            s.history_seq += 1;
+            s.history_push_ms = s.history.first().map(|h| h.created_ms).unwrap_or(0);
+        }
+    }
+    info!("Recognized (direct, command loop bypassed): {}", text.trim());
 }
 
 #[cfg(feature = "audio-capture")]
@@ -1098,10 +1150,19 @@ fn process_audio_chunk(
                         };
                         #[cfg(not(feature = "audio-capture"))]
                         let text = text;
-                        let _ = tx_clone.try_send(OrchestratorCommand::UtteranceTranscribed {
-                            text,
-                            wav_path: wav_clone.clone(),
-                        });
+                        if tx_clone
+                            .try_send(OrchestratorCommand::UtteranceTranscribed {
+                                text: text.clone(),
+                                wav_path: wav_clone.clone(),
+                            })
+                            .is_err()
+                        {
+                            // See the flush path: never lose the decrement.
+                            warn!("UtteranceTranscribed send failed (segment) — applying directly");
+                            if let Ok(mut s) = state_err.lock() {
+                                apply_utterance_direct(&mut s, &text, &wav_clone.to_string_lossy());
+                            }
+                        }
                     }
                     Err(e) => {
                         // Complete the turn even on failure (see above).

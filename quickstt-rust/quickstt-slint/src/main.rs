@@ -5325,6 +5325,14 @@ fn dock_hop(
     // idle) would otherwise keep the pill expanded with a dead red mic
     // forever — the classic "mic icon does not match the app".
     let mut idle_latch_since: Option<std::time::Instant> = None;
+    // Stranded-Recording repair (self-heal): the core reports
+    // `mode == Recording` while the capture is closed and the user holds
+    // nothing. The release race produces exactly that (a transcript landing
+    // during the teardown re-opens Recording, and `close_audio` used to skip
+    // its fix-up unless the mode was Transcribing), and that stranding is what
+    // made the pill refuse to compress and the turn refuse to paste until the
+    // next Ctrl+Space press.
+    let mut stranded_rec_since: Option<std::time::Instant> = None;
     // Hold-mode watchdog debounce: first tick the keys are seen up waits
     // this long before forcing stop (one 50ms X query hiccup must not cut
     // a dictation mid-sentence).
@@ -7043,6 +7051,51 @@ fn dock_hop(
                 // PTT turn obey "auto-close on silence" (the reported bug:
                 // PTT cut the user off mid-hold and behaved like toggle).
                 sess_triggered = !ptt && !mic_on;
+                // Stranded-Recording repair (self-heal): the core says `mode == Recording`
+                // while the capture is closed and the user is not holding
+                // anything. The release race does this — a transcript that
+                // lands while the streams are still being torn down sets
+                // Recording, and the teardown then skips its own fix-up. Left
+                // alone the pill keeps the red mic + recording bars forever,
+                // the turn is never pasted, and only another Ctrl+Space
+                // un-wedges it. Stop the (already dead) session so the core
+                // lands on Ready and the buffered turn is delivered.
+                if recording && !s.mic_open {
+                    let now_r = std::time::Instant::now();
+                    let nothing_held = if ptt {
+                        // A latched press only counts as "held" while the
+                        // physical keys are really down.
+                        let phys = if asst_ptt {
+                            widget_platform::assistant_hotkey_down()
+                        } else {
+                            widget_platform::ctrl_space_down()
+                        };
+                        phys != Some(true)
+                    } else {
+                        !mic_on
+                    };
+                    if nothing_held {
+                        let t0 = *stranded_rec_since.get_or_insert(now_r);
+                        if now_r.duration_since(t0)
+                            > std::time::Duration::from_millis(400)
+                        {
+                            log_line(
+                                "stranded Recording repaired (capture closed, nothing held) — stopping the dead session",
+                            );
+                            *mlock(&ptt_held_timer) = false;
+                            *mlock(&assistant_ptt_held_timer) = false;
+                            ptt_key_down_timer.store(false, Ordering::Release);
+                            asst_key_down_timer.store(false, Ordering::Release);
+                            let _ = tx_cmd_timer
+                                .try_send(OrchestratorCommand::StopListening);
+                            stranded_rec_since = None;
+                        }
+                    } else {
+                        stranded_rec_since = None;
+                    }
+                } else {
+                    stranded_rec_since = None;
+                }
                 // Stale press repair: a latched press with NOTHING behind it
                 // (capture failed to open, a Lost Released event while the
                 // core was idle) kept the pill expanded with a dead red mic
