@@ -56,6 +56,38 @@ const HARD_SESSION_CAP_SECS: u64 = 600;
 /// reloads the engine on demand, exactly as an offload+reload does.
 const HARD_IDLE_OFFLOAD_SECS: u64 = 900;
 
+/// The core says `mode == Recording` while the capture is closed and the user
+/// holds nothing. That state is impossible in real life — it is the release
+/// race's leftover (a transcript landing during the teardown re-opens
+/// Recording, and the core's fix-up used to skip it) — and it strands the
+/// turn: the pill keeps its red mic forever and the text is never pasted
+/// until the next Ctrl+Space press. Returns true when the poll should stop
+/// the dead session and let the turn finish.
+///
+/// `held_down` is the *physical* key state when a press is latched: a latched
+/// press whose keys are already up proves the latch is stale, not intent.
+pub fn stranded_recording(
+    recording: bool,
+    mic_open: bool,
+    latched_hold: bool,
+    held_down: Option<bool>,
+    mic_tap_live: bool,
+    since: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if !recording || mic_open || mic_tap_live {
+        return false;
+    }
+    // Nothing held, or the latched keys are physically up.
+    let nothing_held = !latched_hold || held_down == Some(false);
+    if !nothing_held {
+        return false;
+    }
+    since
+        .map(|t| now.duration_since(t) >= std::time::Duration::from_millis(400))
+        .unwrap_or(false)
+}
+
 fn should_watch_ptt_release(
     ctrl_space_mode: u32,
     assistant_ptt: bool,
@@ -7060,25 +7092,26 @@ fn dock_hop(
                 // the turn is never pasted, and only another Ctrl+Space
                 // un-wedges it. Stop the (already dead) session so the core
                 // lands on Ready and the buffered turn is delivered.
-                if recording && !s.mic_open {
+                if recording && !s.mic_open && !mic_on {
                     let now_r = std::time::Instant::now();
-                    let nothing_held = if ptt {
-                        // A latched press only counts as "held" while the
-                        // physical keys are really down.
-                        let phys = if asst_ptt {
+                    // A latched press only counts as "held" while the
+                    // physical keys are really down — otherwise it is a
+                    // stale latch and this is the wedge, not a session.
+                    let held_down = if ptt {
+                        if asst_ptt {
                             widget_platform::assistant_hotkey_down()
                         } else {
                             widget_platform::ctrl_space_down()
-                        };
-                        phys != Some(true)
+                        }
                     } else {
-                        !mic_on
+                        None
                     };
+                    let nothing_held = !ptt || held_down == Some(false);
                     if nothing_held {
-                        let t0 = *stranded_rec_since.get_or_insert(now_r);
-                        if now_r.duration_since(t0)
-                            > std::time::Duration::from_millis(400)
-                        {
+                        if stranded_recording(
+                            recording, s.mic_open, ptt, held_down, mic_on,
+                            stranded_rec_since, now_r,
+                        ) {
                             log_line(
                                 "stranded Recording repaired (capture closed, nothing held) — stopping the dead session",
                             );
@@ -7089,8 +7122,12 @@ fn dock_hop(
                             let _ = tx_cmd_timer
                                 .try_send(OrchestratorCommand::StopListening);
                             stranded_rec_since = None;
+                        } else {
+                            stranded_rec_since.get_or_insert(now_r);
                         }
                     } else {
+                        // Genuinely holding the keys: never start the clock,
+                        // so a legitimate hold is never cut short.
                         stranded_rec_since = None;
                     }
                 } else {
@@ -11089,7 +11126,8 @@ mod ptt_watchdog_tests {
 #[cfg(test)]
 mod hover_state_tests {
     use super::{
-        hover_leave_anchor, may_collapse, pointer_hover, want_expand, HOVER_LEAVE_MS,
+        hover_leave_anchor, may_collapse, pointer_hover, stranded_recording, want_expand,
+        HOVER_LEAVE_MS,
     };
     use std::time::{Duration, Instant};
 
@@ -11200,6 +11238,43 @@ mod hover_state_tests {
             }
         }
         assert!(collapsed, "a steady leave must close the pill");
+    }
+
+    #[test]
+    fn a_stranded_recording_is_repaired() {
+        // The reported wedge: mode == Recording, capture closed, nothing held.
+        let t0 = Instant::now();
+        let since = Some(t0);
+        assert!(!stranded_recording(true, false, false, None, false, since, t0));
+        assert!(!stranded_recording(true, false, false, None, false, since, t0 + Duration::from_millis(399)));
+        assert!(stranded_recording(true, false, false, None, false, since, t0 + Duration::from_millis(450)));
+    }
+
+    #[test]
+    fn a_live_session_is_never_repaired() {
+        let t0 = Instant::now();
+        let since = Some(t0);
+        let later = t0 + Duration::from_secs(1);
+        // Capture open: a real session.
+        assert!(!stranded_recording(true, true, true, Some(true), false, since, later));
+        // Keys genuinely down: a real hold, whatever the capture says.
+        assert!(!stranded_recording(true, false, true, Some(true), false, since, later));
+        // A mic-tap latch is a different (already repaired) case.
+        assert!(!stranded_recording(true, false, false, None, true, since, later));
+        // Not recording: nothing to repair.
+        assert!(!stranded_recording(false, false, false, None, false, since, later));
+    }
+
+    #[test]
+    fn a_stale_press_latch_is_repaired_but_a_live_hold_is_not() {
+        // Latched press whose keys are physically up = the latch is stale,
+        // so the wedge is real and must be repaired.
+        let t0 = Instant::now();
+        let since = Some(t0);
+        let later = t0 + Duration::from_millis(500);
+        assert!(stranded_recording(true, false, true, Some(false), false, since, later));
+        // Unknown key state (query failed) is not proof: leave it alone.
+        assert!(!stranded_recording(true, false, true, None, false, since, later));
     }
 
     #[test]
