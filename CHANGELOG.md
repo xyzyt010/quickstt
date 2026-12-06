@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.0.0-alpha.70] — 2026-12-06
+
+### Desktop — Fixed
+- **After a push-to-talk release the pill sometimes never compressed back, and the text only appeared after pressing Ctrl+Space again.** Root cause found in the log: the release and the capture teardown are two different threads, and the teardown can lag the transcript by hundreds of ms. When the transcript landed while the stream was still open, pply_recognized_text set the mode back to **Recording** ("Listening..."), and close_audio's fix-up only ran if mode == Transcribing — so the app was left **stranded in Recording with the mic closed**: the pill kept its red mic and recording bars forever, the turn was never delivered (settled requires a non-live session), and only the next Ctrl+Space press un-wedged it. It was intermittent because it needs that one specific interleaving, and persistent once it hit because nothing could clear it.
+  - The core now settles the turn whenever the capture is down and nothing is pending — Recording *or* Transcribing, since neither can be legitimate with the mic closed.
+  - The UI self-heals the same state (400 ms of mode == Recording with the capture closed and nothing held — or the physical keys up), so any other path that strands it recovers without user intervention.
+- **pending_transcribes could wedge permanently**: both transcribe threads report their result with 	ry_send, and a full command channel (a slow handler stalling the loop) silently dropped the message — and with it the decrement. The turn then stayed "Transcribing…" forever. The result is now applied directly in the worker when the send fails, so the counter and the turn always complete.
+
 ## [2.0.0-alpha.69] — 2026-12-05
 
 ### Desktop — Fixed
