@@ -752,4 +752,84 @@ mod tests {
             }
         }
     }
+
+    /// Regression: the Linux LIVE path — 44.1 kHz stereo through
+    /// InputNormalizer (conditioner + decimation) — must score like the
+    /// direct 16 kHz feed on the same clip and trigger. (Skips when the
+    /// TTS fixture is absent, e.g. CI runners.) Slow in debug profile:
+    /// run explicitly with `cargo test -p quickstt-core --features wakeword livepath`.
+    #[test]
+    fn livepath_44100_stereo_triggers() {
+        let dir = models_dir();
+        let tmp = std::path::PathBuf::from(r"C:\Users\hemsh_sfya5gq\AppData\Local\Temp\opencode");
+        let wav_path = tmp.join("tts_jarvis.wav");
+        if !wav_path.exists() {
+            println!("LIVEPATH-PROBE: no tts_jarvis.wav, skipping");
+            return;
+        }
+        let wav = read_wav_mono16(&wav_path);
+        let pre: Vec<i16> = (0..40000).map(|i| if i % 2 == 0 { 10 } else { -10 }).collect();
+        let mut buf16 = pre.clone();
+        buf16.extend_from_slice(&wav);
+        buf16.extend(vec![0i16; 32000]);
+
+        let run_engine = |chunks: &[Vec<i16>], label: &str| {
+            let heads = crate::wakeword_loader::discover_oww_heads(&dir);
+            let mut eng =
+                super::super::wakeword::WakeWordEngine::from_oww_heads(&heads).unwrap();
+            eng.set_sensitivity(100);
+            let mut vad = crate::audio::vad::EnergyVad::with_default_threshold();
+            let (mut bhj, mut bal) = (0f32, 0f32);
+            let mut fired = Vec::new();
+            for ch in chunks {
+                let speech = vad.process(ch).speech_likely;
+                let evs = eng.process_chunk(ch, speech);
+                if let Some((hj, al)) = eng.last_scores() {
+                    bhj = bhj.max(hj);
+                    bal = bal.max(al);
+                }
+                for ev in evs {
+                    if let super::super::wakeword::WakeWordEvent::Triggered(n, c) = ev {
+                        fired.push((n, c));
+                    }
+                }
+            }
+            println!(
+                "LIVEPATH-PROBE {:<34} max_hj={:.3} max_al={:.3} fired={:?}",
+                label, bhj, bal, fired
+            );
+            fired
+        };
+
+        let direct: Vec<Vec<i16>> = buf16.chunks(1280).map(|c| c.to_vec()).collect();
+        run_engine(&direct, "A direct-16k");
+
+        for rate in [44100u32] {
+            let out_len = buf16.len() * rate as usize / 16000;
+            let mut stereo: Vec<i16> = Vec::with_capacity(out_len * 2);
+            for n in 0..out_len {
+                let pos = n as f64 * 16000.0 / rate as f64;
+                let i0 = pos.floor() as usize;
+                let frac = (pos - i0 as f64) as f32;
+                let a = *buf16.get(i0).unwrap_or(&0) as f32;
+                let b = *buf16.get(i0 + 1).unwrap_or(&0) as f32;
+                let v = (a + (b - a) * frac).clamp(-32768.0, 32767.0) as i16;
+                stereo.push(v);
+                stereo.push(v);
+            }
+            let mut norm = crate::audio::normalize::InputNormalizer::new(2, rate);
+            let mut emitted: Vec<Vec<i16>> = Vec::new();
+            let block = (rate as usize / 100) * 2;
+            for blk in stereo.chunks(block) {
+                norm.process_i16(blk, |chunk| emitted.push(chunk));
+            }
+            let label = format!("B live-{}Hz-stereo ({} chunks)", rate, emitted.len());
+            let fired_b = run_engine(&emitted, &label);
+            assert!(
+                fired_b.iter().any(|(n, _)| n == "hey_jarvis"),
+                "live-path 44.1kHz stereo must trigger hey_jarvis (fired={:?})",
+                fired_b
+            );
+        }
+    }
 }

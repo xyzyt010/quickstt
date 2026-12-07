@@ -46,6 +46,18 @@ const WINDOW: usize = 16;
 /// railed mic clips nearly everything.
 const SATURATED_FRACTION: f32 = 0.05;
 
+/// Distortion (flattened-waveform) detection thresholds. A hot mic whose
+/// hardware gain saturates the ADC delivers a square-ish wave: the raw
+/// peaks may never reach [`RAIL`] after the OS digital volume scaling and
+/// this crate's clamp (Mint evidence: utterances at RMS 0.40 FS with crest
+/// factor 2.1 baked in, while the rail detector stayed silent), so the
+/// heads score ~0.000 forever and dictation is noise. The window crest
+/// factor (peak / RMS over ~1.3 s) separates the cases: clipped speech
+/// sits below ~2.2; clean speech (bursts + pauses) is 3+.
+const DISTORTION_MIN_RMS: f64 = 0.18;
+const DISTORTION_MAX_CREST: f64 = 2.5;
+const DISTORTION_MIN_PEAK: f32 = 24_000.0;
+
 /// Chunks to wait before the saturation verdict is meaningful. Two 80 ms
 /// chunks (≈160 ms): a railed mic is railed from the first frame, so a long
 /// warm-up only widens the window in which the foreground path still feeds
@@ -78,10 +90,9 @@ pub fn warn_unhealthy(health: u8) {
             }
             LAST_SAT.store(now, AOrd::Relaxed);
             tracing::warn!(
-                "Microphone input is CLIPPED (saturated): the level is pinned at the digital rail. \
+                "Microphone input is clipped/distorted (saturated): the waveform is pinned or flattened, so speech is unintelligible to every detector. \
                  Wakeword and clap detection are paused until the input is usable. \
-                 Lower the input gain (Linux: 'pactl set-source-volume <source> 50%' / \
-                 'amixer -c 0 set Capture 20%'; Windows: Settings > Sound > Input) and restart QuickSTT."
+                 Lower the input gain — including the HARDWARE capture level (Linux: 'pactl set-source-volume <source> 50%' AND 'amixer -c 0 set Capture 25%'; digital volume alone cannot undo hardware clipping; Windows: Settings > Sound > Input) and restart QuickSTT."
             );
         }
         HEALTH_DEAD => {
@@ -114,6 +125,12 @@ pub struct InputConditioner {
     rail_hist: [(usize, usize); WINDOW],
     /// Rolling window of per-chunk raw peak.
     peak_hist: [f32; WINDOW],
+    /// Rolling window of per-chunk conditioned-output RMS (full-scale units).
+    rms_hist: [f32; WINDOW],
+    /// Conditioned-output energy accumulator for the chunk being built.
+    sum_sq: f64,
+    /// Conditioned samples accumulated for the chunk being built.
+    n_samples: usize,
     /// Write cursor into `rail_hist`.
     rail_idx: usize,
     /// Chunks processed so far.
@@ -134,6 +151,9 @@ impl InputConditioner {
             rail_pending: 0,
             rail_hist: [(0, 0); WINDOW],
             peak_hist: [0.0; WINDOW],
+            rms_hist: [0.0; WINDOW],
+            sum_sq: 0.0,
+            n_samples: 0,
             rail_idx: 0,
             chunks: 0,
             chunk_peak: 0.0,
@@ -159,7 +179,11 @@ impl InputConditioner {
         self.hp_prev_x = raw;
         self.hp_prev_y = y;
         // Soft limiter: smooth, never exceeds the ceiling.
-        CEILING * (y / CEILING).tanh()
+        let out = CEILING * (y / CEILING).tanh();
+        let o = out as f64;
+        self.sum_sq += o * o;
+        self.n_samples += 1;
+        out
     }
 
     /// Call once per emitted chunk (the normalizer's 80 ms frames, or
@@ -167,6 +191,14 @@ impl InputConditioner {
     pub fn end_chunk(&mut self, chunk_len: usize) {
         self.rail_hist[self.rail_idx] = (self.rail_pending, chunk_len);
         self.peak_hist[self.rail_idx] = self.chunk_peak;
+        let rms = if self.n_samples > 0 {
+            (self.sum_sq / self.n_samples as f64).sqrt() / 32768.0
+        } else {
+            0.0
+        };
+        self.rms_hist[self.rail_idx] = rms as f32;
+        self.sum_sq = 0.0;
+        self.n_samples = 0;
         self.rail_idx = (self.rail_idx + 1) % WINDOW;
         self.rail_pending = 0;
         self.chunk_peak = 0.0;
@@ -205,7 +237,36 @@ impl InputConditioner {
         if self.chunks < WARMUP_CHUNKS {
             return false;
         }
-        self.rail_fraction() >= SATURATED_FRACTION
+        self.rail_fraction() >= SATURATED_FRACTION || self.distortion_saturated()
+    }
+
+    /// True when the recent window is loud, peaking high, yet has a low
+    /// crest factor — the signature of a flattened (clipped) waveform
+    /// rather than clean loud speech. See [`DISTORTION_MIN_RMS`].
+    fn distortion_saturated(&self) -> bool {
+        let filled = (self.chunks as usize).min(WINDOW);
+        if filled < WINDOW / 2 {
+            return false;
+        }
+        let mut peak = 0.0f32;
+        let mut ss = 0.0f64;
+        let mut n = 0usize;
+        for i in 0..WINDOW {
+            // Before the first wrap only slots [0, filled) are real.
+            if self.chunks < WINDOW as u32 && i >= filled {
+                continue;
+            }
+            peak = peak.max(self.peak_hist[i]);
+            let r = self.rms_hist[i] as f64;
+            ss += r * r;
+            n += 1;
+        }
+        if n == 0 {
+            return false;
+        }
+        let rms = (ss / n as f64).sqrt();
+        let crest = (peak as f64 / 32768.0) / rms;
+        rms > DISTORTION_MIN_RMS && peak > DISTORTION_MIN_PEAK && crest < DISTORTION_MAX_CREST
     }
 
     /// Overall input health (see `HEALTH_*`).
@@ -226,6 +287,9 @@ impl InputConditioner {
         self.rail_pending = 0;
         self.rail_hist = [(0, 0); WINDOW];
         self.peak_hist = [0.0; WINDOW];
+        self.rms_hist = [0.0; WINDOW];
+        self.sum_sq = 0.0;
+        self.n_samples = 0;
         self.rail_idx = 0;
         self.chunks = 0;
         self.chunk_peak = 0.0;
@@ -240,8 +304,11 @@ mod tests {
     fn dc_offset_is_removed() {
         let mut c = InputConditioner::new(16_000);
         // A constant +20000 offset (a railed input) must collapse to ~0.
+        // (2000 samples: the 20 Hz one-pole needs ~700+ samples at 16 kHz
+        // to decay below the assertion bound — 400 was never enough, but
+        // this test lived behind the wakeword feature gate and never ran.)
         let mut last = 0.0;
-        for _ in 0..400 {
+        for _ in 0..2000 {
             last = c.condition(20_000.0);
         }
         assert!(last.abs() < 100.0, "DC not removed: {last}");
@@ -270,6 +337,56 @@ mod tests {
             c.end_chunk(1280);
         }
         assert!(!c.saturated(), "clean input must not be reported saturated");
+    }
+
+    #[test]
+    fn clipped_square_wave_is_saturated_by_distortion() {
+        // +-30000 square wave never reaches RAIL (32000), so the rail
+        // detector alone calls it healthy — but the waveform is destroyed
+        // (crest factor ~1.3). This is the hot-mic Mint shape.
+        let mut c = InputConditioner::new(16_000);
+        for _ in 0..16 {
+            for j in 0..1280 {
+                let s = if (j / 40) % 2 == 0 { 30_000.0 } else { -30_000.0 };
+                c.condition(s);
+            }
+            c.end_chunk(1280);
+        }
+        assert!(c.saturated(), "square-wave input must be reported saturated");
+    }
+
+    #[test]
+    fn loud_clean_bursts_are_not_saturated() {
+        // Speech-like: loud bursts (peak 26000) on a 25% duty cycle with
+        // silence between — high peaks but a healthy window crest factor.
+        let mut c = InputConditioner::new(16_000);
+        for chunk in 0..16 {
+            for j in 0..1280 {
+                let s = if chunk % 4 == 0 {
+                    ((j as f32) * 0.1).sin() * 26_000.0
+                } else {
+                    0.0
+                };
+                c.condition(s);
+            }
+            c.end_chunk(1280);
+        }
+        assert!(!c.saturated(), "clean bursty speech must not be saturated");
+    }
+
+    #[test]
+    fn moderate_tone_is_not_saturated() {
+        // Continuous sine at moderate level: crest ~1.4 but peak below the
+        // limiter-engagement guard, so it stays usable.
+        let mut c = InputConditioner::new(16_000);
+        for i in 0..16 {
+            for j in 0..1280 {
+                let s = ((i * 1280 + j) as f32 * 0.05).sin() * 10_000.0;
+                c.condition(s);
+            }
+            c.end_chunk(1280);
+        }
+        assert!(!c.saturated(), "moderate tone must not be saturated");
     }
 
     #[test]

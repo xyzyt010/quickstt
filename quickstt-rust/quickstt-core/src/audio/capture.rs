@@ -587,6 +587,9 @@ mod tests {
         }
     }
 
+    // Linux: ALSA/PipeWire enumerate a storm of pseudo/monitor devices;
+    // none may pass the allowlist (real mics are in real_mics_pass_allowlist).
+    #[cfg(target_os = "linux")]
     #[test]
     fn pseudo_and_monitor_devices_fail() {
         for name in [
@@ -600,6 +603,28 @@ mod tests {
             "JACK Audio",
             "default",
             "pulse",
+        ] {
+            assert!(!looks_like_mic(name), "pseudo device must fail: {name}");
+        }
+    }
+
+    // Windows/macOS: endpoints are real, so the classifier is a permissive
+    // blacklist by design — assert exactly its markers instead of the
+    // Linux pseudo-device list (which does not exist there).
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn pseudo_and_monitor_devices_fail() {
+        for name in [
+            "Stereo Mix",
+            "What U Hear",
+            "What You Hear",
+            "Microsoft Sound Mapper",
+            "Wave Out",
+            "VB-Audio Virtual Cable",
+            "Aggregate Device",
+            "Null Device",
+            "Dummy Render",
+            "Monitor of Speakers",
         ] {
             assert!(!looks_like_mic(name), "pseudo device must fail: {name}");
         }

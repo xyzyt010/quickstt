@@ -280,36 +280,61 @@ export component PillWidget inherits Window {
     }
 
     // ── collapsed bottom: thin 36x8 bar, bottom-centred in the fixed window ──
-    // Super-smooth 1px outline (#5F6675): border-width renders anti-aliased
-    // in the software rasterizer; radius stays exactly half the height (4px)
-    // so the capsule curve is a true semicircle with no flat spots or jaggies.
-    // Mini-only: the expanded mic capsule below is borderless (a ringed
-    // capsule read heavy next to the status pill).
+    // Two-layer outline for a smooth edge at 1x scaling (multiple AA steps
+    // instead of one stark 1px border): an outer soft-gray capsule whose
+    // edge antialiases gently against the desktop, then the black core
+    // with its own 1px border antialiasing against that gray — two soft
+    // transitions instead of one harsh one. Positions are snapped to whole
+    // pixels (a .5px offset made the curve coverage uneven — the jaggies).
+    // Radius stays exactly half the height so the capsule is a true
+    // semicircle. Mini-only: the expanded mic capsule is borderless.
     if !expanded && !vertical: Rectangle {
-        x: (win_w - 36px) / 2;
-        y: win_h - 8px;
+        x: Math.round((win_w - 36px) / 2 / 1px) * 1px;
+        y: Math.round((win_h - 8px) / 1px) * 1px;
         width: 36px;
         height: 8px;
         border-radius: 4px;
+        background: #3E4450;
+        opacity: pill_opacity;
+        border-width: 0px;
+        border-color: transparent;
+    }
+    if !expanded && !vertical: Rectangle {
+        x: Math.round((win_w - 36px) / 2 / 1px) * 1px + 1px;
+        y: Math.round((win_h - 8px) / 1px) * 1px + 1px;
+        width: 34px;
+        height: 6px;
+        border-radius: 3px;
         background: #000000;
         opacity: pill_opacity;
         border-width: 1px;
-        border-color: #5F6675;
+        border-color: #6E7684;
     }
 
     // ── collapsed side: thin 9x41 bar, edge-pinned + centred in window ──
-    // Same outline treatment; radius is exactly half the width (4.5px) for a
-    // true-capsule curve (4px left a sub-pixel flat that aliased).
+    // Same two-layer snapped treatment; radius is exactly half the width
+    // (4.5px) for a true-capsule curve.
     if !expanded && vertical: Rectangle {
-        x: mirror ? 2px : win_w - 11px;
-        y: (win_h - 41px) / 2;
+        x: mirror ? 2px : Math.round((win_w - 11px) / 1px) * 1px;
+        y: Math.round((win_h - 41px) / 2 / 1px) * 1px;
         width: 9px;
         height: 41px;
         border-radius: 4.5px;
+        background: #3E4450;
+        opacity: pill_opacity;
+        border-width: 0px;
+        border-color: transparent;
+    }
+    if !expanded && vertical: Rectangle {
+        x: (mirror ? 2px : Math.round((win_w - 11px) / 1px) * 1px) + 1px;
+        y: Math.round((win_h - 41px) / 2 / 1px) * 1px + 1px;
+        width: 7px;
+        height: 39px;
+        border-radius: 3.5px;
         background: #000000;
         opacity: pill_opacity;
         border-width: 1px;
-        border-color: #5F6675;
+        border-color: #6E7684;
     }
 
     // ── expanded bottom pair (240x82): status pill moved closer to the bottom

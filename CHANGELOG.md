@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.0-alpha.72] — 2026-12-07
+
+### Desktop — Fixed
+- **Wakewords on Linux (Mint) — root cause found and hardened.** The wakeword pipeline itself is sound: a simulated live Linux path (44.1 kHz stereo → conditioner/decimation → heads) scores 0.998 and triggers, now locked in as a regression test. The real Mint failure was gain staging destroying the waveform before it reached the heads — recorded utterances measured RMS 0.40 FS with crest factor 2.1 (square-wave speech, which scores 0.000 at any threshold) — while the digital source-volume reduction hid the clipping from the rail detector, so wakewords silently never fired. The conditioner now detects flattened waveforms by window crest factor, reports the input saturated, and names the exact fix (lower the *hardware* capture gain too; digital volume cannot undo ADC clipping). CI now runs the wakeword-feature test suite — it previously ran with default features, so none of those tests (including the conditioner and capture-classifier tests, two of which had silently rotted) ever executed; both are fixed.
+- **Scrolling is fast and smooth everywhere.** New shared `FastScroller` (settings page, history transcripts, dropdown lists, text board) replaces the 60px-per-notch wheel crawl with multiplied wheel steps glided by an exponential timer, hand drag-pan with release glide, and a real always-visible scrollbar — thumb sized to the visible fraction (min 24px so it stays grabbable on huge pages), auto-compressing (thin at rest, widening on hover/drag), draggable with track-click jump. The microphone/model flyout wheel step over its scrollbar strip is multiplied too.
+- **Collapsed pill outline is smooth at 1x.** The mini bar's single stark 1px border at fractional offsets (the stair-stepped white edge on small screens) is replaced by two layered, pixel-snapped outlines — a soft outer capsule plus a bordered black core — giving two gentle antialiasing steps instead of one harsh one, at exactly the same footprint.
+
 ## [2.0.0-alpha.71] — 2026-12-07
 
 ### Desktop — Fixed

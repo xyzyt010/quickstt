@@ -35,7 +35,7 @@ jobs:
         run: cargo check --workspace
       - name: cargo test (core)
         working-directory: quickstt-rust
-        run: cargo test -p quickstt-core --lib --offline || cargo test -p quickstt-core --lib
+        run: cargo test -p quickstt-core --lib --features wakeword --offline || cargo test -p quickstt-core --lib --features wakeword
       - name: cargo build --release (native)
         working-directory: quickstt-rust
         run: cargo build --release
@@ -59,7 +59,7 @@ jobs:
         run: cargo check
       - name: cargo test (core)
         working-directory: quickstt-rust
-        run: cargo test -p quickstt-core --lib
+        run: cargo test -p quickstt-core --lib --features wakeword
 
   cpp-linux:
     name: C++ stt_service (Ubuntu)

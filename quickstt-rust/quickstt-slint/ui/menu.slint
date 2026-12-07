@@ -436,7 +436,7 @@ export component MenuFlyout inherits Window {
                     if (event.delta-y == 0) {
                         return reject;
                     }
-                    flick.viewport-y = max(-root.max_scroll, min(0px, flick.viewport-y + event.delta-y));
+                    flick.viewport-y = max(-root.max_scroll, min(0px, flick.viewport-y + event.delta-y * 2.5));
                     return accept;
                 }
             }

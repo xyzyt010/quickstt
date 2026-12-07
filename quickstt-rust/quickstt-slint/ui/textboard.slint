@@ -4,6 +4,8 @@
 // Rust drives title/body text and shows it on transcription activity;
 // × closes it until the next session starts.
 
+import { FastScroller } from "common.slint";
+
 export component TextBoard inherits Window {
     title: "";
     icon: @image-url("../../assets/app_icon.svg");
@@ -119,13 +121,11 @@ export component TextBoard inherits Window {
         mouse-cursor: pointer;
     }
 
-    Flickable {
+    FastScroller {
         x: 12px;
         y: 34px;
         width: 316px;
         height: 96px;
-        viewport-width: self.width;
-        viewport-height: body.preferred-height;
         body := TextInput {
             x: 0px;
             y: 0px;

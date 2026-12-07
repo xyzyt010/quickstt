@@ -1,5 +1,5 @@
-import { Button, CheckBox, LineEdit, Slider, ScrollView } from "std-widgets.slint";
-import { IconSym, ToggleRow, ChevronDropdown } from "common.slint";
+import { Button, CheckBox, LineEdit, Slider } from "std-widgets.slint";
+import { FastScroller, IconSym, ToggleRow, ChevronDropdown } from "common.slint";
 
 // Model card for the hardware-aware catalog (image-inspired): name, blurb,
 // badge (Active/Recommended/Legacy/"", pink pills), accuracy/speed 0-100,
@@ -831,11 +831,10 @@ export component DashboardWidget inherits Window {
                 horizontal-stretch: 1;
                 background: #000000;
 
-                ScrollView {
-                    viewport-y: root.dash-scroll-y;
-                    // Touch: drag anywhere on the page to pan (Windows/Linux
-                    // touchscreens + precision touchpads), wheel still works.
-                    mouse-drag-pan-enabled: true;
+                FastScroller {
+                    width: 100%;
+                    height: 100%;
+                    scroll-y <=> root.dash-scroll-y;
                     VerticalLayout {
                         alignment: start;
                         width: parent.width;
@@ -2806,14 +2805,12 @@ export component DashboardWidget inherits Window {
                                                                     
                                                                     // Line 3 (bottom): transcript — full text, scrolls inside a
                                                                     // capped viewport when it does not fit (no truncation).
-                                                                    tflick := Flickable {
+                                                                    FastScroller {
                                                                         height: min(transcript.preferred-height, 86px);
-                                                                        viewport-width: self.width;
-                                                                        viewport-height: transcript.preferred-height;
                                                                         transcript := Text {
                                                                             x: 0px;
                                                                             y: 0px;
-                                                                            width: tflick.width;
+                                                                            width: parent.width;
                                                                             text: item.text;
                                                                             font-size: 14.5px;
                                                                             color: #EDEDED;
