@@ -220,9 +220,11 @@ export component PillMenu inherits Window {
 //
 // Long lists (30 microphones, 40 models) never grow past ~1.3x the
 // right-click menu height: the panel is capped at `visible_count` rows and
-// the rest scrolls. The scrollbar is an edge bar that is ALWAYS drawn: a
-// faint 2px track plus a readable thumb at the live scroll position, both
-// widening and brightening while the pointer sits on the right edge.
+// the rest scrolls. The scrollbar is a real one: its thumb is derived
+// directly from the Flickable's content offset (no polling, no lag), it
+// can be dragged, the track jumps to the clicked position, and the wheel
+// works anywhere over the strip. Rust bumps `reveal_seq` on every open so
+// the active microphone/model is already in view.
 export component MenuFlyout inherits Window {
     title: "";
     width: 264px;
@@ -238,15 +240,57 @@ export component MenuFlyout inherits Window {
     in property <int> selected_idx: -1;
     /// Rows that fit before scrolling (Rust caps this at 9 = ~1.3x menu).
     in property <int> visible_count: 9;
-    /// Two-way with the Flickable: Rust reads it to place the thin thumb.
-    in-out property <length> scroll_pos: 0px;
-    /// 0..1 scroll position of the visible window (set by Rust each tick).
-    in property <float> scroll_frac: 0.0;
-    in-out property <bool> edge_hover: false;
+    /// Scroll-to-selection request. Rust stores the active row and bumps
+    /// `reveal_seq` on every open (a counter, so re-opening the same
+    /// selection still re-applies the position).
+    in property <int> reveal_row: -1;
+    in property <int> reveal_seq: 0;
+    /// True while the scrollbar thumb is held; Rust must not dismiss the
+    /// flyout when a drag overshoots the panel edge.
+    out property <bool> bar_dragging: bar_touch.pressed;
 
     callback item_clicked(int);
 
     property <int> vc: visible_count <= 0 ? 1 : visible_count;
+    property <length> row_h: 32px;
+    property <length> track_h: vc * row_h;
+    property <length> content_h: max(item_count * row_h, track_h);
+    property <length> max_scroll: max(content_h - track_h, 0px);
+    // Page/track ratio, like a native scrollbar. 28px keeps the thumb
+    // grabbable even when a 40-row list is compressed into 9 rows.
+    property <length> thumb_h: max_scroll <= 0px ? track_h : max(28px, track_h * (track_h / content_h));
+    property <length> thumb_travel: max(track_h - thumb_h, 0px);
+    // Exact position from the Flickable itself: viewport-y is 0 at the top
+    // and negative while scrolled down (Slint 1.17 semantics).
+    property <float> scroll_frac: max_scroll <= 0px ? 0.0 : clamp(-flick.viewport-y / max_scroll, 0.0, 1.0);
+    property <length> thumb_y: thumb_travel * scroll_frac;
+    property <bool> bar_hot: bar_touch.has-hover || bar_touch.pressed;
+    property <length> bar_grab: 0px;
+
+    /// Map a desired thumb top (0..thumb_travel) to the Flickable offset.
+    function scroll_to_thumb_top(top: length) {
+        if (max_scroll <= 0px || thumb_travel <= 0px) {
+            return;
+        }
+        let t = max(0px, min(thumb_travel, top));
+        flick.viewport-y = -(t / thumb_travel) * max_scroll;
+    }
+
+    /// Centre the selected row in the capped viewport when possible, and
+    /// clamp to the ends otherwise (so the last row is fully visible).
+    function reveal_selected() {
+        if (reveal_row < 0 || max_scroll <= 0px) {
+            flick.viewport-y = 0px;
+            return;
+        }
+        let target = reveal_row * row_h + row_h / 2 - track_h / 2;
+        let clamped = max(0px, min(max_scroll, target));
+        flick.viewport-y = -clamped;
+    }
+
+    changed reveal_seq => {
+        self.reveal_selected();
+    }
 
     Rectangle {
         x: 0;
@@ -260,7 +304,7 @@ export component MenuFlyout inherits Window {
         x: 0px;
         y: 0px;
         width: 264px;
-        height: (44 + vc * 32) * 1px;
+        height: 44px + root.track_h;
         border-radius: 12px;
         background: #1B1B1C;
         opacity: fly_op;
@@ -286,9 +330,8 @@ export component MenuFlyout inherits Window {
             x: 6px;
             y: 38px;
             width: 248px;
-            height: vc * 32px;
-            viewport-height: item_count * 32px;
-            viewport-y <=> root.scroll_pos;
+            height: root.track_h;
+            viewport-height: root.content_h;
             interactive: item_count > vc;
 
             VerticalLayout {
@@ -328,38 +371,74 @@ export component MenuFlyout inherits Window {
             }
         }
 
-        // Scrollbar: ALWAYS visible while the flyout is open. A faint 2px edge
-        // line marks the track, and a clearly readable thumb sits on it at
-        // the live scroll position, so a long list can never look like a
-        // complete one. Both widen and brighten when the pointer reaches
-        // the right edge (2px -> 4px thumb, 5px hit area) so the strip is
-        // easy to aim at without covering a whole row.
+        // Real vertical scrollbar: a faint 3px track that is always drawn,
+        // and a solid thumb at the exact live position. The 10px-wide hit
+        // area covers the strip without covering any row (rows end at 254,
+        // strip starts at 254). Dragging follows the pointer 1:1 in thumb
+        // travel; pressing the track jumps there and keeps dragging.
         Rectangle {
-            x: 257px;
+            x: 254px;
             y: 38px;
-            width: root.edge_hover ? 7px : 3px;
-            height: vc * 32px;
+            width: 10px;
+            height: root.track_h;
             background: transparent;
-            animate width { duration: 120ms; easing: ease-out; }
-            TouchArea {
-                changed has-hover => { root.edge_hover = self.has-hover; }
-            }
+
             Rectangle {
-                x: root.edge_hover ? 1px : 1px;
-                width: parent.width - 2px;
+                x: (parent.width - 3px) / 2;
+                width: 3px;
                 height: parent.height;
-                background: root.edge_hover ? #4A4A50 : #34343A;
+                border-radius: 2px;
+                background: root.bar_hot ? #3C3C43 : #2A2A2F;
+                animate background { duration: 110ms; }
             }
+
             Rectangle {
-                x: root.edge_hover ? 1px : 0px;
-                y: (parent.height - self.height) * root.scroll_frac;
-                width: root.edge_hover ? 5px : 3px;
-                height: (item_count <= root.vc)
-                    ? parent.height
-                    : max(18px, parent.height * (1.0 * root.vc / (item_count <= 0 ? 1 : item_count)));
+                x: (parent.width - self.width) / 2;
+                y: root.thumb_y;
+                width: root.bar_hot ? 6px : 4px;
+                height: root.thumb_h;
                 border-radius: 3px;
-                background: root.edge_hover ? #E4E4E6 : #9C9CA4;
-                animate background { duration: 120ms; }
+                background: root.bar_hot ? #E8E8EA : #8E8E96;
+                animate width, background { duration: 110ms; easing: ease-out; }
+            }
+
+            bar_touch := TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                mouse-cursor: pointer;
+
+                pointer-event(event) => {
+                    // PointerEvent has no position in Slint 1.17; the
+                    // TouchArea's pressed-y is the press location.
+                    if (event.button == PointerEventButton.left
+                        && event.kind == PointerEventKind.down) {
+                        let py = self.pressed-y;
+                        if (py >= root.thumb_y && py <= root.thumb_y + root.thumb_h) {
+                            // Preserve the grab point inside the thumb.
+                            root.bar_grab = py - root.thumb_y;
+                        } else {
+                            // Track click: centre the thumb on the cursor.
+                            root.bar_grab = root.thumb_h / 2;
+                            root.scroll_to_thumb_top(py - root.bar_grab);
+                        }
+                    }
+                }
+
+                moved => {
+                    if (self.pressed) {
+                        root.scroll_to_thumb_top(self.mouse-y - root.bar_grab);
+                    }
+                }
+
+                scroll-event(event) => {
+                    if (event.delta-y == 0) {
+                        return reject;
+                    }
+                    flick.viewport-y = max(-root.max_scroll, min(0px, flick.viewport-y + event.delta-y));
+                    return accept;
+                }
             }
         }
     }

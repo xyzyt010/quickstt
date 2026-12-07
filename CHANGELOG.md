@@ -1,24 +1,34 @@
 # Changelog
 
+## [2.0.0-alpha.71] — 2026-12-07
+
+### Desktop — Fixed
+- **The submenu scrollbar was decoration, not a scrollbar.** The thumb was placed from `scroll_pos / max_scroll`, but the Flickable's offset is stored *negative* (`-scroll_pos`), so the fraction was always clamped to 0 and the thumb never left the top — while the list could already be scrolled. The thumb is now derived directly from the Flickable's live offset, so it shows the true position; it can be **dragged**, the track jumps to the clicked spot and keeps dragging, and the wheel works over the strip.
+- **Microphone/Model lists now open at the selected item.** Long lists (30 mics, 40 models) were capped at 9 rows and always opened at the top, hiding the active entry below the fold. Opening now centres the active row (clamped at both ends, so the last row is fully visible) on every open, including reopening the same menu.
+- **Dragging the scrollbar no longer dismisses the submenu.** While the thumb is held the pointer grab counts as inside the menu cluster, so an overshoot past the panel edge is not a "leave".
+
+### Desktop — Changed
+- **Linux Mint "mic over-driven" fixed at the source**: the capture chain had the ALSA `Capture` control at 100 % *and* the PulseAudio source at 103 %, so the signal sat at the digital rail (RMS ~0.4, peak ~26 k) and every turn was gated as unusable. Hardware capture is now 25 % with the source at 50 % (RMS ~0.1, peak ~10 k, no rail), and the app is restarted cleanly against it.
+
 ## [2.0.0-alpha.70] — 2026-12-06
 
 ### Desktop — Fixed
-- **After a push-to-talk release the pill sometimes never compressed back, and the text only appeared after pressing Ctrl+Space again.** Root cause found in the log: the release and the capture teardown are two different threads, and the teardown can lag the transcript by hundreds of ms. When the transcript landed while the stream was still open, pply_recognized_text set the mode back to **Recording** ("Listening..."), and close_audio's fix-up only ran if mode == Transcribing — so the app was left **stranded in Recording with the mic closed**: the pill kept its red mic and recording bars forever, the turn was never delivered (settled requires a non-live session), and only the next Ctrl+Space press un-wedged it. It was intermittent because it needs that one specific interleaving, and persistent once it hit because nothing could clear it.
+- **After a push-to-talk release the pill sometimes never compressed back, and the text only appeared after pressing Ctrl+Space again.** Root cause found in the log: the release and the capture teardown are two different threads, and the teardown can lag the transcript by hundreds of ms. When the transcript landed while the stream was still open, apply_recognized_text set the mode back to **Recording** ("Listening..."), and close_audio's fix-up only ran if mode == Transcribing — so the app was left **stranded in Recording with the mic closed**: the pill kept its red mic and recording bars forever, the turn was never delivered (settled requires a non-live session), and only the next Ctrl+Space press un-wedged it. It was intermittent because it needs that one specific interleaving, and persistent once it hit because nothing could clear it.
   - The core now settles the turn whenever the capture is down and nothing is pending — Recording *or* Transcribing, since neither can be legitimate with the mic closed.
   - The UI self-heals the same state (400 ms of mode == Recording with the capture closed and nothing held — or the physical keys up), so any other path that strands it recovers without user intervention.
-- **pending_transcribes could wedge permanently**: both transcribe threads report their result with 	ry_send, and a full command channel (a slow handler stalling the loop) silently dropped the message — and with it the decrement. The turn then stayed "Transcribing…" forever. The result is now applied directly in the worker when the send fails, so the counter and the turn always complete.
+- **pending_transcribes could wedge permanently**: both transcribe threads report their result with try_send, and a full command channel (a slow handler stalling the loop) silently dropped the message — and with it the decrement. The turn then stayed "Transcribing…" forever. The result is now applied directly in the worker when the send fails, so the counter and the turn always complete.
 
 ## [2.0.0-alpha.69] — 2026-12-05
 
 ### Desktop — Fixed
-- **Railed/dead mic gate backstopped at the engine call**: the chunk-level gate has a ~160 ms warm-up (the conditioner needs a couple of 80 ms frames before its verdict is meaningful), and one segment could slip out inside that window and be transcribed into a hallucinated turn. Both engine-call sites (the segmenter's UtteranceComplete and the release lush) now refuse the engine outright while the input is railed or dead, so the noise wall can no longer reach transcription from any timing.
+- **Railed/dead mic gate backstopped at the engine call**: the chunk-level gate has a ~160 ms warm-up (the conditioner needs a couple of 80 ms frames before its verdict is meaningful), and one segment could slip out inside that window and be transcribed into a hallucinated turn. Both engine-call sites (the segmenter's UtteranceComplete and the release flush) now refuse the engine outright while the input is railed or dead, so the noise wall can no longer reach transcription from any timing.
 - Saturation warm-up halved (4 chunks → 2), so the verdict lands sooner.
 
 ## [2.0.0-alpha.68] — 2026-12-05
 
 ### Desktop — Fixed
 - **A broken mic can no longer type garbage (Mint over-driven input)**: that machine capture level sits at the digital rail (RMS ~0.4, peak ~25k, VAD reporting speech every frame). The wakeword/clap path already refused to trigger on such a signal; the foreground dictation path did not, so every push-to-talk handed the engine a **wall of noise** and typed a full hallucinated turn (observed: "This is his place. I'm going to miss you. I'm going to miss you." twice, from pure noise). AudioCaptureManager now publishes the live input health and process_audio_chunk refuses to segment or transcribe while it is railed or dead, so the engine is never fed a noise wall.
-- **The pill says why instead of typing nothing**: a session on an unusable input now alerts *"Mic over-driven — lower the input gain"* (Linux: pactl set-source-volume <source> 50% / mixer -c 0 set Capture 20%; Windows: Settings → Sound → Input) or *"No audio from the mic"*, live and at turn end, instead of the generic "Silent!".
+- **The pill says why instead of typing nothing**: a session on an unusable input now alerts *"Mic over-driven — lower the input gain"* (Linux: pactl set-source-volume <source> 50% / amixer -c 0 set Capture 20%; Windows: Settings → Sound → Input) or *"No audio from the mic"*, live and at turn end, instead of the generic "Silent!".
 
 ## [2.0.0-alpha.67] — 2026-12-05
 

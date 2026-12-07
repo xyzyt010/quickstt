@@ -1072,7 +1072,9 @@ fn hide_pill_menus_tagged(
 
 /// Size the flyout window to its row count (Slint lays out from props).
 /// Lists longer than `FLY_MAX_ROWS` keep that height and scroll inside.
-fn set_flyout_footprint(f: &MenuFlyout, n: i32) {
+/// Returns the number of visible rows (the caller needs it for the
+/// scroll-to-selection offset).
+fn set_flyout_footprint(f: &MenuFlyout, n: i32) -> i32 {
     let visible = n.clamp(0, FLY_MAX_ROWS).max(1);
     let h = FLY_BASE_H + visible * FLY_ROW_H;
     f.window().set_size(slint::LogicalSize {
@@ -1081,6 +1083,25 @@ fn set_flyout_footprint(f: &MenuFlyout, n: i32) {
     });
     f.set_item_count(n);
     f.set_visible_count(visible);
+    visible
+}
+
+/// Positive scroll offset that puts `row` in the middle of a `visible`-row
+/// viewport, clamped to the list ends. This is what the flyout applies on
+/// every open, so the active microphone/model is never hidden below the
+/// capped panel. Pure for the unit tests.
+fn reveal_offset(row: i32, count: i32, visible: i32, row_h: i32) -> f32 {
+    if row < 0 || count <= 0 {
+        return 0.0;
+    }
+    let visible = visible.max(1);
+    let track = (visible * row_h) as f32;
+    let max_scroll = (count as f32 * row_h as f32 - track).max(0.0);
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let center = row as f32 * row_h as f32 + row_h as f32 / 2.0 - track / 2.0;
+    center.clamp(0.0, max_scroll)
 }
 
 /// Fill + place + show the flyout (fade-in completes on the next poll tick).
@@ -1098,10 +1119,18 @@ fn show_flyout(
             items.iter().map(slint::SharedString::from).collect();
         f.set_items(ModelRc::new(VecModel::from_slice(&v)));
         f.set_selected_idx(selected);
-        // A new list always opens at the top.
-        f.set_scroll_pos(0.0);
-        f.set_scroll_frac(0.0);
-        set_flyout_footprint(&f, items.len() as i32);
+        let visible = set_flyout_footprint(&f, items.len() as i32);
+        // Open already scrolled to the active row: a capped 40-model list
+        // used to open at the top, hiding the current model below the fold.
+        // `reveal_seq` is a counter (not the row) so re-opening the same
+        // selection still re-applies the position.
+        f.set_reveal_row(selected);
+        f.set_reveal_seq(f.get_reveal_seq().wrapping_add(1));
+        menu_trace_line(&format!(
+            "SF- reveal row={selected} of {} (visible {visible}, offset {:.0})",
+            items.len(),
+            reveal_offset(selected, items.len() as i32, visible, FLY_ROW_H)
+        ));
         f.set_fly_op(0.0);
         f.window().set_position(slint::PhysicalPosition { x, y });
         widget_platform::show_widget(f.window());
@@ -6708,23 +6737,9 @@ fn dock_hop(
                                 if f.get_fly_op() < 1.0 {
                                     f.set_fly_op(1.0);
                                 }
-                                // Drive the thin edge scrollbar from the
-                                // Flickable's live position (Slint lengths are
-                                // f32 physical-independent pixels here).
-                                let rows = f.get_item_count();
-                                let vc = f.get_visible_count().max(1);
-                                if rows > vc {
-                                    let track = (vc * FLY_ROW_H) as f32;
-                                    let content = (rows * FLY_ROW_H) as f32;
-                                    let max_scroll = (content - track).max(1.0);
-                                    let frac =
-                                        (f.get_scroll_pos() / max_scroll).clamp(0.0, 1.0);
-                                    if (f.get_scroll_frac() - frac).abs() > 0.004 {
-                                        f.set_scroll_frac(frac);
-                                    }
-                                } else if f.get_scroll_frac() != 0.0 {
-                                    f.set_scroll_frac(0.0);
-                                }
+                                // The scrollbar thumb is derived in Slint from
+                                // the Flickable's content offset, so it moves in
+                                // the same frame as a wheel/drag — no polling.
                             }
                         }
                         let scale = widget_platform::window_scale(p.window()).max(0.5);
@@ -6778,6 +6793,12 @@ fn dock_hop(
                             .lock()
                             .map(|u| u.rect)
                             .unwrap_or(None);
+                        // A scrollbar drag keeps the pointer grabbed even when
+                        // it briefly leaves the panel: that is not a dismiss.
+                        let bar_drag = flyout_w
+                            .upgrade()
+                            .map(|f| f.get_bar_dragging())
+                            .unwrap_or(false);
                         // Keep the submenu pinned to its computed spot (same
                         // X11 first-map re-placement as the pill menu).
                         #[cfg(not(target_os = "windows"))]
@@ -6819,7 +6840,7 @@ fn dock_hop(
                             Some(SubMode::Mic)
                         } else if in_band(PM_MOD_Y0, PM_MOD_Y1) {
                             Some(SubMode::Model)
-                        } else if (in_fly || in_corridor) && active != SubMode::None {
+                        } else if (in_fly || in_corridor || bar_drag) && active != SubMode::None {
                             Some(active)
                         } else {
                             None
@@ -6889,7 +6910,7 @@ fn dock_hop(
                                 && cy >= ppos.y - m
                                 && cy <= ppos.y + ph + m
                         };
-                        let in_cluster = in_menu || in_fly || in_corridor;
+                        let in_cluster = in_menu || in_fly || in_corridor || bar_drag;
                         let fresh = menu2_open_at_timer
                             .lock()
                             .unwrap()
@@ -11117,6 +11138,50 @@ mod ptt_watchdog_tests {
     #[test]
     fn idle_state_does_not_poll_for_a_hold_release() {
         assert!(!should_watch_ptt_release(0, false, false, false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod flyout_reveal_tests {
+    use super::reveal_offset;
+
+    const ROW: i32 = 32;
+    const VIS: i32 = 9;
+
+    #[test]
+    fn a_short_list_opens_at_the_top() {
+        assert_eq!(reveal_offset(0, 3, VIS, ROW), 0.0);
+        assert_eq!(reveal_offset(2, 3, VIS, ROW), 0.0);
+        // Exactly one full page: no scroll either.
+        assert_eq!(reveal_offset(8, 9, VIS, ROW), 0.0);
+    }
+
+    #[test]
+    fn the_selected_row_is_centred_when_it_fits() {
+        // 40 rows, 9 visible: row 8 must be centred, not left at the top.
+        let off = reveal_offset(8, 40, VIS, ROW);
+        assert_eq!(
+            off,
+            8.0 * ROW as f32 + ROW as f32 / 2.0 - (VIS * ROW) as f32 / 2.0
+        );
+        assert_eq!(off, 128.0);
+        // Row 20 of 40 — centre of the list.
+        assert_eq!(reveal_offset(20, 40, VIS, ROW), 512.0);
+    }
+
+    #[test]
+    fn the_ends_are_clamped_so_the_last_row_is_fully_visible() {
+        let max = (40 - 9) as f32 * ROW as f32;
+        assert_eq!(reveal_offset(39, 40, VIS, ROW), max);
+        assert_eq!(reveal_offset(0, 40, VIS, ROW), 0.0);
+        // Out-of-range row (defensive) still clamps inside the list.
+        assert_eq!(reveal_offset(99, 40, VIS, ROW), max);
+    }
+
+    #[test]
+    fn no_selection_opens_at_the_top() {
+        assert_eq!(reveal_offset(-1, 40, VIS, ROW), 0.0);
+        assert_eq!(reveal_offset(0, 0, VIS, ROW), 0.0);
     }
 }
 
