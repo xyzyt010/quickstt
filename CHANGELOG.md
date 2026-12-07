@@ -8,7 +8,7 @@
 - **Dragging the scrollbar no longer dismisses the submenu.** While the thumb is held the pointer grab counts as inside the menu cluster, so an overshoot past the panel edge is not a "leave".
 
 ### Desktop — Changed
-- **Linux Mint "mic over-driven" fixed at the source**: the capture chain had the ALSA `Capture` control at 100 % *and* the PulseAudio source at 103 %, so the signal sat at the digital rail (RMS ~0.4, peak ~26 k) and every turn was gated as unusable. Hardware capture is now 25 % with the source at 50 % (RMS ~0.1, peak ~10 k, no rail), and the app is restarted cleanly against it.
+- **Linux Mint "mic over-driven" fixed at the source**: two boosts were stacked on the capture chain — the PulseAudio source at 103 %, and worse, QuickSTT's own capture **stream at 153 % (+11 dB)**, which WirePlumber re-applied every time capture reopened. That is why lowering the device volume only helped until the next stream open. The source is now 50 % (net −18 dB), the app stream is 100 %, and WirePlumber's saved state records the new value. Live level went from a railed RMS ≈ 0.4 / peak ≈ 26 k to RMS ≈ 0.09 / peak ≈ 10 k, and the app is restarted cleanly against it.
 
 ## [2.0.0-alpha.70] — 2026-12-06
 
