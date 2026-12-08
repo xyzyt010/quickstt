@@ -534,7 +534,7 @@ export component PillWidget inherits Window {
 }
 
 // ── Menus: black native-style popups. Rows: Dashboard / Show Widget /
-// Hide Widget / Hide for 1 hour / Quit App. One shared window serves tray right-click AND pill
+// Hide Widget / Hide / Quit App. One shared window serves tray right-click AND pill
 // clicks (left-tap and right-click all open this same menu).
 export component TrayMenu inherits Window {
     title: "";
@@ -623,7 +623,7 @@ export component TrayMenu inherits Window {
             }
         }
 
-        // Row 3: Hide for 1 hour (snooze — app, tray, triggers keep running)
+        // Row 3: Hide (no time limit — app, tray, triggers keep running)
         Rectangle {
             height: 36px;
             border-radius: 6px;
@@ -635,7 +635,7 @@ export component TrayMenu inherits Window {
             Text {
                 x: 10px;
                 height: 36px;
-                text: "Hide for 1 hour";
+                text: "Hide";
                 color: #F0F6FC;
                 font-size: 15px;
                 font-weight: 500;

@@ -29,32 +29,25 @@ export component IconSym inherits Rectangle {
     }
 }
 
-// FastScroller — Flickable with a real scrollbar and fast, smooth wheel
-// scrolling, for every scrollable surface (settings page, history
-// transcripts, dropdown lists, text board).
+// FastScroller — Flickable with a real scrollbar, for every scrollable
+// surface (settings page, history transcripts, dropdown lists, text board).
 //
-// Why not the std-widgets ScrollView / bare Flickable: one wheel notch is
-// only 60px (LineDelta*60), so a long settings page takes 60+ notches to
-// cross, and the built-in scrollbar is a thin hover-only decoration. Here:
-//  * wheel — a TouchArea between the Flickable and its content intercepts
-//    bubbled scroll events first (deeper controls still get their clicks),
-//    multiplies them (default 3.5x), and glides to the target by a 16ms
-//    timer (exponential ease-out, ~0.38/step) so rapid notches accumulate
-//    into one fast, smooth throw;
-//  * drag  — the same TouchArea pans by hand on empty areas (presses that
-//    start on a control still belong to that control); the timer detects
-//    external movement and resyncs instead of fighting it;
+// Why not the std-widgets ScrollView / a bare Flickable: the built-in
+// scrollbar is a thin hover-only decoration with no hit area. Here:
 //  * bar   — always visible: 3px track, thumb sized by the visible
 //    fraction (min 24px so it stays grabbable on huge pages), widening and
 //    brightening on hover/drag (auto-compressing), draggable 1:1 with
-//    track-click jump-and-drag.
-// `scroll-y` syncs two-way with the Flickable (negative when scrolled
-// down, like viewport-y) via changed-handlers — deliberately NOT a binding
-// on viewport-y, which Flickable removes on native flicks.
+//    track-click jump-and-drag, and wheel-scrolling over the strip;
+//  * wheel — native Flickable wheel scrolling (Slint intercepts wheel
+//    events inside a Flickable before any child, so an app-side wheel
+//    multiplier is not possible in Slint 1.17); drag-pan stays native too.
+// `scroll-to-y` is a one-way input for programmatic positions (tab switch
+// resets to 0) applied without ever binding Flickable.viewport-y, which
+// Flickable itself rebinds during native flicks.
 export component FastScroller inherits Rectangle {
-    in-out property <length> scroll-y: 0px;
+    in property <length> scroll-to-y: 0px;
     in property <bool> drag-pan: true;
-    in property <float> wheel-mult: 3.5;
+    out property <length> scroll-y: flick.viewport-y;
 
     property <length> max-scroll: max(flick.viewport-height - flick.height, 0px);
     property <length> thumb-h: max-scroll <= 0px ? flick.height : max(24px, flick.height * (flick.height / flick.viewport-height));
@@ -62,12 +55,6 @@ export component FastScroller inherits Rectangle {
     property <float> frac: max-scroll <= 0px ? 0.0 : clamp(-flick.viewport-y / max-scroll, 0.0, 1.0);
     property <bool> bar-hot: bar-touch.has-hover || bar-touch.pressed;
     property <length> bar-grab: 0px;
-    property <length> wheel-target: 0px;
-    property <length> wheel-last: -9999px;
-    property <bool> wheel-running: false;
-    property <length> drag-start-y: 0px;
-    property <length> drag-start-vy: 0px;
-    property <length> drag-prev-y: 0px;
 
     function clamp-y(y: length) -> length {
         return max(-root.max-scroll, min(0px, y));
@@ -81,103 +68,16 @@ export component FastScroller inherits Rectangle {
         flick.viewport-y = -(t / root.thumb-travel) * root.max-scroll;
     }
 
-    // Inbound sync (caller sets scroll-y): apply clamped, stop any glide.
-    changed scroll-y => {
-        let d = self.scroll-y - flick.viewport-y;
-        let ad = d < 0px ? -d : d;
-        if (ad > 0.5px) {
-            root.wheel-running = false;
-            flick.viewport-y = root.clamp-y(self.scroll-y);
-        }
-    }
-
-    // Wheel glide: exponential approach to wheel-target. Movement that did
-    // not come from this timer (drag-pan, bar drag, native flick) resyncs
-    // the target instead of fighting the user.
-    wheel-timer := Timer {
-        interval: 16ms;
-        running: root.wheel-running;
-        triggered => {
-            let cur = flick.viewport-y;
-            let moved = cur - root.wheel-last;
-            let amoved = moved < 0px ? -moved : moved;
-            if (amoved > 0.5px) {
-                root.wheel-target = cur;
-                root.wheel-running = false;
-            } else {
-                let diff = root.wheel-target - cur;
-                let adiff = diff < 0px ? -diff : diff;
-                if (adiff <= 0.75px) {
-                    flick.viewport-y = root.wheel-target;
-                    root.wheel-running = false;
-                } else {
-                    flick.viewport-y = cur + diff * 0.38;
-                }
-            }
-            root.wheel-last = flick.viewport-y;
-        }
+    // Programmatic position (DASHSCROLL hook / tab switch): apply clamped.
+    changed scroll-to-y => {
+        flick.viewport-y = root.clamp-y(self.scroll-to-y);
     }
 
     flick := Flickable {
         width: 100%;
         height: 100%;
         interactive: root.drag-pan;
-        changed viewport-y => {
-            root.scroll-y = self.viewport-y;
-        }
-
-        // Interceptor + hand pan, ancestor of the content: wheel events
-        // bubble up from controls that don't handle them and land here
-        // BEFORE the Flickable; presses on controls still belong to those
-        // controls (deeper wins), presses on empty areas pan by hand.
-        pan-touch := TouchArea {
-            width: 100%;
-            height: max(flick.height, self.preferred-height);
-
-            pointer-event(event) => {
-                if (event.button == PointerEventButton.left
-                    && event.kind == PointerEventKind.down) {
-                    root.wheel-running = false;
-                    root.drag-start-y = self.pressed-y;
-                    root.drag-start-vy = flick.viewport-y;
-                    root.drag-prev-y = self.mouse-y;
-                }
-                if (event.button == PointerEventButton.left
-                    && event.kind == PointerEventKind.up && root.drag-pan) {
-                    // Release glide from the last move velocity.
-                    let v = self.mouse-y - root.drag-prev-y;
-                    let target = root.clamp-y(flick.viewport-y + v * 5.0);
-                    let d = target - flick.viewport-y;
-                    let ad = d < 0px ? -d : d;
-                    if (ad > 1px) {
-                        root.wheel-target = target;
-                        root.wheel-last = flick.viewport-y;
-                        root.wheel-running = true;
-                    }
-                }
-            }
-
-            moved => {
-                if (self.pressed && root.drag-pan) {
-                    flick.viewport-y = root.clamp-y(
-                        root.drag-start-vy + (self.mouse-y - root.drag-start-y));
-                    root.drag-prev-y = self.mouse-y;
-                }
-            }
-
-            scroll-event(event) => {
-                if (event.delta-y == 0 || root.max-scroll <= 0px) {
-                    return reject;
-                }
-                let base = root.wheel-running ? root.wheel-target : flick.viewport-y;
-                root.wheel-target = root.clamp-y(base + event.delta-y * root.wheel-mult);
-                root.wheel-last = flick.viewport-y;
-                root.wheel-running = true;
-                return accept;
-            }
-
-            @children
-        }
+        @children
     }
 
     // Real scrollbar: always drawn (thumb spans the track when the content
@@ -209,11 +109,11 @@ export component FastScroller inherits Rectangle {
         bar-touch := TouchArea {
             width: 100%;
             height: 100%;
+            enabled: root.max-scroll > 0px;
             mouse-cursor: pointer;
             pointer-event(event) => {
                 if (event.button == PointerEventButton.left
                     && event.kind == PointerEventKind.down) {
-                    root.wheel-running = false;
                     let py = self.pressed-y;
                     let ty = root.thumb-travel * root.frac;
                     if (py >= ty && py <= ty + root.thumb-h) {
@@ -230,16 +130,15 @@ export component FastScroller inherits Rectangle {
                 }
             }
             scroll-event(event) => {
-                if (event.delta-y == 0 || root.max-scroll <= 0px) {
+                if (event.delta-y == 0) {
                     return reject;
                 }
-                flick.viewport-y = root.clamp-y(flick.viewport-y + event.delta-y * root.wheel-mult);
+                flick.viewport-y = root.clamp-y(flick.viewport-y + event.delta-y * 2.5);
                 return accept;
             }
         }
     }
 }
-
 
 // Dropdown with a rotating chevron: collapsed = chevron points down,
 // expanded = chevron points up, 160ms smooth rotation between states.

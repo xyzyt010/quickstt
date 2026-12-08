@@ -344,24 +344,29 @@ fn menu_action(
     }
 }
 
-/// "Hide for 1 hour" from any menu (pill, tray, SNI): the pill window hides
-/// NOW and the poll keeps it hidden until expiry, then re-shows it. The app,
-/// tray, hotkeys and wakewords keep running throughout. Triggers never cancel
-/// the snooze — Ctrl+Space only transiently shows the pill for its session.
-/// Safe only because the event loop survives hidden windows (re-entered until
-/// quit).
-fn snooze_pill_1h(
+/// "Hide" from any menu (pill, tray, SNI): the pill window hides NOW and the
+/// poll keeps it hidden with NO time limit until the user shows it again
+/// (tray icon click / Show-Hide menu / IPC). The app, tray, hotkeys and
+/// wakewords keep running throughout; a PTT session may transiently show the
+/// pill and hides it again when that session ends. Safe only because the
+/// event loop survives hidden windows (re-entered until quit).
+fn hide_pill(
     pill: &slint::Weak<PillWidget>,
     hide_until: &Arc<Mutex<Option<std::time::Instant>>>,
     snooze_ptt_show: &Arc<Mutex<bool>>,
 ) {
-    *mlock(hide_until) =
-        Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+    // Keep the existing "hidden" gate (it also suppresses trigger pops) but
+    // with an effectively-infinite deadline instead of one hour. A sentinel
+    // rather than a new flag keeps every shared call site unchanged; showing
+    // the widget from the tray clears it.
+    const HIDE_FOREVER: std::time::Duration =
+        std::time::Duration::from_secs(100 * 365 * 24 * 3600);
+    *mlock(hide_until) = Some(std::time::Instant::now() + HIDE_FOREVER);
     *mlock(snooze_ptt_show) = false;
     if let Some(p) = pill.upgrade() {
         let _ = p.hide();
     }
-    log_line("menu: pill hidden for 1 hour");
+    log_line("menu: pill hidden (no time limit; show it from the tray)");
 }
 
 /// Tray left/double-click: flip the Slint pill widget visibility. An explicit
@@ -401,7 +406,7 @@ fn toggle_pill_widget(
             if hide_until.lock().map(|h| h.is_some()).unwrap_or(false) {
                 *hide_until.lock().unwrap() = None;
                 *mlock(snooze_ptt_show) = false;
-                log_line("snooze cancelled by explicit show widget");
+                log_line("hidden state cancelled by explicit show widget");
             }
             log_line(&format!("tray {why}: show Rust pill widget"));
             widget_platform::show_widget(p.window());
@@ -885,7 +890,7 @@ fn show_native_tray_menu(hwnd: windows::Win32::Foundation::HWND, x: i32, y: i32)
     const ITEMS: &[(u32, &str)] = &[
         (1, "Settings"),
         (2, "Show/Hide Widget"),
-        (4, "Hide for 1 hour"),
+        (4, "Hide"),
         (0, ""),
         (3, "Quit QuickSTT"),
     ];
@@ -2724,7 +2729,7 @@ mod sni_tray {
             vec![
                 row(&self.tx, "Settings", SniClick::Dashboard),
                 row(&self.tx, "Show / Hide Widget", SniClick::ToggleWidget),
-                row(&self.tx, "Hide for 1 hour", SniClick::Snooze),
+                row(&self.tx, "Hide", SniClick::Snooze),
                 row(&self.tx, "Quit QuickSTT", SniClick::Quit),
             ]
         }
@@ -3329,8 +3334,8 @@ fn main() -> QuickSttResult<()> {
     // teleports under a held finger.
     let pending_hop: Arc<Mutex<Option<(std::time::Instant, u32)>>> =
         Arc::new(Mutex::new(None));
-    // "Hide for 1 hour" snooze: while set in the future the pill stays
-    // hidden (tray icon + menus still work; it reappears on expiry).
+    // "Hide" state: while set the pill stays hidden with no time limit
+    // (tray icon + menus still work; showing from the tray clears it).
     // Trigger sessions NEVER cancel it — only an explicit Show does.
     let hide_until: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
     // True while a Ctrl+Space (PTT) session deliberately runs during the
@@ -4920,7 +4925,7 @@ fn dock_hop(
                     _uo0: uo0,
                 });
             }
-            snooze_pill_1h(&pw, &hide_until, &snooze_ptt_row);
+            hide_pill(&pw, &hide_until, &snooze_ptt_row);
         });
     }
     {
@@ -5360,7 +5365,7 @@ fn dock_hop(
             // Row 3 is snooze (handled here — menu_action rows are
             // 0 dashboard / 1 show / 2 hide / 4 quit).
             if i == 3 {
-                snooze_pill_1h(&pill_menu_w, &hide_until_menu, &snooze_ptt_menu);
+                hide_pill(&pill_menu_w, &hide_until_menu, &snooze_ptt_menu);
             } else {
                 menu_action(i, &dash_menu, &pill_menu_w, &dash_visible_menu, &state_menu, &onboarding_menu);
             }
@@ -6498,8 +6503,8 @@ fn dock_hop(
                                                 );
                                             }
                                             4 => {
-                                                log_line("tray native menu: Hide for 1 hour");
-                                                snooze_pill_1h(&pill_w, &hide_until_timer, &snooze_ptt_show_timer);
+                                                log_line("tray native menu: Hide");
+                                                hide_pill(&pill_w, &hide_until_timer, &snooze_ptt_show_timer);
                                             }
                                             3 => {
                                                 log_line("tray native menu: Quit QuickSTT");
@@ -6654,7 +6659,7 @@ fn dock_hop(
                             &snooze_ptt_show_timer,
                             "sni-menu",
                         ),
-                        Snooze => snooze_pill_1h(&pill_w, &hide_until_timer, &snooze_ptt_show_timer),
+                        Snooze => hide_pill(&pill_w, &hide_until_timer, &snooze_ptt_show_timer),
                         Quit => {
                             quit_app();
                             std::process::exit(0);
@@ -8669,10 +8674,11 @@ fn dock_hop(
                 }
 
                 // Hover-only expand (no pin): collapsed unless hovered or live.
-                // "Hide for 1 hour" snooze overrides widget_visible (tray +
-                // menus keep working; the pill comes back on expiry). A PTT
-                // session may transiently show the pill during the snooze —
-                // it hides again when that session ends, snooze untouched.
+                // "Hide" overrides widget_visible with no time limit (tray +
+                // menus keep working; showing from the tray clears it). A PTT
+                // session may transiently show the pill while hidden — it
+                // hides again when that session ends, the hidden state
+                // untouched.
                 let dragging = drag_timer.lock().map(|dd| dd.active).unwrap_or(false);
                 let session = live_session || transcribing;
                 let snoozed = hide_until_timer
@@ -8680,10 +8686,10 @@ fn dock_hop(
                     .map(|h| h.map(|u| now < u).unwrap_or(false))
                     .unwrap_or(false);
                 if snoozed && !prev_snoozed {
-                    log_line("pill snoozed (hide 1h)");
+                    log_line("pill hidden (no time limit)");
                 }
                 if !snoozed && prev_snoozed {
-                    log_line("pill snooze expired — back");
+                    log_line("pill hidden state cleared");
                 }
                 prev_snoozed = snoozed;
                 // Transient PTT show during snooze: live while the session
@@ -8701,7 +8707,7 @@ fn dock_hop(
                         *mlock(&snooze_ptt_show_timer) = false;
                         if p.window().is_visible() {
                             let _ = p.hide();
-                            log_line("hide-1h: PTT session over — pill hidden again (snooze kept)");
+                            log_line("hidden pill: PTT session over — pill hidden again (still hidden)");
                         }
                     }
                 }

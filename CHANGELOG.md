@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0-alpha.74] — 2026-12-08
+
+### Desktop — Fixed
+- **The settings sections stopped scrolling (regression from alpha.72).** The new scroller wrapped the page in an event overlay whose height collapsed to the viewport, so the Flickable saw no overflowing content and never scrolled. The content is directly under the Flickable again (automatic viewport height), and the real always-visible scrollbar is kept: draggable thumb, track-click jump, wheel over the strip. Wheel scrolling is native again — Slint intercepts wheel events inside a Flickable before any child, so an app-side speed multiplier cannot work on this Slint version.
+- **"Hide for 1 hour" is now "Hide", with no time limit**, in every menu (pill right-click, Slint tray menu, Linux SNI, native Windows tray menu). The pill stays hidden until you show it again: clicking the tray icon toggles it (Windows single-click after the double-click debounce; Linux SNI Activate), as does Show/Hide Widget in the tray menu. A push-to-talk session may still pop the pill transiently and hides it again afterwards.
+
 ## [2.0.0-alpha.73] — 2026-12-08
 
 ### Desktop — Added
