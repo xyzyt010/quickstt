@@ -38,6 +38,7 @@ impl ModelDescriptor {
             Vosk => vec![],
             Nemotron => vec![threads_param(), ctx_param()],
             Qwen3Asr => vec![threads_param(), ctx_param()],
+            Cohere => vec![threads_param(), ctx_param(), cohere_quant_param(), backend_param()],
             Whistle => vec![threads_param(), mode_param()],
             Canary => vec![threads_param(), ctx_param(), translate_param()],
             Photon => vec![],
@@ -106,6 +107,53 @@ fn translate_param() -> ParamSpec {
         kind: ParamKind::Toggle,
         default: "false".into(),
         hint: "Emit English text even when the speaker used another supported language.".into(),
+    }
+}
+
+/// Cohere Transcribe weights, int4..int8 only: Q4_K_M is the smallest and
+/// fastest (int4), Q8_0 the most accurate (int8). GPU and CPU run the SAME
+/// file (the transcribe.cpp backend picks the device), so the quant is the
+/// only per-model download choice.
+pub const COHERE_QUANTS: [&str; 4] = ["Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"];
+
+fn cohere_quant_param() -> ParamSpec {
+    ParamSpec {
+        key: "quant".into(),
+        label: "Weights (int4–int8)".into(),
+        kind: ParamKind::Choice(COHERE_QUANTS.iter().map(|q| q.to_string()).collect()),
+        default: "Q4_K_M".into(),
+        hint: "Q4_K_M = int4 (smallest, fastest) … Q8_0 = int8 (most accurate). GPU and CPU both run the same file.".into(),
+    }
+}
+
+/// Validated quant choice — anything outside int4..int8 falls back to the
+/// int4 default.
+pub fn cohere_quant(value: Option<String>) -> &'static str {
+    match value.as_deref().map(str::trim) {
+        Some(q) => COHERE_QUANTS.iter().copied().find(|c| *c == q).unwrap_or("Q4_K_M"),
+        None => "Q4_K_M",
+    }
+}
+
+/// GGUF filename for a Cohere model dir: "cohere/cohere-transcribe-2.0-nano"
+/// + "Q5_K_M" → "cohere-transcribe-2.0-nano-Q5_K_M.gguf".
+pub fn cohere_gguf_name(model_dir: &str, quant: &str) -> String {
+    let stem = model_dir.rsplit('/').next().unwrap_or(model_dir);
+    format!("{stem}-{quant}.gguf")
+}
+
+/// Runtime for engines that can run on more than the CPU. The transcribe.cpp
+/// backend picks the device itself ("Auto": Vulkan GPU when the shipped
+/// build has the backend and a device exists, else CPU); explicit choices
+/// are honoured where the engine CLI accepts `--backend` (the persistent
+/// worker auto-selects and ignores this).
+fn backend_param() -> ParamSpec {
+    ParamSpec {
+        key: "backend".into(),
+        label: "Runtime".into(),
+        kind: ParamKind::Choice(vec!["Auto".into(), "CPU".into(), "Vulkan".into()]),
+        default: "Auto".into(),
+        hint: "Auto = GPU (Vulkan) when available, else CPU. CPU forces processor-only. Vulkan needs a GPU build of the engine.".into(),
     }
 }
 
@@ -200,6 +248,12 @@ pub enum EngineFamily {
     /// detect; this port accepts NULL (auto) only — explicit hints are
     /// rejected upstream, so the UI offers "Auto" alone.
     Qwen3Asr,
+    /// Cohere Transcribe 2.0 (2B) and 2.0 Nano (450M) via the same Handy
+    /// transcribe.cpp worker (GGUF, offline): 14 languages, in-model auto
+    /// language detect, word timestamps. One weights file per model; the
+    /// per-model "quant" param picks int4 (Q4_K_M) .. int8 (Q8_0). The
+    /// transcribe.cpp backend runs the SAME file on GPU (Vulkan) or CPU.
+    Cohere,
     /// Cactus Whistle (Apache-2.0): a single 16.9 MB `.cact` container run by
     /// the Cactus engine CLI. Offline, CPU-only, 7 languages with language
     /// detection. One-shot process per utterance (no idle RAM to release).
@@ -271,6 +325,7 @@ impl EngineFamily {
             EngineFamily::Vosk => "vosk",
             EngineFamily::Nemotron => "nemotron",
             EngineFamily::Qwen3Asr => "qwen3-asr",
+            EngineFamily::Cohere => "cohere-transcribe",
             EngineFamily::Whistle => "cactus-whistle",
             EngineFamily::Canary => "canary",
             EngineFamily::Photon => "photon",
@@ -369,6 +424,36 @@ pub fn all_descriptors() -> Vec<ModelDescriptor> {
             accuracy: 94,
             speed: 80,
             blurb: "30-language offline ASR with auto language detect (Qwen3-ASR)".into(),
+            gpu_only: false,
+        },
+        // Cohere Transcribe 2.0 Nano 450M — CohereLabs (Apache-2.0), GGUF port
+        // by Handy for transcribe.cpp. 14 languages with in-model language
+        // detection, word timestamps, verbatim/clean styles. One weights file:
+        // the "quant" param picks int4 (Q4_K_M) .. int8 (Q8_0); GPU (Vulkan)
+        // and CPU run the same file.
+        ModelDescriptor {
+            name: "Cohere Transcribe 2.0 Nano 450M (GGUF)".into(),
+            engine_family: EngineFamily::Cohere,
+            model_dir: "cohere/cohere-transcribe-2.0-nano".into(),
+            size_mb: 335,
+            widget_selectable: true,
+            accuracy: 93,
+            speed: 92,
+            blurb: "450M • 14 languages • int4–int8 weights, GPU or CPU".into(),
+            gpu_only: false,
+        },
+        // Cohere Transcribe 2.0 2B — the most accurate open model on the Open
+        // ASR Leaderboard at release. Same runtime and file layout; 1.4 GB at
+        // the int4 default up to 2.3 GB at int8.
+        ModelDescriptor {
+            name: "Cohere Transcribe 2.0 2B (GGUF)".into(),
+            engine_family: EngineFamily::Cohere,
+            model_dir: "cohere/cohere-transcribe-2.0".into(),
+            size_mb: 1405,
+            widget_selectable: true,
+            accuracy: 97,
+            speed: 70,
+            blurb: "2B • 14 languages • flagship accuracy, GPU or CPU".into(),
             gpu_only: false,
         },
         // Cactus Whistle — Cactus Compute (Apache-2.0). A single 16.9 MB
@@ -732,6 +817,23 @@ pub fn is_model_installed(desc: &ModelDescriptor) -> bool {
                 || complete("Qwen3-ASR-0.6B-F16.gguf", 1_560_000_000)
                 || complete("Qwen3-ASR-0.6B-BF16.gguf", 1_550_000_000)
         }
+        EngineFamily::Cohere => {
+            // Any complete int4..int8 quant counts; Q4_K_M is the download
+            // default. Floors scale with the descriptor's smallest (int4)
+            // size, so partial downloads show "[Not Installed]".
+            let complete = |name: &str, min: u64| {
+                model_path
+                    .join(name)
+                    .metadata()
+                    .map(|m| m.len() >= min)
+                    .unwrap_or(false)
+            };
+            let mb = desc.size_mb as u64;
+            complete(&cohere_gguf_name(&desc.model_dir, "Q4_K_M"), mb * 800_000)
+                || complete(&cohere_gguf_name(&desc.model_dir, "Q5_K_M"), mb * 900_000)
+                || complete(&cohere_gguf_name(&desc.model_dir, "Q6_K"), mb * 1_000_000)
+                || complete(&cohere_gguf_name(&desc.model_dir, "Q8_0"), mb * 1_200_000)
+        }
         EngineFamily::Lfm3Audio => {
             // BOTH halves must be on disk: the speech LLM GGUF and an mmproj
             // (audio encoder). The mmproj may be ANY quant — Liquid ships
@@ -979,7 +1081,7 @@ pub fn supported_languages(desc: &ModelDescriptor) -> Vec<String> {
     // Qwen3-ASR auto-detects among 30 languages; this transcribe.cpp port
     // rejects explicit hints (TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE), so "Auto"
     // is the only valid selection.
-    if matches!(desc.engine_family, EngineFamily::Qwen3Asr) {
+    if matches!(desc.engine_family, EngineFamily::Qwen3Asr | EngineFamily::Cohere) {
         return vec!["Auto".to_string()];
     }
     // LFM3-Audio-2B: 18 languages, "Perform ASR in <language>." or bare
@@ -1058,13 +1160,16 @@ pub fn models_for_hardware(
             if has_discrete_gpu {
                 // GPU path: Whisper Tiny + Large Turbo + Canary-Qwen, plus
                 // Phonon-2 (CPU engine; most accurate compact English model
-                // and stays selectable on GPU boxes) and Qwen3-ASR (CPU
-                // offline multilingual).
+                // and stays selectable on GPU boxes), Qwen3-ASR (CPU
+                // offline multilingual) and Cohere Transcribe (runs on the
+                // GPU via the transcribe.cpp Vulkan backend when present,
+                // CPU otherwise).
                 d.name.contains("Whisper Tiny EN Q5_1")
                     || d.name.contains("Whisper Large v3 Turbo")
                     || d.name.contains("Canary-Qwen")
                     || d.name.contains("Phonon-2")
                     || d.name.contains("Qwen3-ASR")
+                    || d.name.contains("Cohere Transcribe")
                     || d.name.contains("Whistle")
                     || d.name.contains("LFM3-Audio")
                     // Cloud models run identically on GPU and CPU machines.
@@ -1548,6 +1653,55 @@ mod tests {
         assert!(!is_streaming_model(&q.name));
         assert!(models_for_hardware(false).iter().any(|d| d.name == q.name));
         assert!(models_for_hardware(true).iter().any(|d| d.name == q.name));
+    }
+
+    #[test]
+    fn cohere_models_registered_int4_to_int8() {
+        let all: Vec<_> = all_descriptors()
+            .into_iter()
+            .filter(|d| matches!(d.engine_family, EngineFamily::Cohere))
+            .collect();
+        assert_eq!(all.len(), 2, "Cohere 2B + Nano must both be registered");
+        for d in &all {
+            assert!(!d.gpu_only, "runs on CPU as well as GPU");
+            assert_eq!(d.engine_family.display_name(), "cohere-transcribe");
+            // Driven with language=auto (in-model detect) like the Qwen port.
+            assert_eq!(supported_languages(d), vec!["Auto".to_string()]);
+            assert!(!is_streaming_model(&d.name));
+            assert!(models_for_hardware(false).iter().any(|x| x.name == d.name));
+            assert!(models_for_hardware(true).iter().any(|x| x.name == d.name));
+            // int4..int8 only, exposed as the quant dropdown.
+            let quant = d
+                .params()
+                .into_iter()
+                .find(|p| p.key == "quant")
+                .expect("Cohere exposes a quant param");
+            match quant.kind {
+                ParamKind::Choice(choices) => {
+                    assert_eq!(choices.first().map(String::as_str), Some("Q4_K_M"));
+                    assert_eq!(choices.last().map(String::as_str), Some("Q8_0"));
+                    assert!(choices.len() <= 4, "int4..int8 only: {:?}", choices);
+                }
+                other => panic!("quant must be a Choice, got {:?}", other),
+            }
+        }
+        // Nano is the small member.
+        let nano = all.iter().find(|d| d.name.contains("Nano")).unwrap();
+        let big = all.iter().find(|d| d.name.contains("2B")).unwrap();
+        assert!(nano.size_mb < big.size_mb);
+    }
+
+    #[test]
+    fn cohere_quant_selection_is_validated() {
+        assert_eq!(cohere_quant(None), "Q4_K_M");
+        assert_eq!(cohere_quant(Some("Q8_0".into())), "Q8_0");
+        // Below int4 / unknown values are not offered.
+        assert_eq!(cohere_quant(Some("Q2_K".into())), "Q4_K_M");
+        assert_eq!(cohere_quant(Some("".into())), "Q4_K_M");
+        assert_eq!(
+            cohere_gguf_name("cohere/cohere-transcribe-2.0-nano", "Q5_K_M"),
+            "cohere-transcribe-2.0-nano-Q5_K_M.gguf"
+        );
     }
 
     #[test]

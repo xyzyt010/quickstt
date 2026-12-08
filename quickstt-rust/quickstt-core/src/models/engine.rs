@@ -441,6 +441,7 @@ pub fn transcribe_with_language(
         EngineFamily::Vosk => transcribe_vosk(config, &model_dir, wav_path),
         EngineFamily::Nemotron => transcribe_nemotron(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Qwen3Asr => transcribe_qwen3_asr(config, &model_dir, wav_path, descriptor),
+        EngineFamily::Cohere => transcribe_cohere(config, &model_dir, wav_path, descriptor),
         EngineFamily::Lfm3Audio => transcribe_lfm3_audio(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Whistle => transcribe_whistle(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Canary => transcribe_canary(config, &model_dir, wav_path, language, descriptor),
@@ -777,6 +778,7 @@ fn should_run_deepfilter_for_model(descriptor: &ModelDescriptor) -> bool {
             | EngineFamily::NemoCTC
             | EngineFamily::Nemotron
             | EngineFamily::Qwen3Asr
+            | EngineFamily::Cohere
             | EngineFamily::Whistle
             | EngineFamily::Canary
             | EngineFamily::Vosk
@@ -2226,19 +2228,52 @@ fn transcribe_qwen3_asr(
     wav_path: &Path,
     descriptor: &ModelDescriptor,
 ) -> Result<String> {
+    transcribe_tcpp_gguf(config, model_dir, wav_path, descriptor, find_qwen3_gguf, "Qwen3-ASR")
+}
+
+/// Cohere Transcribe 2.0 / 2.0 Nano via the same transcribe.cpp worker.
+fn transcribe_cohere(
+    config: &SttEngineConfig,
+    model_dir: &Path,
+    wav_path: &Path,
+    descriptor: &ModelDescriptor,
+) -> Result<String> {
+    transcribe_tcpp_gguf(
+        config,
+        model_dir,
+        wav_path,
+        descriptor,
+        find_cohere_gguf,
+        "Cohere Transcribe",
+    )
+}
+
+/// Shared transcribe.cpp GGUF path (Qwen3-ASR, Cohere Transcribe): try every
+/// available engine binary in priority order, `finder` resolving the weights.
+fn transcribe_tcpp_gguf(
+    config: &SttEngineConfig,
+    model_dir: &Path,
+    wav_path: &Path,
+    descriptor: &ModelDescriptor,
+    finder: fn(&Path) -> Result<PathBuf>,
+    label: &str,
+) -> Result<String> {
     let candidates = engine_candidates(config.nemotron_path.clone(), &config.nemotron_fallbacks);
     if candidates.is_empty() {
         anyhow::bail!(
-            "Qwen3-ASR engine not found — install the Qwen3-ASR 0.6B model from \
-             Settings → Models (the transcribe.cpp worker ships with the app)"
+            "{} engine not found — install the model from Settings → Models \
+             (the transcribe.cpp worker ships with the app)",
+            label
         );
     }
     let mut last: Option<anyhow::Error> = None;
     for cli in &candidates {
-        match transcribe_qwen3_asr_with(config, model_dir, wav_path, cli, descriptor) {
+        match transcribe_tcpp_gguf_with(
+            config, model_dir, wav_path, cli, descriptor, finder, label,
+        ) {
             Ok(text) => return Ok(text),
             Err(e) => {
-                warn!("Qwen3-ASR engine {:?} failed: {:#}", cli, e);
+                warn!("{} engine {:?} failed: {:#}", label, cli, e);
                 last = Some(e);
             }
         }
@@ -2246,39 +2281,49 @@ fn transcribe_qwen3_asr(
     Err(last.expect("candidate list is not empty"))
 }
 
-fn transcribe_qwen3_asr_with(
+fn transcribe_tcpp_gguf_with(
     _config: &SttEngineConfig,
     model_dir: &Path,
     wav_path: &Path,
     cli: &Path,
     descriptor: &ModelDescriptor,
+    finder: fn(&Path) -> Result<PathBuf>,
+    label: &str,
 ) -> Result<String> {
-    let gguf = find_qwen3_gguf(model_dir)?;
+    let gguf = finder(model_dir)?;
     let stem = cli.file_stem().and_then(|f| f.to_str()).unwrap_or("");
     let is_tcpp_cli = stem == "transcribe-cli" || stem == "transcribe";
 
     if is_tcpp_cli {
         let thread_n = param_int(descriptor, "threads").clamp(1, 16);
         let ctx_n = param_int(descriptor, "ctx").clamp(0, 32768);
-        info!("Qwen3-ASR via transcribe-cli {:?} gguf={:?} threads={} ctx={}", cli, gguf, thread_n, ctx_n);
+        info!(
+            "{} via transcribe-cli {:?} gguf={:?} threads={} ctx={}",
+            label, cli, gguf, thread_n, ctx_n
+        );
+        // Runtime choice: only descriptors that declare a "backend" param
+        // (Cohere) can deviate; everything else keeps the historical CPU pin.
+        // "Auto" omits the flag so the engine picks a GPU backend itself.
+        let backend = if descriptor.params().iter().any(|p| p.key == "backend") {
+            param(descriptor, "backend").to_lowercase()
+        } else {
+            "cpu".to_string()
+        };
         let mut nc = Command::new(cli);
         no_window(&mut nc);
         // No --language: this port only supports auto-detect.
+        nc.arg("-m").arg(&gguf).arg("--threads").arg(thread_n.to_string());
+        nc.arg("--n-ctx").arg(ctx_n.to_string());
+        if backend != "auto" {
+            nc.arg("--backend").arg(&backend);
+        }
         let output = nc
-            .arg("-m")
-            .arg(&gguf)
-            .arg("--threads")
-            .arg(thread_n.to_string())
-            .arg("--n-ctx")
-            .arg(ctx_n.to_string())
-            .arg("--backend")
-            .arg("cpu")
             .arg(wav_path)
             .output()
             .context("Failed to run transcribe-cli")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!("transcribe-cli (Qwen3-ASR) error: {}", stderr);
+            warn!("transcribe-cli ({}) error: {}", label, stderr);
             anyhow::bail!(
                 "transcribe-cli failed ({}): {}",
                 describe_exit(&output.status),
@@ -2298,12 +2343,12 @@ fn transcribe_qwen3_asr_with(
     }
 
     if !model_dir.exists() {
-        anyhow::bail!("Qwen3-ASR model directory not found: {:?}", model_dir);
+        anyhow::bail!("{} model directory not found: {:?}", label, model_dir);
     }
 
     let mut guard = NEMOTRON_SESSION
         .lock()
-        .map_err(|_| anyhow::anyhow!("Qwen3-ASR session lock poisoned"))?;
+        .map_err(|_| anyhow::anyhow!("{} session lock poisoned", label))?;
 
     let worker_args = transcribe_cpp_worker_args(descriptor);
     let dead = guard
@@ -2321,7 +2366,7 @@ fn transcribe_qwen3_asr_with(
 
     let session = guard
         .as_mut()
-        .context("Qwen3-ASR session was not initialised")?;
+        .with_context(|| format!("{} session was not initialised", label))?;
 
     if session.loaded_model_dir.as_deref() != Some(model_dir) {
         let response = parakeet_request(
@@ -2372,6 +2417,38 @@ fn find_qwen3_gguf(model_dir: &Path) -> Result<PathBuf> {
         }
     }
     anyhow::bail!("No Qwen3-ASR *.gguf model file found in {:?}", model_dir)
+}
+
+/// Pick the best Cohere Transcribe GGUF: int4 default first, then higher
+/// quants (int8 last); any Cohere gguf as a final fallback.
+fn find_cohere_gguf(model_dir: &Path) -> Result<PathBuf> {
+    let entries: Vec<PathBuf> = std::fs::read_dir(model_dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    for quant in crate::models::catalog::COHERE_QUANTS {
+        let suffix = format!("-{}.gguf", quant);
+        if let Some(p) = entries.iter().find(|p| {
+            p.file_name()
+                .map(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with("cohere-transcribe") && n.ends_with(&suffix)
+                })
+                .unwrap_or(false)
+        }) {
+            return Ok(p.clone());
+        }
+    }
+    if let Some(p) = entries.iter().find(|p| {
+        p.file_name()
+            .map(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with("cohere-transcribe") && n.ends_with(".gguf")
+            })
+            .unwrap_or(false)
+    }) {
+        return Ok(p.clone());
+    }
+    anyhow::bail!("No Cohere Transcribe *.gguf model file found in {:?}", model_dir)
 }
 
 /// Liquid AI LFM3-Audio-2B via llama.cpp's `llama cli` (one-shot, offline).

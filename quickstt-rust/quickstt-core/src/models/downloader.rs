@@ -166,6 +166,7 @@ fn install_model(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<
         EngineFamily::SenseVoice => install_sensevoice(desc, state),
         EngineFamily::Nemotron => install_nemotron(desc, state),
         EngineFamily::Qwen3Asr => install_qwen3_asr(desc, state),
+        EngineFamily::Cohere => install_cohere(desc, state),
         EngineFamily::Lfm3Audio => install_lfm3_audio(desc, state),
         EngineFamily::Whistle => install_whistle(desc, state),
         EngineFamily::Canary => install_canary(desc, state),
@@ -1112,6 +1113,75 @@ fn install_qwen3_asr(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Res
             count: 1,
         },
     )?;
+    Ok(())
+}
+
+// ── Cohere Transcribe 2.0 / 2.0 Nano (transcribe.cpp GGUF) ──
+// CohereLabs (Apache-2.0), GGUF port by Handy. One weights file per model;
+// the per-model "quant" param selects int4 (Q4_K_M, default) .. int8
+// (Q8_0). GPU (Vulkan) and CPU run the SAME file on the transcribe.cpp
+// worker, so there is no separate GPU download.
+
+const COHERE_REPO_NANO: &str = "handy-computer/cohere-transcribe-2.0-nano-gguf";
+const COHERE_REPO_2B: &str = "handy-computer/cohere-transcribe-2.0-gguf";
+
+fn install_cohere(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<()> {
+    let models_root = catalog::models_root();
+    let model_dir = models_root.join(&desc.model_dir);
+    std::fs::create_dir_all(&model_dir)?;
+
+    // Read the user's int4..int8 choice now (the lock is released before
+    // any download work so the UI thread never blocks on us).
+    let quant = {
+        let st = state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("app state lock poisoned"))?;
+        catalog::cohere_quant(desc.param_value(&st.settings.model_params, "quant"))
+    };
+    let file = catalog::cohere_gguf_name(&desc.model_dir, quant);
+    let dest = model_dir.join(&file);
+    // Q4 is the smallest file; 80% of the descriptor's int4 size is a safe
+    // completeness floor for every quant (partial downloads re-download).
+    let min_bytes = desc.size_mb as u64 * 800_000;
+    if dest.metadata().map(|m| m.len() >= min_bytes).unwrap_or(false) {
+        return Ok(());
+    }
+
+    let repo = if desc.model_dir.contains("nano") {
+        COHERE_REPO_NANO
+    } else {
+        COHERE_REPO_2B
+    };
+    set_status(
+        state,
+        format!(
+            "Downloading Cohere Transcribe {} ({} MB, int4–int8)…",
+            if desc.model_dir.contains("nano") { "2.0 Nano 450M" } else { "2.0 2B" },
+            desc.size_mb
+        ),
+    );
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+    download_file(
+        &url,
+        &dest,
+        state,
+        &FileDl {
+            label: file.as_str(),
+            index: 0,
+            count: 1,
+        },
+    )?;
+
+    // One weights file per model: drop other quants so the engine's
+    // int4-first preference can never pick an older download over this one.
+    if let Ok(rd) = std::fs::read_dir(&model_dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with("cohere-transcribe") && n.ends_with(".gguf") && n != file {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     Ok(())
 }
 

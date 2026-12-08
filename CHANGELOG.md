@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.0.0-alpha.73] — 2026-12-08
+
+### Desktop — Added
+- **Cohere Transcribe 2.0 (2B) and Cohere Transcribe 2.0 Nano (450M)** on the transcribe.cpp worker: 14 languages with in-model language detection, word timestamps, verbatim/clean transcript styles (Apache-2.0, GGUF port by Handy). Each model is one card with two dropdowns:
+  - **Weights (int4–int8)** — Q4_K_M (int4, default) / Q5_K_M / Q6_K / Q8_0 (int8). The choice picks the downloaded GGUF; GPU and CPU run the SAME weights file, so there is no separate GPU download.
+  - **Runtime** — Auto (engine picks GPU when its build has the backend, else CPU) / CPU / Vulkan (passed as `--backend` where the engine CLI accepts it).
+- Runtime availability is a build property, not a model property: **Vulkan GPU** ships in the Windows x64 installer (`ggml-vulkan.dll`); the Windows portable zip, Windows ARM64, and Linux x64/ARM64 builds are CPU-only. CUDA, ROCm and Metal backends are not built by this project at all.
+
 ## [2.0.0-alpha.72] — 2026-12-07
 
 ### Desktop — Fixed

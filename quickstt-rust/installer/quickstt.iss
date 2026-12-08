@@ -17,13 +17,13 @@
 
 #define MyAppName "QuickSTT"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0-alpha.72"
+  #define MyAppVersion "2.0.0-alpha.73"
 #endif
 ; The Windows file-version resource needs four numeric fields; the app's own
 ; version carries a pre-release label ("2.0.0-alpha.29"). Build-Installer.ps1
 ; derives the numeric form and passes it in (/DMyAppVersionNumeric=2.0.0.33).
 #ifndef MyAppVersionNumeric
-  #define MyAppVersionNumeric "2.0.0.72"
+  #define MyAppVersionNumeric "2.0.0.73"
 #endif
 #define MyAppNameVersion MyAppName + " " + MyAppVersion
 #define MyAppPublisher "QuickSTT"
