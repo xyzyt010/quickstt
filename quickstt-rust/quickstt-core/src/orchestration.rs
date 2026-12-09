@@ -76,6 +76,9 @@ pub struct AppState {
     pub hardware_summary: String,
     /// Dashboard catalog UI state (search).
     pub catalog_search: String,
+    /// Agentic LLM cleanup: last status line shown on the Agentic tab
+    /// ("Fetched 42 models", "Fetch failed: …"). Purely presentational.
+    pub agentic_status: String,
     /// True once the segmenter VAD opened at least once in the current turn
     /// (set on SpeechStarted/SpeechContinues, reset on Start/StopListening).
     /// The UI ghost-turn auto-cancel reads this: same VAD that decides what
@@ -198,6 +201,7 @@ impl AppState {
             hardware_summary: String::new(),
             platform_hidden_models: Vec::new(),
             catalog_search: String::new(),
+            agentic_status: String::new(),
             session_saw_speech: false,
             last_ghost_text: String::new(),
             ghost_run: 0,
@@ -1465,6 +1469,23 @@ impl AppOrchestrator {
             if let Some(idx) = app_state.model_entries.iter().position(|m| m.installed) {
                 info!("Selected fallback installed model: {}", app_state.model_entries[idx].name);
                 app_state.selected_model = idx;
+            }
+        }
+        // Keep the provider filter in sync with the restored selection. The
+        // restore above assigns the index directly (it never goes through
+        // `SelectModel`), so `active_provider` would stay at its "Local"
+        // default even when a cloud model is active. The dashboard then
+        // filtered the Model dropdown to local models while the per-model
+        // parameters still belonged to the cloud model.
+        if let Some(e) = app_state.model_entries.get(app_state.selected_model) {
+            if let Some(d) = catalog::all_descriptors()
+                .into_iter()
+                .find(|d| d.name == e.name)
+            {
+                app_state.active_provider = d.engine_family.provider().to_string();
+                app_state
+                    .last_by_provider
+                    .insert(app_state.active_provider.clone(), e.name.clone());
             }
         }
         // Restore the saved language for THIS model when the model supports it

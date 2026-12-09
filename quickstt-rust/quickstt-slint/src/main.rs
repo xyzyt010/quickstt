@@ -36,6 +36,11 @@ const DASHBOARD_HISTORY_ROWS: usize = 60;
 const CLEANUP_PASTE_GRACE_MS: u64 = 200;
 /// Hard cap on the grace so a single slow turn can never wedge delivery.
 const CLEANUP_PASTE_GRACE_MAX_MS: u64 = 1500;
+/// Agentic (cloud LLM) cleanup gets a longer window: a chat-completions round
+/// trip is seconds, not milliseconds. First turn waits the floor, later turns
+/// adapt up to the cap; beyond that the raw turn is delivered as usual.
+const AGENTIC_PASTE_GRACE_MS: u64 = 2500;
+const AGENTIC_PASTE_GRACE_MAX_MS: u64 = 15000;
 
 /// HARD SAFETY FLOORS — these are not settings and cannot be turned
 /// off in the dashboard. They exist because a mic or a model left
@@ -6101,7 +6106,7 @@ fn dock_hop(
                         if let Ok(mut v) = dash_visible_timer.lock() {
                             *v = true;
                         }
-                        d.set_active_tab(n.clamp(0, 5));
+                        d.set_active_tab(n.clamp(0, 6));
                         d.set_dash_scroll_y(0.0);
                         log_line(&format!("dashtab {n}"));
                     }
@@ -7485,20 +7490,17 @@ fn dock_hop(
                     // muted. The core refuses to transcribe such a signal, so
                     // this is the only explanation the user gets.
                     if s.input_health != quickstt_core::audio::conditioner::HEALTH_OK {
-                        alert_msg = if s.input_health
-                            == quickstt_core::audio::conditioner::HEALTH_SATURATED
-                        {
-                            "Mic input is over-driven — lower the input gain (Settings → Sound → Input)".to_string()
-                        } else {
-                            "No audio from the mic — check the input in Settings → Microphone".to_string()
-                        };
+                        // Silence / unusable input: show a bare "!" instead of a
+                        // sentence. The pill is a tiny status strip — prose there
+                        // was unreadable. The actionable detail stays in the log.
+                        alert_msg = "!".to_string();
                         alert_until = now + std::time::Duration::from_millis(5000);
                         log_line(&format!(
                             "alert: input unusable (health={}) — turn not transcribed",
                             s.input_health
                         ));
                     } else if grown == 0 && sess_peak < 10 {
-                        alert_msg = "Silent!".to_string();
+                        alert_msg = "!".to_string();
                         alert_until = now + std::time::Duration::from_millis(2500);
                         log_line("alert: nothing detected");
                     }
@@ -7708,6 +7710,29 @@ fn dock_hop(
                             last_buf_len = new_blen;
                         } else {
                             let low = raw_full.to_lowercase();
+                            // Agentic LLM cleanup config (None when the toggle
+                            // is off or provider/key/model are incomplete).
+                            // Resolved from the shared key store so a Groq/OpenAI
+                            // Speech-Models key is reused without re-entry.
+                            let agentic_cfg: Option<quickstt_core::models::llm::LlmConfig> =
+                                if s.settings.agentic_enabled {
+                                    let key = quickstt_core::models::llm::resolve_api_key(
+                                        &s.settings.agentic_provider,
+                                        &s.settings.agentic_api_keys,
+                                        &s.settings.model_params,
+                                    )
+                                    .unwrap_or_default();
+                                    let cfg = quickstt_core::models::llm::LlmConfig {
+                                        provider: s.settings.agentic_provider.clone(),
+                                        base_url: s.settings.agentic_base_url.clone(),
+                                        api_key: key,
+                                        model: s.settings.agentic_model.clone(),
+                                        prompt: s.settings.agentic_prompt.clone(),
+                                    };
+                                    cfg.configured().then_some(cfg)
+                                } else {
+                                    None
+                                };
                             if should_drop_hallucination(low.as_str(), speech_peak) {
                                 log_line(&format!(
                                     "hallucination dropped {raw_full:?} peak={sess_peak}"
@@ -7742,10 +7767,11 @@ fn dock_hop(
                                 let new_blen = s.transcript_buffer.len();
                                 turn_base_len = new_blen;
                                 last_buf_len = new_blen;
-                            } else if s.settings.clean_disfluencies
-                                && quickstt_core::models::disfluency::files_present(
-                                    s.settings.disfluency_engine,
-                                )
+                            } else if agentic_cfg.is_some()
+                                || (s.settings.clean_disfluencies
+                                    && quickstt_core::models::disfluency::files_present(
+                                        s.settings.disfluency_engine,
+                                    ))
                             {
                                 // Final post-processing phase — OFF the UI
                                 // thread now: ship the raw turn to the
@@ -7760,13 +7786,20 @@ fn dock_hop(
                                 cleanup_raw = raw_full.clone();
                                 cleanup_delivered = false;
                                 // Grace: the floor, or however long this engine
-                                // took last turn (+150 ms headroom), capped.
-                                // A sub-100 ms FDT tagger keeps its cleaned
+                                // took last turn (+150 ms headroom), capped. A
+                                // sub-100 ms FDT tagger keeps its cleaned
                                 // pastes; a 6–30 s GGUF loader types raw on the
-                                // next tick instead of burning a fixed wait.
-                                let grace_ms = CLEANUP_PASTE_GRACE_MS
+                                // next tick instead of burning a fixed wait. The
+                                // LLM path gets a longer budget — a network
+                                // round-trip is seconds, not milliseconds.
+                                let (floor_ms, cap_ms) = if agentic_cfg.is_some() {
+                                    (AGENTIC_PASTE_GRACE_MS, AGENTIC_PASTE_GRACE_MAX_MS)
+                                } else {
+                                    (CLEANUP_PASTE_GRACE_MS, CLEANUP_PASTE_GRACE_MAX_MS)
+                                };
+                                let grace_ms = floor_ms
                                     .max((*mlock(&cleanup_last_ms_timer)).saturating_add(150))
-                                    .min(CLEANUP_PASTE_GRACE_MAX_MS);
+                                    .min(cap_ms);
                                 cleanup_deadline = Some(
                                     std::time::Instant::now()
                                         + std::time::Duration::from_millis(grace_ms),
@@ -7777,6 +7810,8 @@ fn dock_hop(
                                 turn_base_len = blen;
                                 last_buf_len = blen;
                                 let raw_thread = raw_full.clone();
+                                let agentic_thread = agentic_cfg.clone();
+                                let local_engine = engine;
                                 let res_slot = Arc::clone(&cleanup_result_timer);
                                 let last_ms_slot = Arc::clone(&cleanup_last_ms_timer);
                                 let spawn_res = std::thread::Builder::new()
@@ -7785,8 +7820,34 @@ fn dock_hop(
                                         let t0 = std::time::Instant::now();
                                         let cleaned = std::panic::catch_unwind(
                                             std::panic::AssertUnwindSafe(|| {
+                                                // Agentic first; on any provider
+                                                // failure fall back to the local
+                                                // filter, then to the raw text —
+                                                // a turn is never lost.
+                                                if let Some(cfg) = &agentic_thread {
+                                                    match quickstt_core::models::llm::clean_text(
+                                                        cfg, &raw_thread,
+                                                    ) {
+                                                        Ok(t) if !t.trim().is_empty() => {
+                                                            return t;
+                                                        }
+                                                        Ok(_) => {}
+                                                        Err(e) => log_line(&format!(
+                                                            "agentic cleanup failed: {e:#}"
+                                                        )),
+                                                    }
+                                                    if quickstt_core::models::disfluency::files_present(
+                                                        local_engine,
+                                                    ) {
+                                                        return quickstt_core::models::disfluency::clean_text_with(
+                                                            local_engine,
+                                                            &raw_thread,
+                                                        );
+                                                    }
+                                                    return raw_thread.clone();
+                                                }
                                                 quickstt_core::models::disfluency::clean_text_with(
-                                                    engine,
+                                                    local_engine,
                                                     &raw_thread,
                                                 )
                                             }),
@@ -7797,11 +7858,16 @@ fn dock_hop(
                                             );
                                             raw_thread.clone()
                                         });
+                                        let backend = match &agentic_thread {
+                                            Some(c) => format!("llm:{}", c.provider),
+                                            None => quickstt_core::models::disfluency::backend_name(
+                                                local_engine,
+                                            )
+                                            .to_string(),
+                                        };
                                         log_line(&format!(
                                             "post-process [{}] worker {}ms: {:?} -> {:?}",
-                                            quickstt_core::models::disfluency::backend_name(
-                                                engine
-                                            ),
+                                            backend,
                                             t0.elapsed().as_millis(),
                                             raw_thread,
                                             cleaned
@@ -8052,13 +8118,7 @@ fn dock_hop(
                     && s.input_health != quickstt_core::audio::conditioner::HEALTH_OK
                     && now >= alert_until
                 {
-                    alert_msg = if s.input_health
-                        == quickstt_core::audio::conditioner::HEALTH_SATURATED
-                    {
-                        "Mic over-driven — lower the input gain".to_string()
-                    } else {
-                        "No audio from the mic".to_string()
-                    };
+                    alert_msg = "!".to_string();
                     alert_until = now + std::time::Duration::from_secs(4);
                 }
                 // Clipboard fallback notice: no text box was focused when the
@@ -8110,7 +8170,20 @@ fn dock_hop(
                             .map(|x| x.engine_family.provider())
                             .unwrap_or("Local")
                     };
-                    let active_provider: String = s.active_provider.clone();
+                    // Derive the provider from the ACTIVE model instead of
+                    // trusting the cached field: on startup the restored
+                    // selection never went through SelectModel, so the cache
+                    // stayed "Local" while a cloud model was active. That made
+                    // the Model dropdown list local models (and claim index 0)
+                    // while the parameters below still belonged to the cloud
+                    // model — the "local model still shows the Groq API key"
+                    // report. Deriving makes the dropdown, the catalog card and
+                    // the parameters always describe the same model.
+                    let active_provider: String = s
+                        .model_entries
+                        .get(s.selected_model)
+                        .map(|e| provider_of(&e.name).to_string())
+                        .unwrap_or_else(|| s.active_provider.clone());
                     let filtered_indices: Vec<usize> = s
                         .model_entries
                         .iter()
@@ -8154,6 +8227,12 @@ fn dock_hop(
                         d.set_active_provider_index(active_idx);
                     }
                     if let Some(e) = s.model_entries.get(s.selected_model) {
+                        // Mirror the active model's NAME so the card header can
+                        // say which model is active instead of only relying on
+                        // the dropdown highlight.
+                        if d.get_active_model_label().as_str() != e.name.as_str() {
+                            d.set_active_model_label(e.name.clone().into());
+                        }
                         if cur_str(&d.get_languages()) != e.languages {
                             d.set_languages(rc_str(&e.languages));
                         }
@@ -8436,6 +8515,99 @@ fn dock_hop(
                             }
                             if !same {
                                 d.set_model_params(ModelRc::new(VecModel::from_slice(&rows)));
+                            }
+                        }
+                        // ── Agentic (cloud LLM) tab ──
+                        {
+                            use quickstt_core::models::llm;
+                            let labels: Vec<String> = llm::provider_labels();
+                            if cur_str(&d.get_agentic_providers()) != labels {
+                                d.set_agentic_providers(rc_str(&labels));
+                            }
+                            let provider = s.settings.agentic_provider.clone();
+                            let pidx = llm::PROVIDERS
+                                .iter()
+                                .position(|p| p.id == provider)
+                                .unwrap_or(0) as i32;
+                            if d.get_agentic_provider_index() != pidx {
+                                d.set_agentic_provider_index(pidx);
+                            }
+                            let hint = llm::resolve_base_url(&provider, "");
+                            if d.get_agentic_base_url_hint().as_str() != hint.as_str() {
+                                d.set_agentic_base_url_hint(hint.into());
+                            }
+                            if d.get_agentic_base_url().as_str()
+                                != s.settings.agentic_base_url.as_str()
+                            {
+                                d.set_agentic_base_url(
+                                    s.settings.agentic_base_url.clone().into(),
+                                );
+                            }
+                            if d.get_agentic_enabled() != s.settings.agentic_enabled {
+                                d.set_agentic_enabled(s.settings.agentic_enabled);
+                            }
+                            let raw_key = s
+                                .settings
+                                .agentic_api_keys
+                                .get(&provider)
+                                .cloned()
+                                .unwrap_or_default();
+                            if d.get_agentic_api_key().as_str() != raw_key.as_str() {
+                                d.set_agentic_api_key(raw_key.clone().into());
+                            }
+                            // When the field is empty but a Speech-Models key
+                            // exists for the same provider, say so instead of
+                            // making the user paste it twice.
+                            let note = if raw_key.trim().is_empty() {
+                                match llm::resolve_api_key(
+                                    &provider,
+                                    &s.settings.agentic_api_keys,
+                                    &s.settings.model_params,
+                                ) {
+                                    Some(_) => {
+                                        let who = llm::provider(&provider)
+                                            .map(|p| p.stt_provider)
+                                            .unwrap_or("");
+                                        if who.is_empty() {
+                                            "Using the API key saved in Speech Models."
+                                                .to_string()
+                                        } else {
+                                            format!(
+                                                "Using your {who} key from Speech Models — no need to paste it again."
+                                            )
+                                        }
+                                    }
+                                    None => String::new(),
+                                }
+                            } else {
+                                String::new()
+                            };
+                            if d.get_agentic_key_note().as_str() != note.as_str() {
+                                d.set_agentic_key_note(note.into());
+                            }
+                            let models = s
+                                .settings
+                                .agentic_models
+                                .get(&provider)
+                                .cloned()
+                                .unwrap_or_default();
+                            if cur_str(&d.get_agentic_models()) != models {
+                                d.set_agentic_models(rc_str(&models));
+                            }
+                            let midx = models
+                                .iter()
+                                .position(|m| m == &s.settings.agentic_model)
+                                .map(|i| i as i32)
+                                .unwrap_or(-1);
+                            if d.get_agentic_model_index() != midx {
+                                d.set_agentic_model_index(midx);
+                            }
+                            if d.get_agentic_status().as_str() != s.agentic_status.as_str() {
+                                d.set_agentic_status(s.agentic_status.clone().into());
+                            }
+                            let prompt = s.settings.agentic_prompt.clone();
+                            if d.get_agentic_prompt().as_str() != prompt.as_str() {
+                                d.set_agentic_prompt(prompt.into());
                             }
                         }
                         let prio = s.settings.model_priority.min(2) as i32;
@@ -10537,6 +10709,192 @@ fn dock_hop(
             if let Ok(mut s) = state.lock() {
                 s.catalog_search = t.to_string();
             }
+        });
+    }
+
+    // ── Agentic (cloud LLM cleanup) ──
+    {
+        let state = state.clone();
+        dashboard.on_set_agentic_enabled(move |on: bool| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.agentic_enabled = on;
+                if let Err(e) = s.settings.save_all() {
+                    log_line(&format!("agentic: save enabled failed: {e}"));
+                }
+                log_line(&format!("agentic: enabled={on}"));
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_agentic_provider(move |label: slint::SharedString| {
+            if let Ok(mut s) = state.lock() {
+                // The dropdown carries display labels; map back to the id.
+                let id = quickstt_core::models::llm::PROVIDERS
+                    .iter()
+                    .find(|p| p.label == label.as_str())
+                    .map(|p| p.id.to_string())
+                    .unwrap_or_else(|| label.to_string());
+                if s.settings.agentic_provider != id {
+                    s.settings.agentic_provider = id.clone();
+                    // A model id belongs to one provider: drop it when the new
+                    // provider has a list and the saved id is not in it.
+                    if let Some(known) = s.settings.agentic_models.get(&id) {
+                        if !known.is_empty()
+                            && !known.iter().any(|m| m == &s.settings.agentic_model)
+                        {
+                            s.settings.agentic_model.clear();
+                        }
+                    }
+                    let _ = s.settings.save_all();
+                    log_line(&format!("agentic: provider -> {id}"));
+                }
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_agentic_base_url(move |u: slint::SharedString| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.agentic_base_url = u.trim().to_string();
+                let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_agentic_api_key(move |k: slint::SharedString| {
+            if let Ok(mut s) = state.lock() {
+                let id = s.settings.agentic_provider.clone();
+                s.settings.agentic_api_keys.insert(id, k.to_string());
+                let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_agentic_model(move |m: slint::SharedString| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.agentic_model = m.to_string();
+                let _ = s.settings.save_all();
+                log_line(&format!("agentic: model -> {}", s.settings.agentic_model));
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_add_agentic_model(move |m: slint::SharedString| {
+            let name = m.trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            if let Ok(mut s) = state.lock() {
+                let id = s.settings.agentic_provider.clone();
+                let custom = s.settings.agentic_custom_models.entry(id.clone()).or_default();
+                if !custom.iter().any(|x| x == &name) {
+                    custom.push(name.clone());
+                }
+                let list = s.settings.agentic_models.entry(id).or_default();
+                if !list.iter().any(|x| x == &name) {
+                    list.push(name.clone());
+                }
+                list.sort();
+                s.settings.agentic_model = name.clone();
+                s.agentic_status = format!("Added model {name}");
+                let _ = s.settings.save_all();
+                log_line(&format!("agentic: added model {name}"));
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_agentic_prompt(move |p: slint::SharedString| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.agentic_prompt = p.to_string();
+                let _ = s.settings.save_all();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let dash = dashboard.as_weak();
+        dashboard.on_reset_agentic_prompt(move || {
+            let prompt = quickstt_core::models::llm::DEFAULT_PROMPT.to_string();
+            if let Ok(mut s) = state.lock() {
+                s.settings.agentic_prompt = prompt.clone();
+                let _ = s.settings.save_all();
+            }
+            if let Some(d) = dash.upgrade() {
+                d.set_agentic_prompt(prompt.into());
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_fetch_agentic_models(move || {
+            let (provider, base, key) = match state.lock() {
+                Ok(s) => {
+                    let key = quickstt_core::models::llm::resolve_api_key(
+                        &s.settings.agentic_provider,
+                        &s.settings.agentic_api_keys,
+                        &s.settings.model_params,
+                    )
+                    .unwrap_or_default();
+                    (
+                        s.settings.agentic_provider.clone(),
+                        s.settings.agentic_base_url.clone(),
+                        key,
+                    )
+                }
+                Err(_) => return,
+            };
+            if let Ok(mut s) = state.lock() {
+                s.agentic_status = "Fetching models…".to_string();
+            }
+            let state = state.clone();
+            std::thread::Builder::new()
+                .name("agentic-models".into())
+                .spawn(move || {
+                    let res =
+                        quickstt_core::models::llm::fetch_models(&provider, &base, &key);
+                    if let Ok(mut s) = state.lock() {
+                        match res {
+                            Ok(models) => {
+                                let n = models.len();
+                                let mut all = models;
+                                // Keep hand-added ids too.
+                                if let Some(custom) =
+                                    s.settings.agentic_custom_models.get(&provider)
+                                {
+                                    for c in custom {
+                                        if !all.iter().any(|m| m == c) {
+                                            all.push(c.clone());
+                                        }
+                                    }
+                                }
+                                all.sort();
+                                all.dedup();
+                                s.settings.agentic_models.insert(provider.clone(), all.clone());
+                                if s.settings.agentic_model.trim().is_empty()
+                                    || !all.iter().any(|m| m == &s.settings.agentic_model)
+                                {
+                                    if let Some(first) = all.first() {
+                                        s.settings.agentic_model = first.clone();
+                                    }
+                                }
+                                s.agentic_status =
+                                    format!("Fetched {n} models from {provider}");
+                                let _ = s.settings.save_all();
+                                log_line(&format!("agentic: fetched {n} models from {provider}"));
+                            }
+                            Err(e) => {
+                                s.agentic_status = format!("Fetch failed: {e}");
+                                log_line(&format!("agentic: fetch failed: {e}"));
+                            }
+                        }
+                    }
+                })
+                .ok();
         });
     }
     {

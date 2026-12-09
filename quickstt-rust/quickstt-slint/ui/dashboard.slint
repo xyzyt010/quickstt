@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, Slider } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, Slider, TextEdit } from "std-widgets.slint";
 import { FastScroller, IconSym, ToggleRow, ChevronDropdown } from "common.slint";
 
 // Model card for the hardware-aware catalog (image-inspired): name, blurb,
@@ -450,6 +450,34 @@ export component DashboardWidget inherits Window {
     // Hardware-aware catalog (dynamic cards, image-inspired)
     in property <[ModelCard]> catalog: [];
     in property <string> catalog-search: "";
+    /// Name of the model that is actually active (drives the "Active model"
+    /// header). Set by Rust from the same index the catalog card uses, so the
+    /// header, the dropdowns and the parameters can never disagree.
+    in property <string> active-model-label: "";
+    // ── Agentic (cloud LLM) cleanup — see the Agentic tab ──
+    in property <bool> agentic-enabled: false;
+    in property <[string]> agentic-providers: [];
+    in property <int> agentic-provider-index: 0;
+    in property <string> agentic-base-url: "";
+    /// Placeholder showing the provider's default endpoint.
+    in property <string> agentic-base-url-hint: "";
+    in property <string> agentic-api-key: "";
+    /// Non-empty when the key is inherited from the Speech Models tab.
+    in property <string> agentic-key-note: "";
+    in property <string> agentic-status: "";
+    in property <[string]> agentic-models: [];
+    in property <int> agentic-model-index: -1;
+    in-out property <string> agentic-custom-model: "";
+    in-out property <string> agentic-prompt: "";
+    callback set-agentic-enabled(bool);
+    callback set-agentic-provider(string);
+    callback set-agentic-base-url(string);
+    callback set-agentic-api-key(string);
+    callback fetch-agentic-models();
+    callback set-agentic-model(string);
+    callback add-agentic-model(string);
+    callback set-agentic-prompt(string);
+    callback reset-agentic-prompt();
     /// Hardware-aware recommended model name (legacy, use `recommend-model`).
     in property <string> recommend-name: "";
     in property <string> recommend-reason: "";
@@ -791,6 +819,45 @@ export component DashboardWidget inherits Window {
                         }
                         tab5_touch := TouchArea {
                             clicked => { root.active-tab = 5; }
+                            mouse-cursor: pointer;
+                        }
+                    }
+
+                    // Navigation Item 6: Agentic (cloud LLM cleanup)
+                    Rectangle {
+                        height: 48px;
+                        border-radius: 8px;
+                        background: root.active-tab == 6 ? #1A1A1A : (tab6_touch.has-hover ? #0E0E0E : transparent);
+                        border-width: root.active-tab == 6 ? 1px : 0px;
+                        border-color: #FFFFFF;
+
+                        if root.rail-active : IconSym {
+                            glyph: "\u{E9A4}";
+                            tint: root.active-tab == 6 ? #FFFFFF : #9A9A9A;
+                            size: 22px;
+                            x: (parent.width - 22px) / 2;
+                            y: (parent.height - 22px) / 2;
+                        }
+                        if !root.rail-active : IconSym {
+                            glyph: "\u{E9A4}";
+                            tint: root.active-tab == 6 ? #FFFFFF : #9A9A9A;
+                            size: 22px;
+                            x: 12px;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        if !root.rail-active : Text {
+                            text: "Agentic";
+                            x: 44px;
+                            width: parent.width - 56px;
+                            height: parent.height;
+                            font-size: 15px;
+                            font-weight: root.active-tab == 6 ? 700 : 500;
+                            color: root.active-tab == 6 ? #FFFFFF : #9A9A9A;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        tab6_touch := TouchArea {
+                            clicked => { root.active-tab = 6; }
                             mouse-cursor: pointer;
                         }
                     }
@@ -1629,6 +1696,12 @@ export component DashboardWidget inherits Window {
                                 spacing: 10px;
 
                                 Text { text: "Active model"; font-size: 15px; font-weight: 600; color: #FFFFFF; }
+                                Text {
+                                    text: root.active-model-label == "" ? "" : root.active-model-label;
+                                    font-size: 13px;
+                                    color: #9A9A9A;
+                                    overflow: elide;
+                                }
 
                                 HorizontalLayout {
                                     spacing: 10px;
@@ -2822,6 +2895,177 @@ export component DashboardWidget inherits Window {
                                                         }
                                                     }
                             }
+                    // ══════════════════════════════════════════════════════════════════
+                    // TAB 6: AGENTIC (cloud LLM transcript cleanup)
+                    // ══════════════════════════════════════════════════════════════════
+                    if root.active-tab == 6 : VerticalLayout {
+                        padding: 20px;
+                        spacing: 16px;
+
+                        Text {
+                            text: "Agentic cleanup";
+                            font-size: 20px;
+                            font-weight: 700;
+                            color: #FFFFFF;
+                        }
+                        Text {
+                            text: "Hand finished transcripts to a cloud LLM that removes fillers, false starts and repeats, resolves self-corrections and fixes punctuation — the same job as the local filter models, done by a much larger model. Nothing is downloaded; it runs on the provider you pick. For on-device filtering use Speech Models → Clean disfluencies.";
+                            font-size: 14px;
+                            color: #9A9A9A;
+                            wrap: word-wrap;
+                        }
+
+                        // Enable + status
+                        Rectangle {
+                            background: #0E0E0E;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #262626;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                CheckBox {
+                                    height: 40px;
+                                    text: "Enable agentic cleanup (transcripts are sent to your provider)";
+                                    checked: root.agentic-enabled;
+                                    toggled => { root.set-agentic-enabled(self.checked); }
+                                }
+                                if root.agentic-status != "" : Text {
+                                    text: root.agentic-status;
+                                    font-size: 13px;
+                                    color: #9A9A9A;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Provider + credentials
+                        Rectangle {
+                            background: #0E0E0E;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #262626;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                Text { text: "Provider"; font-size: 15px; font-weight: 600; color: #FFFFFF; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Provider"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    ChevronDropdown {
+                                        model: root.agentic-providers;
+                                        current-index: root.agentic-provider-index;
+                                        selected(v) => { root.set-agentic-provider(v); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Base URL"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    LineEdit {
+                                        height: 34px;
+                                        text: root.agentic-base-url;
+                                        placeholder-text: root.agentic-base-url-hint;
+                                        edited(t) => { root.set-agentic-base-url(t); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "API key"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    LineEdit {
+                                        height: 34px;
+                                        text: root.agentic-api-key;
+                                        placeholder-text: "Paste API key…";
+                                        edited(t) => { root.set-agentic-api-key(t); }
+                                    }
+                                }
+                                if root.agentic-key-note != "" : Text {
+                                    text: root.agentic-key-note;
+                                    font-size: 13px;
+                                    color: #4ADE80;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Model selection + auto-fetch + manual entry
+                        Rectangle {
+                            background: #0E0E0E;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #262626;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                Text { text: "Model"; font-size: 15px; font-weight: 600; color: #FFFFFF; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Model"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    ChevronDropdown {
+                                        model: root.agentic-models;
+                                        current-index: root.agentic-model-index;
+                                        selected(v) => { root.set-agentic-model(v); }
+                                    }
+                                    Button {
+                                        text: "Fetch models";
+                                        clicked => { root.fetch-agentic-models(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Add model"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    LineEdit {
+                                        height: 34px;
+                                        text <=> root.agentic-custom-model;
+                                        placeholder-text: "Type a model id (when fetching is unavailable)…";
+                                    }
+                                    Button {
+                                        text: "Add";
+                                        clicked => { root.add-agentic-model(root.agentic-custom-model); }
+                                    }
+                                }
+                                Text {
+                                    text: "Models are fetched from the provider's /models endpoint. If that fails (a custom base URL, or a provider without one) add the model id manually.";
+                                    font-size: 13px;
+                                    color: #7A7A7A;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Instruction
+                        Rectangle {
+                            background: #0E0E0E;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #262626;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                Text { text: "Instruction"; font-size: 15px; font-weight: 600; color: #FFFFFF; }
+                                Text {
+                                    text: "Sent as the system prompt. Tell the model exactly how to clean the transcript and to reply with the text only.";
+                                    font-size: 13px;
+                                    color: #7A7A7A;
+                                    wrap: word-wrap;
+                                }
+                                TextEdit {
+                                    height: 150px;
+                                    text <=> root.agentic-prompt;
+                                    wrap: word-wrap;
+                                    edited(t) => { root.set-agentic-prompt(t); }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Button {
+                                        text: "Reset to default";
+                                        clicked => { root.reset-agentic-prompt(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // ══════════════════════════════════════════════════════════════════
                     // TAB 4: SYSTEM & UPDATES
                     // ══════════════════════════════════════════════════════════════════

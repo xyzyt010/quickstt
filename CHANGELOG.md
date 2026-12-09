@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.0.0-alpha.75] — 2026-12-09
+
+### Desktop — Fixed
+- **Cohere Transcribe 2.0 (2B) and 2.0 Nano actually work now.** The engine the app shipped was an older transcribe.cpp build that only knew the original Cohere architecture (`cohere_asr`); the Handy Cohere **2.0** weights declare `general.architecture = "cohere_v2"`, so every load failed with *"unsupported architecture"* and the model silently produced nothing (it looked "downloaded and done" but never transcribed). The bundled engine is now **transcribe.cpp v0.6.0**, which adds `cohere_v2`. Verified end-to-end locally: Cohere 2.0 Nano loads and returns *"Ask not what your country can do for you…"*. CI pins the same v0.6.0 tag for the Linux/ARM64 builds.
+- **You can type in the Models search box (and every other text field in Settings) again.** The alpha.72 scroller wrapped the page in a `Flickable` with `interactive: true`, and Slint's `Flickable` intercepts pointer events *before any child* — so a `LineEdit` never received the click, never took keyboard focus and could not be typed into (buttons kept working, which is why only text fields broke). The scroller now sets `interactive: false`, exactly like Slint's own `ScrollView`. Wheel scrolling and the draggable scrollbar are unchanged.
+- **The Speech Models section tells the truth about the active model.** After a restart the provider filter was not restored from the saved selection, so the Model dropdown listed *local* models (and claimed index 0) while the parameters and the active card still belonged to a cloud model — the "a local model still shows the Groq API key" report. The provider is now derived from the actually-selected model, and the "Active model" card shows the active model's name.
+- **The pill no longer shows amber prose when the mic is silent.** "No audio from the mic" / "Silent!" / "Mic input is over-driven…" are gone; any silent or unusable input now shows a bare **!**. The actionable detail stays in the log.
+
+### Desktop — Added
+- **Agentic cleanup (new Settings tab).** Finished transcripts can be post-processed by a cloud LLM — fillers, false starts, repeats, self-corrections and punctuation — the same job the local filter models do, done by a much larger model. Nothing is downloaded.
+  - **Providers:** Groq, OpenAI, Anthropic (Claude), Google Gemini, DeepSeek, Mistral, OpenRouter, Together, Fireworks, Cerebras, xAI (Grok) and a Custom base URL. **Groq/OpenAI API keys are reused automatically** from Speech Models — paste the key once.
+  - **Models are fetched** from the provider's `/models` endpoint (Fetch models); when a provider has none you can **add a model id manually**.
+  - The system **instruction** is editable (with a sensible default) and always asks the model to reply with the cleaned text only.
+  - Filtering runs entirely off the UI thread; if the provider fails or is slow, the local filter (when downloaded) is used, else the raw text — a turn is never lost.
+
 ## [2.0.0-alpha.74] — 2026-12-08
 
 ### Desktop — Fixed

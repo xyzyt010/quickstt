@@ -202,7 +202,7 @@ jobs:
         # GGML_NATIVE=ON is required on MSVC-ARM (see whisper step).
         run: |
           $tcpp = Join-Path $env:RUNNER_TEMP 'transcribe-cpp'
-          git clone --depth 1 https://github.com/handy-computer/transcribe.cpp $tcpp
+          git clone --depth 1 --branch v0.6.0 https://github.com/handy-computer/transcribe.cpp $tcpp
           if ($LASTEXITCODE -ne 0) { throw "transcribe.cpp clone failed" }
           cmake -S $tcpp -B "$tcpp\build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON
           if ($LASTEXITCODE -ne 0) { throw "transcribe.cpp configure failed" }

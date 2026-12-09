@@ -40,13 +40,12 @@ export component IconSym inherits Rectangle {
 //    track-click jump-and-drag, and wheel-scrolling over the strip;
 //  * wheel — native Flickable wheel scrolling (Slint intercepts wheel
 //    events inside a Flickable before any child, so an app-side wheel
-//    multiplier is not possible in Slint 1.17); drag-pan stays native too.
+//    multiplier is not possible in Slint 1.17).
 // `scroll-to-y` is a one-way input for programmatic positions (tab switch
 // resets to 0) applied without ever binding Flickable.viewport-y, which
 // Flickable itself rebinds during native flicks.
 export component FastScroller inherits Rectangle {
     in property <length> scroll-to-y: 0px;
-    in property <bool> drag-pan: true;
     out property <length> scroll-y: flick.viewport-y;
 
     property <length> max-scroll: max(flick.viewport-height - flick.height, 0px);
@@ -76,7 +75,16 @@ export component FastScroller inherits Rectangle {
     flick := Flickable {
         width: 100%;
         height: 100%;
-        interactive: root.drag-pan;
+        // MUST be false. A Flickable with `interactive: true` intercepts
+        // pointer events before any child (Slint 1.17 builtins docs, "Pointer
+        // Event Interaction"), so a LineEdit/TextEdit inside it never gets
+        // the click, never takes keyboard focus and cannot be typed into —
+        // TouchArea-based widgets still work, which is why only text fields
+        // broke. Slint's own ScrollView hardcodes `interactive: false` for
+        // exactly this reason. Wheel scrolling still works with it false
+        // ("regardless of the interactive property"), and the scrollbar
+        // below stays draggable.
+        interactive: false;
         @children
     }
 

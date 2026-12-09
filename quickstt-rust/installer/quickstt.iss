@@ -17,13 +17,13 @@
 
 #define MyAppName "QuickSTT"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0-alpha.74"
+  #define MyAppVersion "2.0.0-alpha.75"
 #endif
 ; The Windows file-version resource needs four numeric fields; the app's own
 ; version carries a pre-release label ("2.0.0-alpha.29"). Build-Installer.ps1
 ; derives the numeric form and passes it in (/DMyAppVersionNumeric=2.0.0.33).
 #ifndef MyAppVersionNumeric
-  #define MyAppVersionNumeric "2.0.0.74"
+  #define MyAppVersionNumeric "2.0.0.75"
 #endif
 #define MyAppNameVersion MyAppName + " " + MyAppVersion
 #define MyAppPublisher "QuickSTT"
@@ -112,6 +112,11 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignor
 ; ── engine runtimes the app resolves from <exe>\tools at runtime ──
 Source: "..\..\tools\photon\*"; DestDir: "{app}\tools\photon"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
 Source: "..\..\tools\nemotron\*"; Excludes: "ggml-vulkan.dll,*.a,*.bak,*.def,*.py"; DestDir: "{app}\tools\nemotron"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
+; transcribe-cli ships tracked in quickstt-rust\tools\nemotron (transcribe.cpp
+; v0.6.0) so the installer always has a Cohere-v2-capable engine, even where
+; the Handy launcher/DLL staging above is absent. The app tries the launcher
+; first and falls back to this CLI.
+Source: "..\tools\nemotron\transcribe-cli.exe"; DestDir: "{app}\tools\nemotron"; Flags: ignoreversion skipifsourcedoesntexist; Components: engines
 Source: "..\..\tools\parakeet\*"; Excludes: "DirectML.dll"; DestDir: "{app}\tools\parakeet"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
 Source: "..\..\tools\whistle\*"; DestDir: "{app}\tools\whistle"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
 Source: "..\..\tools\canary\*"; DestDir: "{app}\tools\canary"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines

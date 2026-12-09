@@ -109,6 +109,34 @@ pub struct Settings {
     /// spoken numbers, 375MB).
     #[serde(default = "default_disfluency_engine")]
     pub disfluency_engine: u32,
+    /// Agentic cleanup: post-process finished transcripts with a cloud LLM
+    /// (see `models::llm`). Independent of `clean_disfluencies`; when both are
+    /// on the LLM runs first and the local filter is the fallback.
+    #[serde(default)]
+    pub agentic_enabled: bool,
+    /// Selected LLM provider id ("groq", "openai", "anthropic", …, "custom").
+    #[serde(default = "default_agentic_provider")]
+    pub agentic_provider: String,
+    /// Base-URL override ("" = the provider's default endpoint).
+    #[serde(default)]
+    pub agentic_base_url: String,
+    /// Chosen model id at that provider.
+    #[serde(default)]
+    pub agentic_model: String,
+    /// Per-provider API keys for the LLM section (provider id → key). Empty
+    /// for a provider whose Speech-Models key is reused instead.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub agentic_api_keys: HashMap<String, String>,
+    /// Model ids fetched from each provider's /models endpoint, cached so the
+    /// dropdown survives a restart without a re-fetch.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub agentic_models: HashMap<String, Vec<String>>,
+    /// Hand-added model ids per provider (when /models is unavailable).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub agentic_custom_models: HashMap<String, Vec<String>>,
+    /// System instruction for agentic cleanup.
+    #[serde(default = "default_agentic_prompt")]
+    pub agentic_prompt: String,
     /// Dashboard sidebar collapsed to icons (56px) instead of labels (200px).
     #[serde(default = "default_dash_sidebar_collapsed")]
     pub dash_sidebar_collapsed: bool,
@@ -221,6 +249,56 @@ fn default_auto_stop_silence() -> bool { false }
 fn default_silence_duration() -> u32 { 8 }
 fn default_clean_disfluencies() -> bool { true }
 fn default_disfluency_engine() -> u32 { 0 }
+fn default_agentic_provider() -> String { "groq".to_string() }
+fn default_agentic_prompt() -> String { crate::models::llm::DEFAULT_PROMPT.to_string() }
+
+/// Parse "key=value" multi-string entries into a map (last wins). Tolerates
+/// values containing '=' by splitting on the FIRST '=' only.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_kv_pairs(entries: Vec<String>) -> HashMap<String, String> {
+    entries
+        .into_iter()
+        .filter_map(|e| {
+            e.split_once('=')
+                .map(|(k, v)| (k.trim().to_string(), v.to_string()))
+        })
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+/// Parse repeated "id=value" entries where one id may appear many times into
+/// `id -> [values]` (order preserved, duplicates dropped).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_kv_lists(entries: Vec<String>) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for entry in entries {
+        let Some((k, v)) = entry.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        let list = out.entry(k.to_string()).or_default();
+        if !list.iter().any(|x| x == v) {
+            list.push(v.to_string());
+        }
+    }
+    out
+}
+
+/// Flatten `id -> [values]` into repeated "id=value" entries.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn flatten_kv_lists(map: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (k, vs) in map {
+        for v in vs {
+            out.push(format!("{k}={v}"));
+        }
+    }
+    out
+}
 fn default_dash_sidebar_collapsed() -> bool { false }
 fn default_dash_sidebar_width() -> u32 { 225 }
 fn default_history_enabled() -> bool { true }
@@ -300,6 +378,14 @@ impl Default for Settings {
             silence_duration: 8,
             clean_disfluencies: true,
             disfluency_engine: 0,
+            agentic_enabled: false,
+            agentic_provider: default_agentic_provider(),
+            agentic_base_url: String::new(),
+            agentic_model: String::new(),
+            agentic_api_keys: HashMap::new(),
+            agentic_models: HashMap::new(),
+            agentic_custom_models: HashMap::new(),
+            agentic_prompt: default_agentic_prompt(),
             dash_sidebar_collapsed: false,
             dash_sidebar_width: 225,
             history_enabled: true,
@@ -512,6 +598,22 @@ impl Settings {
             read_bool(key, "cleanDisfluencies").unwrap_or(true);
         settings.disfluency_engine =
             read_dword(key, "disfluencyEngine").unwrap_or(0).min(3);
+        // Agentic LLM cleanup. Keys/models are stored as repeated
+        // "id=value" multi-string entries (same encoding as modelParams).
+        settings.agentic_enabled =
+            read_bool(key, "agenticEnabled").unwrap_or(false);
+        settings.agentic_provider =
+            read_string(key, "agenticProvider").unwrap_or_else(default_agentic_provider);
+        settings.agentic_base_url = read_string(key, "agenticBaseUrl").unwrap_or_default();
+        settings.agentic_model = read_string(key, "agenticModel").unwrap_or_default();
+        settings.agentic_prompt =
+            read_string(key, "agenticPrompt").unwrap_or_else(default_agentic_prompt);
+        settings.agentic_api_keys =
+            parse_kv_pairs(read_multi_string(key, "agenticApiKeys").unwrap_or_default());
+        settings.agentic_models =
+            parse_kv_lists(read_multi_string(key, "agenticModels").unwrap_or_default());
+        settings.agentic_custom_models =
+            parse_kv_lists(read_multi_string(key, "agenticCustomModels").unwrap_or_default());
         settings.dash_sidebar_collapsed =
             read_bool(key, "dashSidebarCollapsed").unwrap_or(false);
         settings.dash_sidebar_width = read_dword(key, "dashSidebarWidth")
@@ -1054,6 +1156,24 @@ impl Settings {
             let _ = write_dword("silenceDuration", self.silence_duration);
             let _ = write_str("cleanDisfluencies", if self.clean_disfluencies { "true" } else { "false" });
             let _ = write_dword("disfluencyEngine", self.disfluency_engine.min(3));
+            let _ = write_str("agenticEnabled", if self.agentic_enabled { "true" } else { "false" });
+            let _ = write_str("agenticProvider", &self.agentic_provider);
+            let _ = write_str("agenticBaseUrl", &self.agentic_base_url);
+            let _ = write_str("agenticModel", &self.agentic_model);
+            let _ = write_str("agenticPrompt", &self.agentic_prompt);
+            let _ = write_multi(
+                "agenticApiKeys",
+                &self
+                    .agentic_api_keys
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>(),
+            );
+            let _ = write_multi("agenticModels", &flatten_kv_lists(&self.agentic_models));
+            let _ = write_multi(
+                "agenticCustomModels",
+                &flatten_kv_lists(&self.agentic_custom_models),
+            );
             let _ = write_str("dashSidebarCollapsed", if self.dash_sidebar_collapsed { "true" } else { "false" });
             let _ = write_dword("dashSidebarWidth", self.dash_sidebar_width.clamp(225, 280));
             let _ = write_str("historyEnabled", if self.history_enabled { "true" } else { "false" });
