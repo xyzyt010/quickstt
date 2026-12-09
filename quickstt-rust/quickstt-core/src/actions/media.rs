@@ -1291,4 +1291,13 @@ mod tests {
             eprintln!("Spotify top hit: {} -> {}", first.title, first.url);
         }
     }
+
+    #[test]
+    #[ignore]
+    fn e2e_simplex_search_live() {
+        let hits = search_simplex("the matrix").expect("Simplex /api/media/search");
+        assert!(!hits.is_empty());
+        eprintln!("Simplex top hit: {} -> {}", hits[0].title, hits[0].url);
+        assert!(hits[0].url.starts_with("https://simplex.yellod.dpdns.org/watch/"));
+    }
 }
