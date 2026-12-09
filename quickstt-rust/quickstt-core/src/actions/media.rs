@@ -769,7 +769,7 @@ fn focus_browser_window(kind: BrowserKind, _exe_path: &Path) {
     }
 }
 
-/// Play media on YouTube or Spotify according to browser preference ladder & profile prefs.
+/// Play media on YouTube, Spotify or Simplex according to browser preference ladder & profile prefs.
 pub fn play_media(
     query: &str,
     platform: &str,
@@ -779,7 +779,7 @@ pub fn play_media(
 ) -> Result<ActionOutcome> {
     let detected = detect_browsers_cached();
     let (browser, profile) = select_browser(&detected, spoken_browser, prefs)?;
-    let platform_lower = platform.trim().to_lowercase();
+    let platform_lower = normalize_platform(platform);
 
     match platform_lower.as_str() {
         "youtube" => match search_youtube(query) {
@@ -857,8 +857,250 @@ pub fn play_media(
                 )))
             }
         }
+        "simplex" => {
+            // The user's own streaming site (HTTPS). Search its public TMDB
+            // proxy, rank the hits against what was asked, and open the
+            // site's own /watch page so playback happens in its official
+            // player (it resolves the torrent itself) instead of us handling
+            // magnets.
+            match search_simplex(query) {
+                Ok(cands) => {
+                    if show_options && cands.len() > 1 {
+                        let top_titles: Vec<String> = cands
+                            .iter()
+                            .take(3)
+                            .enumerate()
+                            .map(|(i, c)| format!("{}: {}", i + 1, c.title))
+                            .collect();
+                        let msg = format!(
+                            "I found these on Simplex. {} Say option 1, 2, or 3 to play.",
+                            top_titles.join(". ")
+                        );
+                        return Ok(ActionOutcome::with_options(msg, cands));
+                    }
+                    let pick = &cands[0];
+                    open_url_in_browser(&browser, profile.as_deref(), &pick.url)?;
+                    Ok(ActionOutcome::with_options(
+                        format!(
+                            "Playing {} on Simplex in {}.",
+                            pick.title,
+                            browser.kind.display_name()
+                        ),
+                        cands,
+                    ))
+                }
+                Err(e) => {
+                    warn!("Simplex lookup failed ({e}), opening its search page");
+                    let search_url = format!("{SIMPLEX_BASE}/search?q={}", urlencoding(query));
+                    open_url_in_browser(&browser, profile.as_deref(), &search_url)?;
+                    Ok(ActionOutcome::ok(format!(
+                        "Searching {} on Simplex in {}.",
+                        query,
+                        browser.kind.display_name()
+                    )))
+                }
+            }
+        }
         other => anyhow::bail!("Unsupported media platform: {other}"),
     }
+}
+
+/// Map spoken / model-provided platform names onto the three real backends.
+/// "simple x", "simplex.tv" or a URL all mean Simplex.
+pub fn normalize_platform(platform: &str) -> String {
+    let p = platform.trim().to_lowercase();
+    if p.contains("simplex") || p == "simple x" || p == "simple-x" || p.contains("yellod") {
+        "simplex".to_string()
+    } else if p.contains("spotify") {
+        "spotify".to_string()
+    } else if p.contains("youtube") || p == "yt" {
+        "youtube".to_string()
+    } else {
+        p
+    }
+}
+
+// ── Simplex (self-hosted streaming site) ──
+/// Base URL of the Simplex deployment. HTTPS only: its read API is public
+/// over TLS and playback stays inside the site's own player.
+pub const SIMPLEX_BASE: &str = "https://simplex.yellod.dpdns.org";
+
+/// One catalog hit from Simplex's `/api/media/search` (a TMDB result).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimplexHit {
+    pub tmdb_id: u64,
+    pub title: String,
+    pub year: u32,
+    /// "movie" or "tv" (people are filtered out).
+    pub media_type: String,
+    pub popularity: f64,
+    pub vote_average: f64,
+    pub vote_count: u64,
+}
+
+impl SimplexHit {
+    /// The site's own watch page; its player resolves and streams the media.
+    pub fn watch_url(&self) -> String {
+        if self.media_type == "tv" {
+            format!("{}/watch/{}?type=tv&s=1&e=1", SIMPLEX_BASE, self.tmdb_id)
+        } else {
+            format!("{}/watch/{}?type=movie", SIMPLEX_BASE, self.tmdb_id)
+        }
+    }
+
+    pub fn display(&self) -> String {
+        if self.year > 0 {
+            format!("{} ({})", self.title, self.year)
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+/// Parse the `{ "results": [ … ] }` payload. Missing fields are tolerated
+/// (TMDB rows differ between movies and shows); persons are dropped.
+pub fn parse_simplex_results(json: &str) -> Vec<SimplexHit> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.get("results").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let media_type = item
+            .get("media_type")
+            .and_then(|m| m.as_str())
+            .unwrap_or("movie");
+        if media_type == "person" {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(|i| i.as_u64()) else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .or_else(|| item.get("name"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let date = item
+            .get("release_date")
+            .or_else(|| item.get("first_air_date"))
+            .and_then(|d| d.as_str())
+            .unwrap_or("");
+        let year = date
+            .get(0..4)
+            .and_then(|y| y.parse::<u32>().ok())
+            .unwrap_or(0);
+        out.push(SimplexHit {
+            tmdb_id: id,
+            title,
+            year,
+            media_type: if media_type == "tv" { "tv" } else { "movie" }.to_string(),
+            popularity: item.get("popularity").and_then(|p| p.as_f64()).unwrap_or(0.0),
+            vote_average: item
+                .get("vote_average")
+                .and_then(|p| p.as_f64())
+                .unwrap_or(0.0),
+            vote_count: item
+                .get("vote_count")
+                .and_then(|p| p.as_u64())
+                .unwrap_or(0),
+        });
+    }
+    out
+}
+
+/// Lowercase, drop punctuation, collapse spaces: "The Matrix!" == "the matrix".
+fn norm_title(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Relevance first (exact title, then prefix, then contained), popularity
+/// breaking ties inside a tier. A weak match never outranks an exact one just
+/// because TMDB likes it more.
+pub fn rank_simplex(query: &str, hits: Vec<SimplexHit>) -> Vec<SimplexHit> {
+    let q = norm_title(query);
+    let tier = |h: &SimplexHit| -> u8 {
+        let t = norm_title(&h.title);
+        if q.is_empty() {
+            return 0;
+        }
+        if t == q {
+            3
+        } else if t.starts_with(&q) {
+            2
+        } else if t.contains(&q) || q.contains(&t) {
+            1
+        } else {
+            0
+        }
+    };
+    let mut hits = hits;
+    hits.sort_by(|a, b| {
+        let ta = tier(a);
+        let tb = tier(b);
+        tb.cmp(&ta)
+            .then_with(|| b.popularity.partial_cmp(&a.popularity).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| b.vote_count.cmp(&a.vote_count))
+    });
+    hits
+}
+
+/// Query the Simplex catalog and return best-match-first candidates.
+pub fn search_simplex(query: &str) -> Result<Vec<MediaCandidate>> {
+    let url = format!("{SIMPLEX_BASE}/api/media/search?q={}", urlencoding(query));
+    let resp = ureq::get(&url)
+        .set(
+            "User-Agent",
+            "QuickSTT/2.0 (+https://github.com/xyzyt010/quickstt)",
+        )
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .context("Simplex search request failed")?;
+    let text = resp.into_string().context("Failed to read Simplex response")?;
+    let ranked = rank_simplex(query, parse_simplex_results(&text));
+    if ranked.is_empty() {
+        anyhow::bail!("No Simplex results for '{}'", query);
+    }
+    info!(
+        "Simplex top hit for '{}': {} ({})",
+        query,
+        ranked[0].display(),
+        ranked[0].watch_url()
+    );
+    Ok(ranked
+        .into_iter()
+        .take(5)
+        .map(|h| MediaCandidate {
+            title: h.display(),
+            url: h.watch_url(),
+            subtitle: format!(
+                "{} • {:.1}★",
+                if h.media_type == "tv" { "TV" } else { "Movie" },
+                h.vote_average
+            ),
+            platform: "simplex".to_string(),
+        })
+        .collect())
 }
 
 /// Open a specific candidate from a previously returned options list.
@@ -899,6 +1141,60 @@ pub fn urlencoding(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simplex_results_are_parsed_and_people_dropped() {
+        let json = r#"{"results":[
+            {"id":603,"title":"The Matrix","media_type":"movie","popularity":40.6,
+             "release_date":"1999-03-31","vote_average":8.26,"vote_count":29351},
+            {"id":711,"name":"Threat Matrix","media_type":"tv","popularity":12.3,
+             "first_air_date":"2003-09-18","vote_average":6.2,"vote_count":6},
+            {"id":4381244,"name":"Aurora Matrix","media_type":"person","popularity":0.1}
+        ]}"#;
+        let hits = parse_simplex_results(json);
+        assert_eq!(hits.len(), 2, "person rows must be dropped");
+        assert_eq!(hits[0].title, "The Matrix");
+        assert_eq!(hits[0].year, 1999);
+        assert_eq!(hits[0].media_type, "movie");
+        assert_eq!(hits[1].media_type, "tv");
+        assert_eq!(hits[1].year, 2003);
+        assert!(hits[1].watch_url().contains("type=tv&s=1&e=1"));
+        assert!(!hits[0].watch_url().contains("type=tv"));
+        assert!(parse_simplex_results("not json").is_empty());
+        assert!(parse_simplex_results(r#"{"results":[]}"#).is_empty());
+    }
+
+    #[test]
+    fn simplex_ranking_prefers_exact_title_over_popularity() {
+        let hits = vec![
+            SimplexHit { tmdb_id: 1, title: "Matrix".into(), year: 1993, media_type: "tv".into(), popularity: 99.0, vote_average: 6.0, vote_count: 10 },
+            SimplexHit { tmdb_id: 2, title: "The Matrix".into(), year: 1999, media_type: "movie".into(), popularity: 40.0, vote_average: 8.0, vote_count: 100 },
+            SimplexHit { tmdb_id: 3, title: "The Matrix Reloaded".into(), year: 2003, media_type: "movie".into(), popularity: 16.0, vote_average: 7.0, vote_count: 50 },
+        ];
+        let ranked = rank_simplex("The Matrix", hits.clone());
+        assert_eq!(ranked[0].tmdb_id, 2, "exact match must win");
+        assert_eq!(ranked[1].tmdb_id, 3, "prefix match beats unrelated title");
+        // Without an exact hit the most popular of a tier leads.
+        let ranked2 = rank_simplex("matrix", hits);
+        assert_eq!(ranked2[0].tmdb_id, 1, "all prefix/contains → popularity decides");
+    }
+
+    #[test]
+    fn simplex_platform_aliases_normalize() {
+        for s in ["simplex", "Simplex", "simple x", "on simplex.tv", "yellod"] {
+            assert_eq!(normalize_platform(s), "simplex", "{s}");
+        }
+        assert_eq!(normalize_platform("YouTube"), "youtube");
+        assert_eq!(normalize_platform("spotify"), "spotify");
+        assert_eq!(normalize_platform("yt"), "youtube");
+    }
+
+    #[test]
+    fn title_normalization_ignores_case_and_punctuation() {
+        assert_eq!(norm_title("The Matrix!"), "the matrix");
+        assert_eq!(norm_title("  Spider-Man: No Way Home "), "spider man no way home");
+        assert_eq!(norm_title(""), "");
+    }
 
     #[test]
     fn chromium_local_state_parsing() {

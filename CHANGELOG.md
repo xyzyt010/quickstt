@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.0.0-alpha.76] — 2026-12-09
+
+### Desktop — Added
+- **"Play <title> on Simplex" in Agentic mode.** Simplex (simplex.yellod.dpdns.org) is now a media platform next to YouTube and Spotify. The assistant searches the site's catalog over HTTPS, ranks the hits against what you asked (exact title first, then prefix, then popularity), and opens the site's own `/watch` page so playback runs in its official player. With "show options" you get the top three to pick from; if nothing matches (or the site is unreachable) it opens the search page instead. Spoken aliases like "simple x" are understood, and `simplex` was added to the local intent schema.
+
 ## [2.0.0-alpha.75] — 2026-12-09
 
 ### Desktop — Fixed

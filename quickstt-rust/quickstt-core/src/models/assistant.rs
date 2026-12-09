@@ -143,12 +143,12 @@ const TOOLS_JSON: &str = r#"[
     "type": "function",
     "function": {
       "name": "play_media",
-      "description": "Search and play music or videos on YouTube or Spotify in a web browser",
+      "description": "Search and play music or videos on YouTube or Spotify, or movies/TV on Simplex (the user's own streaming site), in a web browser",
       "parameters": {
         "type": "object",
         "properties": {
           "query": {"type": "string", "description": "Song, artist, or video search query"},
-          "platform": {"type": "string", "enum": ["youtube", "spotify"]},
+          "platform": {"type": "string", "enum": ["youtube", "spotify", "simplex"], "description": "simplex = the user's own movies/TV site (simplex.yellod.dpdns.org)"},
           "browser": {"type": "string", "enum": ["brave", "chrome", "firefox"]},
           "show_options": {"type": "boolean", "description": "True if the user asked to see options instead of playing immediately"}
         },
@@ -571,6 +571,8 @@ pub fn parse_needle_response(original_query: &str, json_str: &str) -> AssistantA
             if platform.is_empty() {
                 if low.contains("spotify") {
                     platform = "spotify".to_string();
+                } else if low.contains("simplex") || low.contains("simple x") {
+                    platform = "simplex".to_string();
                 } else if low.contains("youtube") {
                     platform = "youtube".to_string();
                 }
