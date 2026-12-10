@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.0-alpha.77] — 2026-12-10
+
+### Desktop — Fixed
+- **The pill reliably appears on Show and stays on top.** Tray Show/Hide used to decide from Slint's `is_visible()`, which can disagree with the real window (native-hidden, buried under other windows, or left on a disconnected monitor after a display change) — so the first click often "hid" an already-invisible pill and it took two or more clicks to get it back. The toggle now decides from persisted intent (`widget_visible` + Hide state); on show, the native window is verified (actually visible, intersecting a monitor, TOPMOST) and repaired when winit left it hidden or off-screen; a periodic Windows repair — previously a no-op — keeps it mapped and on a real display. The menu's **Show Widget** also cancels the Hide state now (previously the visibility poll re-hid the pill within a tick).
+- **Tray menus have exactly three options** — Settings / Show-Hide Widget / Quit (Windows native menu, Linux SNI menu, Slint tray menu). The separate **Hide** entry was removed; Show/Hide already covers both directions.
+- **Quiet-room microphones no longer read as dead.** Intel SST-style DSP noise suppression gates silence to exact digital zeros, which tripped the dead-mic verdict (1.3 s window) constantly: wakewords paused, foreground chunks were dropped, the pill flashed "!" at every session, and a buffered utterance could be discarded because trailing silence made the input look dead at flush time. Dead now requires ~4 s of sustained exact zeros; transcription gates apply only to saturated (railed) garbage — a dead verdict from trailing silence never discards captured speech — and the live "!" alarm fires only for saturation (a truly silent turn still gets "!" when it ends).
+
 ## [2.0.0-alpha.76] — 2026-12-09
 
 ### Desktop — Added

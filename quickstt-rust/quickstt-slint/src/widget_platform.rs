@@ -417,6 +417,11 @@ pub fn show_widget(window: &slint::Window) {
     // Force the first frame now: a shown-but-unpainted window can linger as
     // a white flash on a loaded machine before the backend gets to it.
     window.request_redraw();
+    // Native truth check: Slint/winit can believe the window is shown while
+    // the HWND is actually hidden or sits on a disconnected monitor (the
+    // "tray Show does nothing, second click works" report). Repair both.
+    #[cfg(target_os = "windows")]
+    native_window_repair(window);
     // X11 has no HWND styling: strip WM chrome via EWMH/Motif hints instead
     // (no title bar, no taskbar entry, always-on-top). Post-show, like the
     // Windows path above — the X window only exists once shown.
@@ -467,8 +472,80 @@ pub fn ensure_mapped_periodic(window: &slint::Window) {
         ensure_mapped(window);
     }
 }
+/// Windows native-truth repair for widget windows: if the HWND is not
+/// actually visible (winit/Slint desync after hide→show cycles), show it
+/// NOACTIVATE and re-pin TOPMOST; if its rect intersects no monitor
+/// (display reconfiguration left it on a disconnected screen), clamp it
+/// into the primary work area. Without this the pill could be Slint-visible
+/// yet nowhere on screen — tray Show then "hid" it (the toggle trusted
+/// `is_visible()`), so the user had to click Show/Hide twice or more.
 #[cfg(target_os = "windows")]
-pub fn ensure_mapped_periodic(_window: &slint::Window) {}
+pub fn native_window_repair(window: &slint::Window) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    if let Some(raw) = hwnd_of(window) {
+        let hwnd = HWND(raw as _);
+        unsafe {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONULL);
+                if mon.0 == 0 {
+                    let (l, t, r, b) = work_area();
+                    let w = (rc.right - rc.left).max(1);
+                    let h = (rc.bottom - rc.top).max(1);
+                    let nx = (rc.left).clamp(l, (r - w).max(l));
+                    let ny = ((t + b) / 2 - h / 2).clamp(t, (b - h).max(t));
+                    crate::log_line(&format!(
+                        "pill off-monitor ({},{}) -> clamped into work area ({nx},{ny})",
+                        rc.left, rc.top
+                    ));
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        nx,
+                        ny,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            if !IsWindowVisible(hwnd).as_bool() {
+                crate::log_line("pill native-hidden while Slint-visible -> re-shown NOACTIVATE");
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn ensure_mapped_periodic(window: &slint::Window) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+    let due = LAST
+        .lock()
+        .map(|mut t| {
+            let go = t.map(|p| p.elapsed().as_millis() >= 2000).unwrap_or(true);
+            if go {
+                *t = Some(std::time::Instant::now());
+            }
+            go
+        })
+        .unwrap_or(true);
+    if due {
+        native_window_repair(window);
+    }
+}
 
 /// Show the docking overlay (same show-then-style ordering requirement).
 pub fn show_overlay(window: &slint::Window) {

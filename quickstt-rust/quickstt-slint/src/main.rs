@@ -267,6 +267,8 @@ fn menu_action(
     dash_visible: &Arc<Mutex<bool>>,
     state: &Arc<Mutex<quickstt_core::orchestration::AppState>>,
     onboarding: &slint::Weak<OnboardingWidget>,
+    hide_until: &Arc<Mutex<Option<std::time::Instant>>>,
+    snooze_ptt_show: &Arc<Mutex<bool>>,
 ) {
     match i {
         0 => {
@@ -280,6 +282,14 @@ fn menu_action(
         }
         1 => {
             log_line("menu: show Slint pill widget");
+            // An explicit Show cancels the "Hide" state too — without this
+            // the poll re-hides the pill on its next tick (snoozed gate),
+            // which read as "Show does nothing".
+            if hide_until.lock().map(|h| h.is_some()).unwrap_or(false) {
+                *hide_until.lock().unwrap() = None;
+                *mlock(snooze_ptt_show) = false;
+                log_line("hidden state cancelled by explicit show widget (menu)");
+            }
             if let Some(p) = pill.upgrade() {
                 widget_platform::show_widget(p.window());
                 widget_platform::restack_topmost(p.window());
@@ -375,28 +385,40 @@ fn hide_pill(
 }
 
 /// Tray left/double-click: flip the Slint pill widget visibility. An explicit
-/// show ALSO cancels the Hide-1h snooze (that is the documented escape).
+/// show ALSO cancels the Hide snooze (that is the documented escape).
+///
+/// The decision comes from persisted INTENT (`widget_visible` + snooze
+/// state), never from `window().is_visible()`: Slint/winit can report the
+/// pill visible while the native window is hidden, buried or off-screen.
+/// Trusting `is_visible()` made the first tray click "hide" an already
+/// invisible pill (nothing visibly changed), so users needed two or more
+/// clicks to get it back. Returns true when the pill is now shown.
 fn toggle_pill_widget(
     pill: &slint::Weak<PillWidget>,
     state: &Arc<Mutex<quickstt_core::orchestration::AppState>>,
     hide_until: &Arc<Mutex<Option<std::time::Instant>>>,
     snooze_ptt_show: &Arc<Mutex<bool>>,
     why: &str,
-) {
+) -> bool {
     if let Some(p) = pill.upgrade() {
-        // A transient Ctrl+Space show during hide-1h LOOKS visible in the
+        // A transient Ctrl+Space show during the snooze LOOKS visible in the
         // window tree — but it is not the user's persistent pill. An explicit
         // Show (tray click / native menu / IPC) during such a session must
         // turn it INTO the persistent pill (cancel the snooze + keep it up),
-        // never hide it; the bare is_visible() check flipped it off mid-
-        // transcription and the user lost the widget they asked to see.
+        // never hide it.
         let snoozing = hide_until
             .lock()
             .map(|h| h.map(|u| std::time::Instant::now() < u).unwrap_or(false))
             .unwrap_or(false);
-        let transient = snoozing && *mlock(snooze_ptt_show);
-        let visible = p.window().is_visible() && !transient;
-        if visible {
+        let intent_visible = state
+            .lock()
+            .map(|s| s.widget_visible)
+            .unwrap_or(false);
+        // Persistently shown only when not snoozed and intent says shown.
+        // While snoozed the pill is hidden from the user's perspective
+        // (transient PTT pops aside), so an explicit click always SHOWS.
+        let persistent_shown = !snoozing && intent_visible;
+        if persistent_shown {
             log_line(&format!("tray {why}: hide Rust pill widget"));
             let _ = p.hide();
             if let Ok(mut s) = state.lock() {
@@ -406,6 +428,7 @@ fn toggle_pill_widget(
                     log_line(&format!("show_widget persist failed: {e}"));
                 }
             }
+            false
         } else {
             // Explicit show: the hour-hide ends here.
             if hide_until.lock().map(|h| h.is_some()).unwrap_or(false) {
@@ -423,7 +446,10 @@ fn toggle_pill_widget(
                     log_line(&format!("show_widget persist failed: {e}"));
                 }
             }
+            true
         }
+    } else {
+        false
     }
 }
 
@@ -442,9 +468,8 @@ fn toggle_pill_and_sync_menu<F: Fn(Option<(i32, i32, i32, i32)>)>(
     snooze_ptt_show: &Arc<Mutex<bool>>,
     why: &str,
 ) {
-    toggle_pill_widget(pill, state, hide_until, snooze_ptt_show, why);
-    let vis_now = pill.upgrade().map(|p| p.window().is_visible()).unwrap_or(false);
-    if vis_now {
+    let shown = toggle_pill_widget(pill, state, hide_until, snooze_ptt_show, why);
+    if shown {
         log_line(&format!("tray {why}: widget shown -> re-open pill menu"));
         show_menu(None);
     } else {
@@ -892,11 +917,11 @@ fn show_native_tray_menu(hwnd: windows::Win32::Foundation::HWND, x: i32, y: i32)
     use windows::core::{PCWSTR, PWSTR};
 
     // (command id, label). Separator carries id 0 + sentinel item data.
+    // Exactly three options: Settings / Show-Hide Widget / Quit. The old
+    // separate "Hide" entry duplicated Show/Hide's hide direction.
     const ITEMS: &[(u32, &str)] = &[
         (1, "Settings"),
         (2, "Show/Hide Widget"),
-        (4, "Hide"),
-        (0, ""),
         (3, "Quit QuickSTT"),
     ];
     const SEP_DATA: usize = usize::MAX;
@@ -2734,7 +2759,6 @@ mod sni_tray {
             vec![
                 row(&self.tx, "Settings", SniClick::Dashboard),
                 row(&self.tx, "Show / Hide Widget", SniClick::ToggleWidget),
-                row(&self.tx, "Hide", SniClick::Snooze),
                 row(&self.tx, "Quit QuickSTT", SniClick::Quit),
             ]
         }
@@ -4616,7 +4640,7 @@ fn dock_hop(
                 return;
             }
             const MW: i32 = 220;
-            const MH: i32 = 216;
+            const MH: i32 = 180;
             let scale = widget_platform::window_scale(p.window()).max(0.5);
             // Clamp into the WORK area (not the full screen) so the menu
             // never lands behind the taskbar.
@@ -4943,6 +4967,8 @@ fn dock_hop(
         let dash_visible_menu = dash_visible.clone();
         let state_menu = state.clone();
         let onboarding_menu = onboarding_menu.clone();
+        let hide_until_row2 = hide_until.clone();
+        let snooze_ptt_row2 = snooze_ptt_show.clone();
         pillmenu.on_settings_row(move || {
             hide_pill_menus_tagged(&pm, &fly, "settings_row");
             if let Some(p) = pw.upgrade() {
@@ -4955,7 +4981,7 @@ fn dock_hop(
                     _uo0: uo0,
                 });
             }
-            menu_action(0, &dash_menu, &pill_menu_w, &dash_visible_menu, &state_menu, &onboarding_menu);
+            menu_action(0, &dash_menu, &pill_menu_w, &dash_visible_menu, &state_menu, &onboarding_menu, &hide_until_row2, &snooze_ptt_row2);
         });
     }
     {
@@ -5367,13 +5393,7 @@ fn dock_hop(
             if let Some(t) = tm.upgrade() {
                 let _ = t.hide();
             }
-            // Row 3 is snooze (handled here — menu_action rows are
-            // 0 dashboard / 1 show / 2 hide / 4 quit).
-            if i == 3 {
-                hide_pill(&pill_menu_w, &hide_until_menu, &snooze_ptt_menu);
-            } else {
-                menu_action(i, &dash_menu, &pill_menu_w, &dash_visible_menu, &state_menu, &onboarding_menu);
-            }
+            menu_action(i, &dash_menu, &pill_menu_w, &dash_visible_menu, &state_menu, &onboarding_menu, &hide_until_menu, &snooze_ptt_menu);
         });
     }
 
@@ -6288,7 +6308,7 @@ fn dock_hop(
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(-1);
                     log_line(&format!("menutest row {n}"));
-                    menu_action(n, &dash_timer, &pill_w, &dash_visible_timer, &state_timer, &onboarding_w.clone().unwrap_or_default());
+                    menu_action(n, &dash_timer, &pill_w, &dash_visible_timer, &state_timer, &onboarding_w.clone().unwrap_or_default(), &hide_until_timer, &snooze_ptt_show_timer);
                 } else if cmd == "CYCLE" {
                     // Deterministic dock hop (bypasses Slint double-click
                     // detection, which needs OS-timed press pairs).
@@ -6492,7 +6512,7 @@ fn dock_hop(
                                         match cmd {
                                             1 => {
                                                 log_line("tray native menu: Settings");
-                                                menu_action(0, &dash_timer, &pill_w, &dash_visible_timer, &state_timer, &onboarding_w.clone().unwrap_or_default());
+                                                menu_action(0, &dash_timer, &pill_w, &dash_visible_timer, &state_timer, &onboarding_w.clone().unwrap_or_default(), &hide_until_timer, &snooze_ptt_show_timer);
                                             }
                                             2 => {
                                                 log_line("tray native menu: Show/Hide Widget");
@@ -6506,10 +6526,6 @@ fn dock_hop(
                                                     &snooze_ptt_show_timer,
                                                     "tray-native-menu",
                                                 );
-                                            }
-                                            4 => {
-                                                log_line("tray native menu: Hide");
-                                                hide_pill(&pill_w, &hide_until_timer, &snooze_ptt_show_timer);
                                             }
                                             3 => {
                                                 log_line("tray native menu: Quit QuickSTT");
@@ -6619,7 +6635,7 @@ fn dock_hop(
                 };
                 if let Some(i) = row {
                     log_line(&format!("tray native menu row {i}"));
-                    menu_action(i, &dash_timer, &pill_w, &dash_visible_timer, &state_timer, &onboarding_w.clone().unwrap_or_default());
+                    menu_action(i, &dash_timer, &pill_w, &dash_visible_timer, &state_timer, &onboarding_w.clone().unwrap_or_default(), &hide_until_timer, &snooze_ptt_show_timer);
                 }
             }
             // Deferred single left-click (fires only when no second click
@@ -6645,7 +6661,7 @@ fn dock_hop(
                 use sni_tray::SniClick::*;
                 while let Ok(click) = rx.try_recv() {
                     match click {
-                        Activate => toggle_pill_widget(&pill_w, &state_timer, &hide_until_timer, &snooze_ptt_show_timer, "sni"),
+                        Activate => { let _ = toggle_pill_widget(&pill_w, &state_timer, &hide_until_timer, &snooze_ptt_show_timer, "sni"); }
                         Dashboard => menu_action(
                             0,
                             &dash_timer,
@@ -6653,6 +6669,8 @@ fn dock_hop(
                             &dash_visible_timer,
                             &state_timer,
                             &onboarding_w.clone().unwrap_or_default(),
+                            &hide_until_timer,
+                            &snooze_ptt_show_timer,
                         ),
                         ToggleWidget => toggle_pill_and_sync_menu(
                             &pill_w,
@@ -6683,7 +6701,7 @@ fn dock_hop(
                     let pos = t.window().position();
                     let scale = widget_platform::window_scale(p.window()).max(0.5);
                     let ww = (220.0 * scale).round() as i32;
-                    let hh = (216.0 * scale).round() as i32;
+                    let hh = (180.0 * scale).round() as i32;
                     let (cx, cy, down) = widget_platform::pointer_state()
                         .unwrap_or_else(|| (last_cursor.0, last_cursor.1, false));
                     let inside = cx >= pos.x
@@ -8115,9 +8133,15 @@ fn dock_hop(
                 // so the core refuses to transcribe it — the user would
                 // otherwise just hear silence and think the app is broken).
                 if live_session
-                    && s.input_health != quickstt_core::audio::conditioner::HEALTH_OK
+                    && s.input_health
+                        == quickstt_core::audio::conditioner::HEALTH_SATURATED
                     && now >= alert_until
                 {
+                    // Only saturation alarms mid-session. DEAD (sustained
+                    // exact zeros) is ordinary APO-gated silence between
+                    // words — alarming on it flashed "!" at every session
+                    // start in a quiet room. A truly silent turn still gets
+                    // its "!" at turn end (grown==0 below).
                     alert_msg = "!".to_string();
                     alert_until = now + std::time::Duration::from_secs(4);
                 }

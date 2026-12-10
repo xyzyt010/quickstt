@@ -740,9 +740,12 @@ fn flush_pending_utterance(
         Some(p) => p,
         None => return,
     };
-    // Same backstop as the segment path: never transcribe an unusable input.
-    if input_unhealthy(ctrl) {
-        info!("Flush dropped — input unusable, engine not called: {:?}", wav_path);
+    // Same backstop as the segment path: never transcribe a SATURATED
+    // (railed) input. DEAD does not drop the utterance — the verdict may
+    // only describe the trailing silence after the speech, and the wav
+    // content check below is the real silence gate.
+    if input_saturated(ctrl) {
+        info!("Flush dropped — input saturated, engine not called: {:?}", wav_path);
         crate::audio::conditioner::warn_unhealthy(input_health_now(ctrl));
         let _ = tx_cmd.try_send(OrchestratorCommand::TextRecognized(String::new()));
         return;
@@ -897,11 +900,14 @@ fn input_health_now(ctrl: &AudioControlState) -> u8 {
         .unwrap_or(crate::audio::conditioner::HEALTH_OK)
 }
 
-/// True when the input cannot be used for dictation (railed or dead). The
-/// engine is never called on such a signal.
+/// True when the input is railed/saturated garbage that must never reach
+/// the engine. A merely DEAD verdict (sustained exact zeros) does NOT
+/// qualify: it describes the most recent silence, not a buffered
+/// utterance — APO noise suppression gates quiet rooms to exact zeros, so
+/// gating on DEAD dropped real speech whenever a turn ended with a pause.
 #[cfg(feature = "audio-capture")]
-fn input_unhealthy(ctrl: &AudioControlState) -> bool {
-    input_health_now(ctrl) != crate::audio::conditioner::HEALTH_OK
+fn input_saturated(ctrl: &AudioControlState) -> bool {
+    input_health_now(ctrl) == crate::audio::conditioner::HEALTH_SATURATED
 }
 
 /// Deliver a transcribed utterance WITHOUT the command loop. Fallback for the
@@ -960,9 +966,13 @@ fn process_audio_chunk(
             }
         }
     }
-    if health != crate::audio::conditioner::HEALTH_OK {
-        // Still drive the level meter so the pill shows *something* is
-        // arriving, then stop: no segments, no engine calls.
+    if health == crate::audio::conditioner::HEALTH_SATURATED {
+        // Saturated garbage: drive the level meter so the pill shows
+        // *something* is arriving, then stop: no segments, no engine calls.
+        // DEAD (sustained exact zeros) deliberately falls through: it only
+        // describes recent silence (APO-gated quiet rooms read zero for
+        // seconds), and dropping chunks on it ate speech onsets and
+        // latched the turn dead.
         let level = crate::audio::vad::audio_level_0_100(chunk);
         let _ = tx_cmd.try_send(OrchestratorCommand::AudioLevel(level));
         return;
@@ -1061,13 +1071,15 @@ fn process_audio_chunk(
         if let Some(seg) = ctrl.segmenter.as_mut() {
             seg.reset();
         }
-        // Engine-level backstop for a broken input: the chunk-level gate above
-        // has a short warm-up, and a railed mic can produce one segment inside
-        // it. Transcribing that segment is exactly the Mint bug (a full
-        // hallucinated turn typed from pure noise), so the engine is never
-        // called on an unusable input.
-        if input_unhealthy(ctrl) {
-            info!("Segment dropped — input unusable, engine not called: {:?}", wav_path);
+        // Engine-level backstop for a saturated input: the chunk-level gate
+        // above has a short warm-up, and a railed mic can produce one
+        // segment inside it. Transcribing that segment is exactly the Mint
+        // bug (a full hallucinated turn typed from pure noise), so the
+        // engine is never called on saturated garbage. DEAD (sustained
+        // silence) does not drop the segment: it describes the gaps, and
+        // the wav silence gate below judges the actual content.
+        if input_saturated(ctrl) {
+            info!("Segment dropped — input saturated, engine not called: {:?}", wav_path);
             crate::audio::conditioner::warn_unhealthy(input_health_now(ctrl));
             let _ = tx_cmd.try_send(OrchestratorCommand::TextRecognized(String::new()));
             return;

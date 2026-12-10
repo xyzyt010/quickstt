@@ -533,13 +533,14 @@ export component PillWidget inherits Window {
     }
 }
 
-// ── Menus: black native-style popups. Rows: Dashboard / Show Widget /
-// Hide Widget / Hide / Quit App. One shared window serves tray right-click AND pill
-// clicks (left-tap and right-click all open this same menu).
+// ── Menus: black native-style popups. Rows: Settings / Show Widget /
+// Hide Widget / Show the intro tour / Quit App. One shared window serves tray
+// right-click AND pill clicks (left-tap and right-click all open this same
+// menu). No separate "Hide" row: Show/Hide covers both directions.
 export component TrayMenu inherits Window {
     title: "";
     width: 220px;
-    height: 216px;
+    height: 180px;
     background: transparent;
     no-frame: true;
 
@@ -560,7 +561,7 @@ export component TrayMenu inherits Window {
         x: 6px;
         y: 6px;
         width: 208px;
-        height: 204px;
+        height: 168px;
         spacing: 0px;
 
         // Row 0: Dashboard
@@ -616,26 +617,6 @@ export component TrayMenu inherits Window {
                 x: 10px;
                 height: 36px;
                 text: "Hide Widget";
-                color: #F0F6FC;
-                font-size: 15px;
-                font-weight: 500;
-                vertical-alignment: center;
-            }
-        }
-
-        // Row 3: Hide (no time limit — app, tray, triggers keep running)
-        Rectangle {
-            height: 36px;
-            border-radius: 6px;
-            background: t4.has-hover ? #21262D : transparent;
-            t4 := TouchArea {
-                clicked => { row_clicked(3); }
-                mouse-cursor: pointer;
-            }
-            Text {
-                x: 10px;
-                height: 36px;
-                text: "Hide";
                 color: #F0F6FC;
                 font-size: 15px;
                 font-weight: 500;

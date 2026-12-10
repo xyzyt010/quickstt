@@ -41,6 +41,16 @@ const HP_CUTOFF_HZ: f32 = 20.0;
 /// 16 chunks × 80 ms ≈ 1.3 s.
 const WINDOW: usize = 16;
 
+/// Samples of exact digital silence required before the input counts as
+/// dead. Deliberately much longer than the saturation window: modern mic
+/// DSPs (Intel SST APO noise suppression) gate quiet room tone to EXACT
+/// zeros, so 1.3 s of zeros is an ordinary silent room, not a dead mic —
+/// the short window flapped HEALTH_DEAD constantly, pausing wakewords,
+/// dropping foreground chunks and alarming "!" in a quiet room. 64 000
+/// samples ≈ 4 s at 16 kHz: a real device delivers *something* (dither,
+/// hiss) within that long; a muted/disconnected one delivers zeros forever.
+const DEAD_ZERO_SAMPLES: u64 = 64_000;
+
 /// Rail fraction of the rolling window above which the input counts as
 /// saturated. A single loud clap clips a handful of samples (<1 %); a
 /// railed mic clips nearly everything.
@@ -137,6 +147,9 @@ pub struct InputConditioner {
     chunks: u32,
     /// Largest |raw| seen in the chunk being built.
     chunk_peak: f32,
+    /// Consecutive exact-silence samples (chunks with peak < 1 LSB). Reset
+    /// by any chunk that carries signal. See [`DEAD_ZERO_SAMPLES`].
+    zero_run_samples: u64,
 }
 
 impl InputConditioner {
@@ -157,6 +170,7 @@ impl InputConditioner {
             rail_idx: 0,
             chunks: 0,
             chunk_peak: 0.0,
+            zero_run_samples: 0,
         }
     }
 
@@ -201,18 +215,25 @@ impl InputConditioner {
         self.n_samples = 0;
         self.rail_idx = (self.rail_idx + 1) % WINDOW;
         self.rail_pending = 0;
+        if self.chunk_peak < 1.0 {
+            self.zero_run_samples += chunk_len as u64;
+        } else {
+            self.zero_run_samples = 0;
+        }
         self.chunk_peak = 0.0;
         self.chunks += 1;
     }
 
-    /// True when the input device delivers nothing at all (a dead mic, a
-    /// muted source, a broken driver). The app must say so instead of
-    /// pretending to listen to silence.
+    /// True when the input device delivers nothing at all for a sustained
+    /// stretch (a dead mic, a muted source, a broken driver). The app must
+    /// say so instead of pretending to listen to silence. APO-gated quiet
+    /// rooms (exact zeros between sounds) no longer trip this — see
+    /// [`DEAD_ZERO_SAMPLES`].
     pub fn is_dead(&self) -> bool {
         if self.chunks < WARMUP_CHUNKS {
             return false;
         }
-        self.peak_hist.iter().all(|p| *p < 1.0)
+        self.zero_run_samples >= DEAD_ZERO_SAMPLES
     }
 
     /// Fraction of the recent input that sat at the digital rail (0..1).
@@ -293,6 +314,7 @@ impl InputConditioner {
         self.rail_idx = 0;
         self.chunks = 0;
         self.chunk_peak = 0.0;
+        self.zero_run_samples = 0;
     }
 }
 
@@ -395,5 +417,40 @@ mod tests {
         let y = c.condition(60_000.0);
         assert!(y <= CEILING + 1.0, "limiter ceiling exceeded: {y}");
         assert!(y > 20_000.0, "limiter crushed the signal: {y}");
+    }
+
+    #[test]
+    fn brief_zero_gap_is_not_dead() {
+        // 16 chunks (1.28 s) of APO-gated digital silence is a quiet room,
+        // not a dead mic.
+        let mut c = InputConditioner::new(16_000);
+        for _ in 0..16 {
+            for _ in 0..1280 {
+                c.condition(0.0);
+            }
+            c.end_chunk(1280);
+        }
+        assert!(!c.is_dead(), "1.3s of gated silence must not read dead");
+        assert_eq!(c.health(), HEALTH_OK);
+    }
+
+    #[test]
+    fn sustained_zero_is_dead_and_signal_resets_it() {
+        let mut c = InputConditioner::new(16_000);
+        // 60 chunks of exact zeros (4.8 s) clears the 4 s bar.
+        for _ in 0..60 {
+            for _ in 0..1280 {
+                c.condition(0.0);
+            }
+            c.end_chunk(1280);
+        }
+        assert!(c.is_dead(), "sustained exact zeros must read dead");
+        assert_eq!(c.health(), HEALTH_DEAD);
+        // One chunk carrying signal (even faint hiss) resets the run.
+        for j in 0..1280 {
+            c.condition(((j as f32) * 0.05).sin() * 40.0);
+        }
+        c.end_chunk(1280);
+        assert!(!c.is_dead(), "a single signal chunk must clear dead");
     }
 }
