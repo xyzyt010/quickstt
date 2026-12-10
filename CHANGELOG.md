@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.0-alpha.78] — 2026-12-11
+
+### Desktop — Added
+- **Parakeet Unified EN 0.6B (GGUF)** and **SenseVoice-Small (GGUF, 234M)** — two new local downloadable models on the transcribe.cpp v0.6.0 engine, each with int4–int8 weights (Q4_K_M default: 455 MB / 139 MB) and the Runtime dropdown (Auto/CPU/Vulkan): one file runs on GPU or CPU. Parakeet Unified is English-only and very fast; SenseVoice-Small covers ZH/EN/JA/KO/Yue with in-model language detection.
+
+### Desktop — Fixed / Improved
+- **Cohere Transcribe runtime clarified and honoured.** `nemotron_engine.exe` is only Handy's launcher name: it loads `transcribe.dll` (transcribe.cpp v0.6.0), which dispatches by GGUF architecture — Cohere runs its own `cohere_v2` handler inside that engine; there is no separate Cohere binary upstream. Logs now say "transcribe.cpp worker" with the exact binary and GGUF used. Two real issues fixed: (1) the Runtime dropdown was ignored by the persistent worker (the launcher ignores argv entirely) — an explicit CPU/Vulkan choice now routes to the one-shot CLI that parses `--backend`, while Auto keeps the fast persistent worker; (2) transcribe.cpp models used a static 4 threads by default — they now use machine parallelism (2–8) unless you set Threads yourself. Warm Cohere turns measured 0.4–1.7 s; the first turn includes model load.
+- **Download progress bars animate smoothly.** The white fill now tweens (280 ms ease-out) between percentage updates instead of jumping in steps, on every download bar (model, cleanup engine, assistant, TTS engine/voice).
+
 ## [2.0.0-alpha.77] — 2026-12-10
 
 ### Desktop — Fixed

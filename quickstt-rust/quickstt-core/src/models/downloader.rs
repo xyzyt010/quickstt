@@ -167,6 +167,8 @@ fn install_model(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<
         EngineFamily::Nemotron => install_nemotron(desc, state),
         EngineFamily::Qwen3Asr => install_qwen3_asr(desc, state),
         EngineFamily::Cohere => install_cohere(desc, state),
+        EngineFamily::ParakeetUnified => install_parakeet_unified(desc, state),
+        EngineFamily::SenseVoiceGguf => install_sensevoice_gguf(desc, state),
         EngineFamily::Lfm3Audio => install_lfm3_audio(desc, state),
         EngineFamily::Whistle => install_whistle(desc, state),
         EngineFamily::Canary => install_canary(desc, state),
@@ -1116,49 +1118,52 @@ fn install_qwen3_asr(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Res
     Ok(())
 }
 
-// ── Cohere Transcribe 2.0 / 2.0 Nano (transcribe.cpp GGUF) ──
-// CohereLabs (Apache-2.0), GGUF port by Handy. One weights file per model;
-// the per-model "quant" param selects int4 (Q4_K_M, default) .. int8
-// (Q8_0). GPU (Vulkan) and CPU run the SAME file on the transcribe.cpp
-// worker, so there is no separate GPU download.
+// ── transcribe.cpp GGUF models (Cohere / Parakeet Unified / SenseVoice-Small) ──
+// Handy GGUF ports for transcribe.cpp. One weights file per model; the
+// per-model "quant" param selects int4 (Q4_K_M, default) .. int8 (Q8_0).
+// GPU (Vulkan) and CPU run the SAME file on the transcribe.cpp worker, so
+// there is no separate GPU download.
 
 const COHERE_REPO_NANO: &str = "handy-computer/cohere-transcribe-2.0-nano-gguf";
 const COHERE_REPO_2B: &str = "handy-computer/cohere-transcribe-2.0-gguf";
+const PARAKEET_UNIFIED_REPO: &str = "handy-computer/parakeet-unified-en-0.6b-gguf";
+const SENSEVOICE_GGUF_REPO: &str = "handy-computer/SenseVoiceSmall-gguf";
 
-fn install_cohere(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<()> {
+/// Read the user's int4..int8 choice now (the lock is released before any
+/// download work so the UI thread never blocks on us).
+fn tcpp_quant_of(
+    desc: &ModelDescriptor,
+    state: &SharedState,
+) -> anyhow::Result<&'static str> {
+    let st = state
+        .lock()
+        .map_err(|_| anyhow::anyhow!("app state lock poisoned"))?;
+    Ok(catalog::tcpp_quant(
+        desc.param_value(&st.settings.model_params, "quant"),
+    ))
+}
+
+fn install_tcpp_gguf(
+    desc: &ModelDescriptor,
+    state: &SharedState,
+    repo: &str,
+    file: &str,
+    cleanup_prefix: &str,
+    label: &str,
+) -> anyhow::Result<()> {
     let models_root = catalog::models_root();
     let model_dir = models_root.join(&desc.model_dir);
     std::fs::create_dir_all(&model_dir)?;
-
-    // Read the user's int4..int8 choice now (the lock is released before
-    // any download work so the UI thread never blocks on us).
-    let quant = {
-        let st = state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("app state lock poisoned"))?;
-        catalog::cohere_quant(desc.param_value(&st.settings.model_params, "quant"))
-    };
-    let file = catalog::cohere_gguf_name(&desc.model_dir, quant);
-    let dest = model_dir.join(&file);
+    let dest = model_dir.join(file);
     // Q4 is the smallest file; 80% of the descriptor's int4 size is a safe
     // completeness floor for every quant (partial downloads re-download).
     let min_bytes = desc.size_mb as u64 * 800_000;
     if dest.metadata().map(|m| m.len() >= min_bytes).unwrap_or(false) {
         return Ok(());
     }
-
-    let repo = if desc.model_dir.contains("nano") {
-        COHERE_REPO_NANO
-    } else {
-        COHERE_REPO_2B
-    };
     set_status(
         state,
-        format!(
-            "Downloading Cohere Transcribe {} ({} MB, int4–int8)…",
-            if desc.model_dir.contains("nano") { "2.0 Nano 450M" } else { "2.0 2B" },
-            desc.size_mb
-        ),
+        format!("Downloading {label} ({} MB, int4–int8)…", desc.size_mb),
     );
     let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
     download_file(
@@ -1166,7 +1171,7 @@ fn install_cohere(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result
         &dest,
         state,
         &FileDl {
-            label: file.as_str(),
+            label: file,
             index: 0,
             count: 1,
         },
@@ -1177,12 +1182,55 @@ fn install_cohere(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result
     if let Ok(rd) = std::fs::read_dir(&model_dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with("cohere-transcribe") && n.ends_with(".gguf") && n != file {
+            if n.starts_with(cleanup_prefix) && n.ends_with(".gguf") && n != file {
                 let _ = std::fs::remove_file(e.path());
             }
         }
     }
     Ok(())
+}
+
+fn install_cohere(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<()> {
+    let quant = tcpp_quant_of(desc, state)?;
+    let file = catalog::cohere_gguf_name(&desc.model_dir, quant);
+    let (repo, label) = if desc.model_dir.contains("nano") {
+        (COHERE_REPO_NANO, "Cohere Transcribe 2.0 Nano 450M")
+    } else {
+        (COHERE_REPO_2B, "Cohere Transcribe 2.0 2B")
+    };
+    install_tcpp_gguf(desc, state, repo, &file, "cohere-transcribe", label)
+}
+
+fn install_parakeet_unified(
+    desc: &ModelDescriptor,
+    state: &SharedState,
+) -> anyhow::Result<()> {
+    let quant = tcpp_quant_of(desc, state)?;
+    let file = catalog::parakeet_unified_gguf_name(&desc.model_dir, quant);
+    install_tcpp_gguf(
+        desc,
+        state,
+        PARAKEET_UNIFIED_REPO,
+        &file,
+        "parakeet-unified-en-0.6b-",
+        "Parakeet Unified EN 0.6B",
+    )
+}
+
+fn install_sensevoice_gguf(
+    desc: &ModelDescriptor,
+    state: &SharedState,
+) -> anyhow::Result<()> {
+    let quant = tcpp_quant_of(desc, state)?;
+    let file = catalog::sensevoice_gguf_name(&desc.model_dir, quant);
+    install_tcpp_gguf(
+        desc,
+        state,
+        SENSEVOICE_GGUF_REPO,
+        &file,
+        "SenseVoiceSmall-",
+        "SenseVoice-Small",
+    )
 }
 
 // ── Liquid AI LFM3-Audio-2B (llama.cpp GGUF, b11960 / v0.8.0+) ──

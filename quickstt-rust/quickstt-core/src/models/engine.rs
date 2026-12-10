@@ -315,17 +315,37 @@ fn param_int(desc: &ModelDescriptor, key: &str) -> i32 {
     param(desc, key).parse().unwrap_or(4)
 }
 
+/// Thread count for transcribe.cpp-family engines: the user's saved Threads
+/// override when one exists, else the machine's parallelism (2..=8). The
+/// static default of 4 underuses modern CPUs and was the transcribe.cpp
+/// models' main CPU-latency knob. Explicit choices always win.
+fn param_threads_auto(desc: &ModelDescriptor) -> i32 {
+    let scoped = format!("{}|threads", desc.model_dir);
+    let overridden = LATEST_MODEL_PARAMS
+        .lock()
+        .map(|m| m.contains_key(&scoped))
+        .unwrap_or(false);
+    if overridden {
+        param_int(desc, "threads").clamp(1, 16)
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8) as i32
+    }
+}
+
 fn param_bool(desc: &ModelDescriptor, key: &str) -> bool {
     let v = param(desc, key);
     v.eq_ignore_ascii_case("true") || v == "1"
 }
 
 /// transcribe.cpp / Handy-fork worker argv for `descriptor`: pins the
-/// session-level knobs (threads, KV ctx cap and, for Canary, the translate
-/// task) at spawn time, since the worker reads them from CLI args. Unknown
-/// flags are tolerated by transcribe.cpp builds.
+/// session-level knobs (threads, KV ctx cap, backend choice and, for Canary,
+/// the translate task) at spawn time, since the worker reads them from CLI
+/// args. Unknown flags are tolerated by transcribe.cpp builds.
 fn transcribe_cpp_worker_args(descriptor: &ModelDescriptor) -> Vec<String> {
-    let threads = param_int(descriptor, "threads").clamp(1, 16);
+    let threads = param_threads_auto(descriptor);
     let ctx = param_int(descriptor, "ctx").clamp(0, 32768);
     let mut args = vec![
         "--threads".to_string(),
@@ -333,6 +353,16 @@ fn transcribe_cpp_worker_args(descriptor: &ModelDescriptor) -> Vec<String> {
         "--n-ctx".to_string(),
         ctx.to_string(),
     ];
+    // Runtime choice (Auto/CPU/Vulkan) — applies to the persistent worker
+    // exactly as to the one-shot CLI. Previously only the CLI path honoured
+    // it, so a CPU-pinned Cohere still ran on Vulkan through the worker.
+    if descriptor.params().iter().any(|p| p.key == "backend") {
+        let backend = param(descriptor, "backend").to_lowercase();
+        if backend != "auto" && !backend.is_empty() {
+            args.push("--backend".to_string());
+            args.push(backend);
+        }
+    }
     if param_bool(descriptor, "translate") {
         args.push("--translate".to_string());
     }
@@ -442,6 +472,12 @@ pub fn transcribe_with_language(
         EngineFamily::Nemotron => transcribe_nemotron(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Qwen3Asr => transcribe_qwen3_asr(config, &model_dir, wav_path, descriptor),
         EngineFamily::Cohere => transcribe_cohere(config, &model_dir, wav_path, descriptor),
+        EngineFamily::ParakeetUnified => {
+            transcribe_parakeet_unified(config, &model_dir, wav_path, descriptor)
+        }
+        EngineFamily::SenseVoiceGguf => {
+            transcribe_sensevoice_gguf(config, &model_dir, wav_path, descriptor)
+        }
         EngineFamily::Lfm3Audio => transcribe_lfm3_audio(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Whistle => transcribe_whistle(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Canary => transcribe_canary(config, &model_dir, wav_path, language, descriptor),
@@ -1085,7 +1121,7 @@ fn locate_onnxruntime_dylib(engine_dir: &Path) -> Option<PathBuf> {
 /// inert in transcribe.cpp builds.
 fn spawn_parakeet_session(exe: &Path, worker_args: &[String]) -> Result<ParakeetSession> {
     let workdir = exe.parent().unwrap_or(Path::new("."));
-    info!("Starting Parakeet Rust engine: {:?} args={:?}", exe, worker_args);
+    info!("Starting transcribe.cpp worker: {:?} args={:?}", exe, worker_args);
     let mut cmd = Command::new(exe);
     cmd.args(worker_args);
     // Never flash a terminal when starting transcription (Windows console).
@@ -2248,7 +2284,42 @@ fn transcribe_cohere(
     )
 }
 
-/// Shared transcribe.cpp GGUF path (Qwen3-ASR, Cohere Transcribe): try every
+/// NVIDIA Parakeet Unified EN 0.6B via the same transcribe.cpp worker.
+fn transcribe_parakeet_unified(
+    config: &SttEngineConfig,
+    model_dir: &Path,
+    wav_path: &Path,
+    descriptor: &ModelDescriptor,
+) -> Result<String> {
+    transcribe_tcpp_gguf(
+        config,
+        model_dir,
+        wav_path,
+        descriptor,
+        find_parakeet_unified_gguf,
+        "Parakeet Unified EN",
+    )
+}
+
+/// FunAudioLLM SenseVoice-Small (GGUF) via the same transcribe.cpp worker.
+fn transcribe_sensevoice_gguf(
+    config: &SttEngineConfig,
+    model_dir: &Path,
+    wav_path: &Path,
+    descriptor: &ModelDescriptor,
+) -> Result<String> {
+    transcribe_tcpp_gguf(
+        config,
+        model_dir,
+        wav_path,
+        descriptor,
+        find_sensevoice_gguf,
+        "SenseVoice-Small",
+    )
+}
+
+/// Shared transcribe.cpp GGUF path (Qwen3-ASR, Cohere Transcribe, Parakeet
+/// Unified, SenseVoice-Small): try every
 /// available engine binary in priority order, `finder` resolving the weights.
 fn transcribe_tcpp_gguf(
     config: &SttEngineConfig,
@@ -2258,13 +2329,33 @@ fn transcribe_tcpp_gguf(
     finder: fn(&Path) -> Result<PathBuf>,
     label: &str,
 ) -> Result<String> {
-    let candidates = engine_candidates(config.nemotron_path.clone(), &config.nemotron_fallbacks);
+    let mut candidates = engine_candidates(config.nemotron_path.clone(), &config.nemotron_fallbacks);
     if candidates.is_empty() {
         anyhow::bail!(
             "{} engine not found — install the model from Settings → Models \
              (the transcribe.cpp worker ships with the app)",
             label
         );
+    }
+    // Explicit Runtime (CPU/Vulkan): only the one-shot transcribe-cli parses
+    // --backend/--threads/--n-ctx — the Handy launcher (nemotron_engine.exe)
+    // ignores argv entirely and loads transcribe.dll with its own defaults.
+    // When the user picked a backend explicitly, try CLI binaries first
+    // (stable order otherwise); Auto keeps the fast persistent worker.
+    let explicit_backend = descriptor.params().iter().any(|p| p.key == "backend")
+        && {
+            let b = param(descriptor, "backend").trim().to_lowercase();
+            !b.is_empty() && b != "auto"
+        };
+    if explicit_backend {
+        candidates.sort_by_key(|p| {
+            let stem = p.file_stem().and_then(|f| f.to_str()).unwrap_or("");
+            if stem == "transcribe-cli" || stem == "transcribe" {
+                0
+            } else {
+                1
+            }
+        });
     }
     let mut last: Option<anyhow::Error> = None;
     for cli in &candidates {
@@ -2295,7 +2386,7 @@ fn transcribe_tcpp_gguf_with(
     let is_tcpp_cli = stem == "transcribe-cli" || stem == "transcribe";
 
     if is_tcpp_cli {
-        let thread_n = param_int(descriptor, "threads").clamp(1, 16);
+        let thread_n = param_threads_auto(descriptor);
         let ctx_n = param_int(descriptor, "ctx").clamp(0, 32768);
         info!(
             "{} via transcribe-cli {:?} gguf={:?} threads={} ctx={}",
@@ -2363,6 +2454,10 @@ fn transcribe_tcpp_gguf_with(
     if needs_spawn {
         *guard = Some(spawn_parakeet_session(cli, &worker_args)?);
     }
+    info!(
+        "{} via transcribe.cpp worker {:?} gguf={:?} args={:?}",
+        label, cli, gguf, worker_args
+    );
 
     let session = guard
         .as_mut()
@@ -2449,6 +2544,40 @@ fn find_cohere_gguf(model_dir: &Path) -> Result<PathBuf> {
         return Ok(p.clone());
     }
     anyhow::bail!("No Cohere Transcribe *.gguf model file found in {:?}", model_dir)
+}
+
+/// Generic transcribe.cpp GGUF finder: int4 default first, then higher quants
+/// (int8 last); any file with the published prefix as a final fallback.
+fn find_tcpp_gguf_by_prefix(model_dir: &Path, prefix: &str, label: &str) -> Result<PathBuf> {
+    let entries: Vec<PathBuf> = std::fs::read_dir(model_dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let has_prefix = |p: &PathBuf, suffix: &str| {
+        p.file_name()
+            .map(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with(prefix) && n.ends_with(suffix)
+            })
+            .unwrap_or(false)
+    };
+    for quant in crate::models::catalog::TCPP_QUANTS {
+        let suffix = format!("-{}.gguf", quant);
+        if let Some(p) = entries.iter().find(|p| has_prefix(p, &suffix)) {
+            return Ok(p.clone());
+        }
+    }
+    if let Some(p) = entries.iter().find(|p| has_prefix(p, ".gguf")) {
+        return Ok(p.clone());
+    }
+    anyhow::bail!("No {} *.gguf model file found in {:?}", label, model_dir)
+}
+
+fn find_parakeet_unified_gguf(model_dir: &Path) -> Result<PathBuf> {
+    find_tcpp_gguf_by_prefix(model_dir, "parakeet-unified-en-0.6b-", "Parakeet Unified EN")
+}
+
+fn find_sensevoice_gguf(model_dir: &Path) -> Result<PathBuf> {
+    find_tcpp_gguf_by_prefix(model_dir, "SenseVoiceSmall-", "SenseVoice-Small")
 }
 
 /// Liquid AI LFM3-Audio-2B via llama.cpp's `llama cli` (one-shot, offline).
