@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.0.0-alpha.79] — 2026-12-11
+
+### Desktop — Added
+- **Whisper Small (GGUF, 242M)** — the other ~250M-class model, now alongside SenseVoice-Small in the catalog: OpenAI Whisper Small via the transcribe.cpp v0.6.0 engine (Handy GGUF port), 99 languages with in-model detection. Same proven wiring as the other GGUF cards: int4–int8 weights (Q4_K_M 164 MB default … Q8_0 257 MB) and the Runtime dropdown (Auto/CPU/Vulkan) — one file runs on GPU or CPU.
+
 ## [2.0.0-alpha.78] — 2026-12-11
 
 ### Desktop — Added

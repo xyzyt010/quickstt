@@ -478,6 +478,9 @@ pub fn transcribe_with_language(
         EngineFamily::SenseVoiceGguf => {
             transcribe_sensevoice_gguf(config, &model_dir, wav_path, descriptor)
         }
+        EngineFamily::WhisperGguf => {
+            transcribe_whisper_gguf(config, &model_dir, wav_path, descriptor)
+        }
         EngineFamily::Lfm3Audio => transcribe_lfm3_audio(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Whistle => transcribe_whistle(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Canary => transcribe_canary(config, &model_dir, wav_path, language, descriptor),
@@ -2318,6 +2321,23 @@ fn transcribe_sensevoice_gguf(
     )
 }
 
+/// OpenAI Whisper Small (GGUF) via the same transcribe.cpp worker.
+fn transcribe_whisper_gguf(
+    config: &SttEngineConfig,
+    model_dir: &Path,
+    wav_path: &Path,
+    descriptor: &ModelDescriptor,
+) -> Result<String> {
+    transcribe_tcpp_gguf(
+        config,
+        model_dir,
+        wav_path,
+        descriptor,
+        find_whisper_gguf,
+        "Whisper Small",
+    )
+}
+
 /// Shared transcribe.cpp GGUF path (Qwen3-ASR, Cohere Transcribe, Parakeet
 /// Unified, SenseVoice-Small): try every
 /// available engine binary in priority order, `finder` resolving the weights.
@@ -2578,6 +2598,10 @@ fn find_parakeet_unified_gguf(model_dir: &Path) -> Result<PathBuf> {
 
 fn find_sensevoice_gguf(model_dir: &Path) -> Result<PathBuf> {
     find_tcpp_gguf_by_prefix(model_dir, "SenseVoiceSmall-", "SenseVoice-Small")
+}
+
+fn find_whisper_gguf(model_dir: &Path) -> Result<PathBuf> {
+    find_tcpp_gguf_by_prefix(model_dir, "whisper-small-", "Whisper Small")
 }
 
 /// Liquid AI LFM3-Audio-2B via llama.cpp's `llama cli` (one-shot, offline).

@@ -169,6 +169,7 @@ fn install_model(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<
         EngineFamily::Cohere => install_cohere(desc, state),
         EngineFamily::ParakeetUnified => install_parakeet_unified(desc, state),
         EngineFamily::SenseVoiceGguf => install_sensevoice_gguf(desc, state),
+        EngineFamily::WhisperGguf => install_whisper_gguf(desc, state),
         EngineFamily::Lfm3Audio => install_lfm3_audio(desc, state),
         EngineFamily::Whistle => install_whistle(desc, state),
         EngineFamily::Canary => install_canary(desc, state),
@@ -1128,6 +1129,7 @@ const COHERE_REPO_NANO: &str = "handy-computer/cohere-transcribe-2.0-nano-gguf";
 const COHERE_REPO_2B: &str = "handy-computer/cohere-transcribe-2.0-gguf";
 const PARAKEET_UNIFIED_REPO: &str = "handy-computer/parakeet-unified-en-0.6b-gguf";
 const SENSEVOICE_GGUF_REPO: &str = "handy-computer/SenseVoiceSmall-gguf";
+const WHISPER_GGUF_REPO: &str = "handy-computer/whisper-small-gguf";
 
 /// Read the user's int4..int8 choice now (the lock is released before any
 /// download work so the UI thread never blocks on us).
@@ -1230,6 +1232,19 @@ fn install_sensevoice_gguf(
         &file,
         "SenseVoiceSmall-",
         "SenseVoice-Small",
+    )
+}
+
+fn install_whisper_gguf(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<()> {
+    let quant = tcpp_quant_of(desc, state)?;
+    let file = catalog::whisper_gguf_name(&desc.model_dir, quant);
+    install_tcpp_gguf(
+        desc,
+        state,
+        WHISPER_GGUF_REPO,
+        &file,
+        "whisper-small-",
+        "Whisper Small",
     )
 }
 

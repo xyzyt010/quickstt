@@ -39,7 +39,7 @@ impl ModelDescriptor {
             Nemotron => vec![threads_param(), ctx_param()],
             Qwen3Asr => vec![threads_param(), ctx_param()],
             Cohere => vec![threads_param(), ctx_param(), cohere_quant_param(), backend_param()],
-            ParakeetUnified | SenseVoiceGguf => {
+            ParakeetUnified | SenseVoiceGguf | WhisperGguf => {
                 vec![threads_param(), ctx_param(), tcpp_quant_param(), backend_param()]
             }
             Whistle => vec![threads_param(), mode_param()],
@@ -168,6 +168,13 @@ pub fn sensevoice_gguf_name(_model_dir: &str, quant: &str) -> String {
     format!("SenseVoiceSmall-{quant}.gguf")
 }
 
+/// GGUF filename for Whisper-Small: model_dir "whisper/whisper-small" +
+/// "Q5_K_M" → "whisper-small-Q5_K_M.gguf" (Handy's published naming).
+pub fn whisper_gguf_name(model_dir: &str, quant: &str) -> String {
+    let stem = model_dir.rsplit('/').next().unwrap_or(model_dir);
+    format!("{stem}-{quant}.gguf")
+}
+
 /// Runtime for engines that can run on more than the CPU. The transcribe.cpp
 /// backend picks the device itself ("Auto": Vulkan GPU when the shipped
 /// build has the backend and a device exists, else CPU); explicit choices
@@ -288,6 +295,10 @@ pub enum EngineFamily {
     /// transcribe.cpp GGUF worker. Distinct from the ONNX `SenseVoice` card:
     /// this one runs the GGUF on GPU (Vulkan) or CPU via transcribe.cpp.
     SenseVoiceGguf,
+    /// OpenAI Whisper Small (242M, 99 languages) via the transcribe.cpp GGUF
+    /// worker (Handy port). Same quant/runtime story as the other GGUF cards;
+    /// distinct from the whisper.cpp GGML cards (WhisperCpp family).
+    WhisperGguf,
     /// Cactus Whistle (Apache-2.0): a single 16.9 MB `.cact` container run by
     /// the Cactus engine CLI. Offline, CPU-only, 7 languages with language
     /// detection. One-shot process per utterance (no idle RAM to release).
@@ -362,6 +373,7 @@ impl EngineFamily {
             EngineFamily::Cohere => "cohere-transcribe",
             EngineFamily::ParakeetUnified => "parakeet-unified-en",
             EngineFamily::SenseVoiceGguf => "sensevoice-gguf",
+            EngineFamily::WhisperGguf => "whisper-gguf",
             EngineFamily::Whistle => "cactus-whistle",
             EngineFamily::Canary => "canary",
             EngineFamily::Photon => "photon",
@@ -519,6 +531,19 @@ pub fn all_descriptors() -> Vec<ModelDescriptor> {
             accuracy: 90,
             speed: 97,
             blurb: "234M • ZH/EN/JA/KO/Yue • int4–int8 weights, GPU or CPU".into(),
+            gpu_only: false,
+        },
+        // OpenAI Whisper Small — GGUF port by Handy for transcribe.cpp (MIT).
+        // 242M multilingual; same quant/runtime story as the cards above.
+        ModelDescriptor {
+            name: "Whisper Small (GGUF)".into(),
+            engine_family: EngineFamily::WhisperGguf,
+            model_dir: "whisper/whisper-small".into(),
+            size_mb: 164,
+            widget_selectable: true,
+            accuracy: 88,
+            speed: 95,
+            blurb: "242M • 99 languages • int4–int8 weights, GPU or CPU".into(),
             gpu_only: false,
         },
         // Cactus Whistle — Cactus Compute (Apache-2.0). A single 16.9 MB
@@ -929,6 +954,20 @@ pub fn is_model_installed(desc: &ModelDescriptor) -> bool {
                 || complete(&sensevoice_gguf_name(&desc.model_dir, "Q6_K"), mb * 1_000_000)
                 || complete(&sensevoice_gguf_name(&desc.model_dir, "Q8_0"), mb * 1_200_000)
         }
+        EngineFamily::WhisperGguf => {
+            let complete = |name: &str, min: u64| {
+                model_path
+                    .join(name)
+                    .metadata()
+                    .map(|m| m.len() >= min)
+                    .unwrap_or(false)
+            };
+            let mb = desc.size_mb as u64;
+            complete(&whisper_gguf_name(&desc.model_dir, "Q4_K_M"), mb * 800_000)
+                || complete(&whisper_gguf_name(&desc.model_dir, "Q5_K_M"), mb * 900_000)
+                || complete(&whisper_gguf_name(&desc.model_dir, "Q6_K"), mb * 1_000_000)
+                || complete(&whisper_gguf_name(&desc.model_dir, "Q8_0"), mb * 1_200_000)
+        }
         EngineFamily::Lfm3Audio => {
             // BOTH halves must be on disk: the speech LLM GGUF and an mmproj
             // (audio encoder). The mmproj may be ANY quant — Liquid ships
@@ -1179,7 +1218,10 @@ pub fn supported_languages(desc: &ModelDescriptor) -> Vec<String> {
     // Qwen3-ASR auto-detects among 30 languages; this transcribe.cpp port
     // rejects explicit hints (TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE), so "Auto"
     // is the only valid selection.
-    if matches!(desc.engine_family, EngineFamily::Qwen3Asr | EngineFamily::Cohere) {
+    if matches!(
+        desc.engine_family,
+        EngineFamily::Qwen3Asr | EngineFamily::Cohere | EngineFamily::WhisperGguf
+    ) {
         return vec!["Auto".to_string()];
     }
     // Parakeet Unified EN is English-only (bare-bcp47 "en" in the port; the
@@ -1275,6 +1317,7 @@ pub fn models_for_hardware(
                     || d.name.contains("Cohere Transcribe")
                     || d.name.contains("Parakeet Unified")
                     || d.name.contains("SenseVoice-Small (GGUF)")
+                    || d.name.contains("Whisper Small (GGUF)")
                     || d.name.contains("Whistle")
                     || d.name.contains("LFM3-Audio")
                     // Cloud models run identically on GPU and CPU machines.
@@ -1822,6 +1865,11 @@ mod tests {
                 "sensevoice-gguf",
                 "SenseVoiceSmall-Q5_K_M.gguf",
             ),
+            (
+                EngineFamily::WhisperGguf,
+                "whisper-gguf",
+                "whisper-small-Q5_K_M.gguf",
+            ),
         ];
         for (family, display, expected_file) in cases {
             let d = all_descriptors()
@@ -1848,10 +1896,12 @@ mod tests {
                 d.params().iter().any(|p| p.key == "backend"),
                 "tcpp GGUF exposes the Runtime (backend) dropdown"
             );
-            let file = if family == EngineFamily::ParakeetUnified {
-                parakeet_unified_gguf_name(&d.model_dir, "Q5_K_M")
-            } else {
-                sensevoice_gguf_name(&d.model_dir, "Q5_K_M")
+            let file = match family {
+                EngineFamily::ParakeetUnified => {
+                    parakeet_unified_gguf_name(&d.model_dir, "Q5_K_M")
+                }
+                EngineFamily::WhisperGguf => whisper_gguf_name(&d.model_dir, "Q5_K_M"),
+                _ => sensevoice_gguf_name(&d.model_dir, "Q5_K_M"),
             };
             assert_eq!(file, expected_file);
         }
@@ -1869,6 +1919,11 @@ mod tests {
             .find(|x| x.engine_family == EngineFamily::SenseVoiceGguf)
             .unwrap();
         assert_eq!(supported_languages(&sv)[0], "Auto");
+        let wg = all_descriptors()
+            .into_iter()
+            .find(|x| x.engine_family == EngineFamily::WhisperGguf)
+            .unwrap();
+        assert_eq!(supported_languages(&wg), vec!["Auto".to_string()]);
     }
 
     #[test]
