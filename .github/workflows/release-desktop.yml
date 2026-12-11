@@ -52,8 +52,8 @@ jobs:
         run: |
           cargo build --release
           mkdir -p ../quickstt-rust/target/release/tools/parakeet
-          cp -f target/release/parakeet_engine ../quickstt-rust/target/release/tools/parakeet/
-          file ../quickstt-rust/target/release/tools/parakeet/parakeet_engine
+          cp -f target/release/parakeet_engine ../quickstt-rust/target/release/tools/parakeet/quickstt-parakeet-engine
+          file ../quickstt-rust/target/release/tools/parakeet/quickstt-parakeet-engine
       - name: Stage wakeword models for tarball
         run: |
           mkdir -p quickstt-rust/target/release/wakeword_models
@@ -142,9 +142,9 @@ jobs:
           QVAC_BIN="$(find build-parakeet -maxdepth 4 -type f -name parakeet | head -1)"
           [ -n "$QVAC_BIN" ] || { echo "parakeet binary not found"; find build-parakeet -maxdepth 4 -type f | head -20; exit 1; }
           mkdir -p "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet"
-          cp -f "$QVAC_BIN" "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/parakeet"
+          cp -f "$QVAC_BIN" "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/quickstt-qvac-parakeet"
           cp -f ggml-install/lib/libggml*.so* "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/" || true
-          file "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/parakeet"
+          file "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/quickstt-qvac-parakeet"
           ls -lh "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/"
       # The legacy Qt/C++ build products (quickstt-app, stt_service) are no
       # longer shipped: they aren't exec'd by the Rust Slint app and aren't
@@ -178,7 +178,7 @@ jobs:
           mkdir -p dist/AppDir/usr/bin/tools/lfm3_audio
           cp -f target/release/tools/lfm3_audio/llama-cli dist/AppDir/usr/bin/tools/lfm3_audio/ 2>/dev/null || true
           mkdir -p dist/AppDir/usr/bin/tools/qvac_parakeet
-          cp -f target/release/tools/qvac_parakeet/parakeet dist/AppDir/usr/bin/tools/qvac_parakeet/ 2>/dev/null || true
+          cp -f target/release/tools/qvac_parakeet/quickstt-qvac-parakeet dist/AppDir/usr/bin/tools/qvac_parakeet/ 2>/dev/null || true
           cp -f target/release/tools/qvac_parakeet/libggml*.so* dist/AppDir/usr/bin/tools/qvac_parakeet/ 2>/dev/null || true
           cp -f assets/Inter-VariableFont.ttf dist/AppDir/usr/bin/Inter-VariableFont.ttf 2>/dev/null || true
           cp -f assets/MaterialSymbolsOutlined.ttf dist/AppDir/usr/bin/MaterialSymbolsOutlined.ttf 2>/dev/null || true
@@ -245,8 +245,8 @@ jobs:
         run: |
           cargo build --release
           mkdir -p ../quickstt-rust/target/release/tools/parakeet
-          cp -f target/release/parakeet_engine ../quickstt-rust/target/release/tools/parakeet/
-          file ../quickstt-rust/target/release/tools/parakeet/parakeet_engine
+          cp -f target/release/parakeet_engine ../quickstt-rust/target/release/tools/parakeet/quickstt-parakeet-engine
+          file ../quickstt-rust/target/release/tools/parakeet/quickstt-parakeet-engine
       - name: Stage wakeword models for tarball
         run: |
           mkdir -p quickstt-rust/target/release/wakeword_models
@@ -317,9 +317,9 @@ jobs:
           QVAC_BIN="$(find build-parakeet -maxdepth 4 -type f -name parakeet | head -1)"
           [ -n "$QVAC_BIN" ] || { echo "parakeet binary not found"; exit 1; }
           mkdir -p "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet"
-          cp -f "$QVAC_BIN" "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/parakeet"
+          cp -f "$QVAC_BIN" "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/quickstt-qvac-parakeet"
           cp -f ggml-install/lib/libggml*.so* "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/" || true
-          file "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/parakeet"
+          file "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/quickstt-qvac-parakeet"
       - name: Stage aarch64 tarball payload
         working-directory: quickstt-rust
         run: |
@@ -415,7 +415,7 @@ jobs:
           $dst = Join-Path $env:GITHUB_WORKSPACE 'tools\qvac_parakeet'
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
           $bin = Get-ChildItem build-parakeet -Recurse -File -Filter 'parakeet.exe' | Select-Object -First 1
-          Copy-Item $bin.FullName (Join-Path $dst 'parakeet.exe') -Force
+          Copy-Item $bin.FullName (Join-Path $dst 'quickstt-qvac-parakeet.exe') -Force
           foreach ($cand in @((Join-Path $install 'bin'), (Join-Path $install 'bin\Release'))) {
             if (Test-Path $cand) { Get-ChildItem $cand -File | Copy-Item -Destination $dst -Force }
           }

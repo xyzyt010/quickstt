@@ -2074,7 +2074,11 @@ pub fn quit_app() {
     kill_image("stt_service.exe");
     kill_image("quickstt_popup.exe");
     kill_image("parakeet_engine.exe");
+    kill_image("quickstt-parakeet-engine.exe");
     kill_image("nemotron_engine.exe");
+    kill_image("quickstt-stt-worker.exe");
+    kill_image("quickstt-qvac-parakeet.exe");
+    kill_image("parakeet.exe");
     kill_image("transcribe-cli.exe");
     kill_image("sherpa-onnx-offline.exe");
     kill_image("whisper-cli.exe");

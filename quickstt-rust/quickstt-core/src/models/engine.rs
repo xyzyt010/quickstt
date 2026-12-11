@@ -134,7 +134,14 @@ impl SttEngineConfig {
             exe_dir.join(format!("sherpa-onnx-offline{}", exe_ext)),
         ];
         
+        // Staged name carries the QuickSTT prefix so the resident worker is
+        // identifiable (and its RAM attributable) in Task Manager; the old
+        // upstream name remains a fallback for dev/third_party builds.
         let parakeet_candidates = [
+            bundled_tools.join(format!("parakeet/quickstt-parakeet-engine{}", exe_ext)),
+            exe_dir.join(format!("tools/parakeet/quickstt-parakeet-engine{}", exe_ext)),
+            models_root.join(format!("runtimes/parakeet/quickstt-parakeet-engine{}", exe_ext)),
+            PathBuf::from(format!("/usr/lib/quickstt/tools/parakeet/quickstt-parakeet-engine{}", exe_ext)),
             bundled_tools.join(format!("parakeet/parakeet_engine{}", exe_ext)),
             exe_dir.join(format!("tools/parakeet/parakeet_engine{}", exe_ext)),
             models_root.join(format!("runtimes/parakeet/parakeet_engine{}", exe_ext)),
@@ -142,8 +149,14 @@ impl SttEngineConfig {
         ];
 
         // QVAC parakeet engine (TranscribePsy2 GGUFs). Ships under
-        // tools/qvac_parakeet next to its ggml shared libraries.
+        // tools/qvac_parakeet next to its ggml shared libraries, staged as
+        // quickstt-qvac-parakeet (Task Manager identity); plain `parakeet`
+        // remains a dev-build fallback.
         let qvac_candidates = [
+            bundled_tools.join(format!("qvac_parakeet/quickstt-qvac-parakeet{}", exe_ext)),
+            exe_dir.join(format!("tools/qvac_parakeet/quickstt-qvac-parakeet{}", exe_ext)),
+            models_root.join(format!("runtimes/qvac_parakeet/quickstt-qvac-parakeet{}", exe_ext)),
+            PathBuf::from(format!("/usr/lib/quickstt/tools/qvac_parakeet/quickstt-qvac-parakeet{}", exe_ext)),
             bundled_tools.join(format!("qvac_parakeet/parakeet{}", exe_ext)),
             exe_dir.join(format!("tools/qvac_parakeet/parakeet{}", exe_ext)),
             models_root.join(format!("runtimes/qvac_parakeet/parakeet{}", exe_ext)),
@@ -166,6 +179,11 @@ impl SttEngineConfig {
         // Q4_K_M is the working CPU quant (Q8_0 decodes to all-<unk> in the
         // shipped GGUF); the worker resolves the file inside model_dir.
         let nemotron_candidates = [
+            // Staged launcher name (Task Manager identity); the upstream
+            // nemotron_engine name stays as a fallback below.
+            bundled_tools.join(format!("nemotron/quickstt-stt-worker{}", exe_ext)),
+            exe_dir.join(format!("tools/nemotron/quickstt-stt-worker{}", exe_ext)),
+            exe_dir.join(format!("quickstt-stt-worker{}", exe_ext)),
             bundled_tools.join(format!("nemotron/nemotron_engine{}", exe_ext)),
             exe_dir.join(format!("tools/nemotron/nemotron_engine{}", exe_ext)),
             exe_dir.join(format!("nemotron_engine{}", exe_ext)),
@@ -912,6 +930,9 @@ fn newest_wav_in_directory(dir: &Path) -> Option<PathBuf> {
 fn parakeet_engine_candidates(exe_dir: &Path) -> Vec<PathBuf> {
     let ext = if cfg!(target_os = "windows") { ".exe" } else { "" };
     let mut out = vec![
+        exe_dir.join(format!("tools/parakeet/quickstt-parakeet-engine{}", ext)),
+        exe_dir.join(format!("quickstt-parakeet-engine{}", ext)),
+        PathBuf::from(format!("/usr/lib/quickstt/tools/parakeet/quickstt-parakeet-engine{}", ext)),
         exe_dir.join(format!("tools/parakeet/parakeet_engine{}", ext)),
         exe_dir.join(format!("parakeet_engine{}", ext)),
         PathBuf::from(format!("/usr/lib/quickstt/tools/parakeet/parakeet_engine{}", ext)),
@@ -2157,10 +2178,49 @@ fn transcribe_nemotron(
     language: &str,
     descriptor: &ModelDescriptor,
 ) -> Result<String> {
-    let cli = config.nemotron_path.as_ref().context(
-        "Nemotron engine not found — install the Nemotron 3.5 ASR Streaming 0.6B model \
-         from Settings → Models (the transcribe.cpp CLI ships with the app)",
-    )?;
+    // Settings adherence (same rule as the other TCPP families): the Handy
+    // launcher ignores argv, so an explicit Threads/Ctx override routes to
+    // transcribe-cli first (the only binary that parses them); otherwise
+    // the persistent worker stays primary. Fallback loop: a crashing CLI
+    // (known on some CPUs for this RNNT) still lands on the worker.
+    let mut candidates =
+        engine_candidates(config.nemotron_path.clone(), &config.nemotron_fallbacks);
+    if candidates.is_empty() {
+        anyhow::bail!(
+            "Nemotron engine not found — install the Nemotron 3.5 ASR Streaming 0.6B model \
+             from Settings → Models (the transcribe.cpp CLI ships with the app)"
+        );
+    }
+    if param_overridden(descriptor, "threads") || param_overridden(descriptor, "ctx") {
+        candidates.sort_by_key(|p| {
+            let stem = p.file_stem().and_then(|f| f.to_str()).unwrap_or("");
+            if stem == "transcribe-cli" || stem == "transcribe" {
+                0
+            } else {
+                1
+            }
+        });
+    }
+    let mut last: Option<anyhow::Error> = None;
+    for cli in &candidates {
+        match transcribe_nemotron_with(cli, model_dir, wav_path, language, descriptor) {
+            Ok(t) => return Ok(t),
+            Err(e) => {
+                warn!("Nemotron engine {:?} failed: {:#}", cli, e);
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.expect("candidate list is not empty"))
+}
+
+fn transcribe_nemotron_with(
+    cli: &Path,
+    model_dir: &Path,
+    wav_path: &Path,
+    language: &str,
+    descriptor: &ModelDescriptor,
+) -> Result<String> {
     let stem = cli.file_stem().and_then(|f| f.to_str()).unwrap_or("");
     let is_tcpp_cli = stem == "transcribe-cli" || stem == "transcribe";
 
@@ -2171,7 +2231,7 @@ fn transcribe_nemotron(
     // used to reach the worker verbatim, which it rejects.
     let lang_code = crate::models::catalog::nemotron_locale_code(language);
 
-    let thread_n = param_int(descriptor, "threads").clamp(1, 16);
+    let thread_n = param_threads_auto(descriptor);
     let ctx_n = param_int(descriptor, "ctx");
     info!("Nemotron: user-tuned threads={} ctx={}", thread_n, ctx_n);
 
@@ -3106,6 +3166,56 @@ fn transcribe_canary(
     }
     let load_path: PathBuf =
         find_canary_gguf(model_dir).unwrap_or_else(|_| model_dir.to_path_buf());
+    // Settings adherence (same rule as Nemotron/Cohere): explicit Threads/
+    // Ctx/Translate overrides route to transcribe-cli, the only binary that
+    // parses them — the Handy launcher ignores argv. No override → worker.
+    if param_overridden(descriptor, "threads")
+        || param_overridden(descriptor, "ctx")
+        || param_overridden(descriptor, "translate")
+    {
+        let mut cands = engine_candidates(config.nemotron_path.clone(), &config.nemotron_fallbacks);
+        cands.retain(|p| {
+            let s = p.file_stem().and_then(|f| f.to_str()).unwrap_or("");
+            s == "transcribe-cli" || s == "transcribe"
+        });
+        if let Some(cli_bin) = cands.first() {
+            let gguf = find_canary_gguf(model_dir)?;
+            info!(
+                "Canary via transcribe-cli {:?} gguf={:?} lang={}",
+                cli_bin, gguf, lang_code
+            );
+            let mut nc = Command::new(cli_bin);
+            no_window(&mut nc);
+            nc.arg("-m")
+                .arg(&gguf)
+                .arg("--threads")
+                .arg(param_threads_auto(descriptor).to_string())
+                .arg("--n-ctx")
+                .arg(param_int(descriptor, "ctx").to_string())
+                .arg("--language")
+                .arg(lang_code);
+            if param_bool(descriptor, "translate") {
+                nc.arg("--translate");
+            }
+            let output = nc
+                .arg(wav_path)
+                .output()
+                .context("Failed to run transcribe-cli (Canary)")?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!("transcribe-cli (Canary) error: {}", stderr);
+                anyhow::bail!("transcribe-cli failed (Canary): {}", stderr);
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(line) = text
+                .lines()
+                .find_map(|l| l.trim_start().strip_prefix("text:"))
+            {
+                return Ok(line.trim().to_string());
+            }
+            return Ok(clean_nemotron_text(&text));
+        }
+    }
     let mut guard = CANARY_SESSION
         .lock()
         .map_err(|_| anyhow::anyhow!("Canary session lock poisoned"))?;
