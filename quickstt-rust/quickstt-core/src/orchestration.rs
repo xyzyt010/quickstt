@@ -1664,7 +1664,16 @@ impl AppOrchestrator {
                         // Fresh session, fresh health: a stale SATURATED/DEAD
                         // from the last turn must not fire the turn-end "!"
                         // for a session that hasn't published health yet.
-                        s.input_health = crate::audio::conditioner::HEALTH_OK;
+                        s.input_health = {
+                            #[cfg(feature = "audio-capture")]
+                            {
+                                crate::audio::conditioner::HEALTH_OK
+                            }
+                            #[cfg(not(feature = "audio-capture"))]
+                            {
+                                HEALTH_OK
+                            }
+                        };
                         s.assistant_mode_active = false;
                         s.sleepword_triggered = false;
                         s.closing_audio
@@ -1687,7 +1696,16 @@ impl AppOrchestrator {
                         s.status_message = "Agentic listening…".into();
                         s.model_offloaded = false;
                         s.session_saw_speech = false;
-                        s.input_health = crate::audio::conditioner::HEALTH_OK;
+                        s.input_health = {
+                            #[cfg(feature = "audio-capture")]
+                            {
+                                crate::audio::conditioner::HEALTH_OK
+                            }
+                            #[cfg(not(feature = "audio-capture"))]
+                            {
+                                HEALTH_OK
+                            }
+                        };
                         s.assistant_mode_active = true;
                         s.sleepword_triggered = false;
                         s.closing_audio

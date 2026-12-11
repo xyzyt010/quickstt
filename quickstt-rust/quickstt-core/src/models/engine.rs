@@ -332,13 +332,21 @@ fn param_int(desc: &ModelDescriptor, key: &str) -> i32 {
 /// override when one exists, else the machine's parallelism (2..=8). The
 /// static default of 4 underuses modern CPUs and was the transcribe.cpp
 /// models' main CPU-latency knob. Explicit choices always win.
-fn param_threads_auto(desc: &ModelDescriptor) -> i32 {
-    let scoped = format!("{}|threads", desc.model_dir);
-    let overridden = LATEST_MODEL_PARAMS
+/// True when the user has explicitly saved a value for this model param
+/// (vs the descriptor default). Settings adherence: the Handy launcher
+/// (`nemotron_engine.exe`) ignores argv entirely, so an explicit Threads/
+/// Ctx choice only takes effect on the transcribe-cli path — the TCPP
+/// dispatcher prefers the CLI whenever an override exists.
+fn param_overridden(desc: &ModelDescriptor, key: &str) -> bool {
+    let scoped = format!("{}|{}", desc.model_dir, key);
+    LATEST_MODEL_PARAMS
         .lock()
         .map(|m| m.contains_key(&scoped))
-        .unwrap_or(false);
-    if overridden {
+        .unwrap_or(false)
+}
+
+fn param_threads_auto(desc: &ModelDescriptor) -> i32 {
+    if param_overridden(desc, "threads") {
         param_int(desc, "threads").clamp(1, 16)
     } else {
         std::thread::available_parallelism()
@@ -938,6 +946,11 @@ struct ParakeetSession {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     loaded_model_dir: Option<PathBuf>,
+    /// Exact GGUF file the worker loaded (TCPP-family sessions). The dir
+    /// guard alone misses quant switches inside one model dir — the file
+    /// guard makes a quant change reload instead of silently keeping the
+    /// old weights resident.
+    loaded_file: Option<PathBuf>,
     exe_path: PathBuf,
     /// Argv the worker was spawned with (session-level knobs like threads
     /// and ctx). Used to respawn when the user changes those settings.
@@ -1180,6 +1193,7 @@ fn spawn_parakeet_session(exe: &Path, worker_args: &[String]) -> Result<Parakeet
         stdin,
         stdout: BufReader::new(stdout),
         loaded_model_dir: None,
+        loaded_file: None,
         exe_path: exe.to_path_buf(),
         worker_args: worker_args.to_vec(),
     })
@@ -2246,7 +2260,9 @@ fn transcribe_nemotron(
         .unwrap_or_else(|| model_dir.to_path_buf());
     let load_key = load_path.clone();
     let lang_arg = lang_code.clone();
-    if session.loaded_model_dir.as_deref() != Some(model_dir) {
+    if session.loaded_model_dir.as_deref() != Some(model_dir)
+        || session.loaded_file.as_deref() != Some(load_path.as_path())
+    {
         let response = parakeet_request(
             session,
             json!({
@@ -2257,6 +2273,7 @@ fn transcribe_nemotron(
         )?;
         ensure_parakeet_ok(response, "load")?;
         session.loaded_model_dir = Some(model_dir.to_path_buf());
+        session.loaded_file = Some(load_path.clone());
         // Remember the resolved file for diagnostics (session key stays dir).
         let _ = load_key;
     }
@@ -2478,17 +2495,21 @@ fn transcribe_tcpp_gguf(
             label
         );
     }
-    // Explicit Runtime (CPU/Vulkan): only the one-shot transcribe-cli parses
-    // --backend/--threads/--n-ctx — the Handy launcher (nemotron_engine.exe)
-    // ignores argv entirely and loads transcribe.dll with its own defaults.
-    // When the user picked a backend explicitly, try CLI binaries first
-    // (stable order otherwise); Auto keeps the fast persistent worker.
+    // Explicit Runtime (CPU/Vulkan) — and explicit Threads/Ctx overrides —
+    // route to transcribe-cli first: it is the only binary that parses
+    // --backend/--threads/--n-ctx. The Handy launcher (nemotron_engine.exe)
+    // ignores argv entirely and loads transcribe.dll with its own defaults,
+    // so a user-saved Threads choice must not silently ride the worker.
+    // Auto + no overrides keeps the fast persistent worker.
     let explicit_backend = descriptor.params().iter().any(|p| p.key == "backend")
         && {
             let b = param(descriptor, "backend").trim().to_lowercase();
             !b.is_empty() && b != "auto"
         };
-    if explicit_backend {
+    let prefer_cli = explicit_backend
+        || param_overridden(descriptor, "threads")
+        || param_overridden(descriptor, "ctx");
+    if prefer_cli {
         candidates.sort_by_key(|p| {
             let stem = p.file_stem().and_then(|f| f.to_str()).unwrap_or("");
             if stem == "transcribe-cli" || stem == "transcribe" {
@@ -2604,7 +2625,9 @@ fn transcribe_tcpp_gguf_with(
         .as_mut()
         .with_context(|| format!("{} session was not initialised", label))?;
 
-    if session.loaded_model_dir.as_deref() != Some(model_dir) {
+    if session.loaded_model_dir.as_deref() != Some(model_dir)
+        || session.loaded_file.as_deref() != Some(gguf.as_path())
+    {
         let response = parakeet_request(
             session,
             json!({
@@ -2615,6 +2638,7 @@ fn transcribe_tcpp_gguf_with(
         )?;
         ensure_parakeet_ok(response, "load")?;
         session.loaded_model_dir = Some(model_dir.to_path_buf());
+        session.loaded_file = Some(gguf.clone());
     }
 
     let response = parakeet_request(
@@ -3101,7 +3125,9 @@ fn transcribe_canary(
     let session = guard
         .as_mut()
         .context("Canary session was not initialised")?;
-    if session.loaded_model_dir.as_deref() != Some(model_dir) {
+    if session.loaded_model_dir.as_deref() != Some(model_dir)
+        || session.loaded_file.as_deref() != Some(load_path.as_path())
+    {
         let response = parakeet_request(
             session,
             json!({
@@ -3112,6 +3138,7 @@ fn transcribe_canary(
         )?;
         ensure_parakeet_ok(response, "load")?;
         session.loaded_model_dir = Some(model_dir.to_path_buf());
+        session.loaded_file = Some(load_path.clone());
     }
     let response = parakeet_request(
         session,

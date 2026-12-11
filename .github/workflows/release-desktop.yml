@@ -403,12 +403,12 @@ jobs:
           $install = Join-Path $qvac 'ggml-install'
           $vulkan = @()
           if ($env:VULKAN_SDK) { $vulkan = @('-DGGML_VULKAN=ON'); Write-Host "Vulkan SDK: $env:VULKAN_SDK" } else { Write-Host 'no Vulkan SDK on runner; CPU engine' }
-          cmake -S ggml-src/ggml -B ggml-src/build -G 'Visual Studio 17 2022' -A x64 -DBUILD_SHARED_LIBS=ON -DGGML_LLAMAFILE=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DCMAKE_INSTALL_PREFIX="$install" @vulkan
+          cmake -S ggml-src/ggml -B ggml-src/build -A x64 -DBUILD_SHARED_LIBS=ON -DGGML_LLAMAFILE=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DCMAKE_INSTALL_PREFIX="$install" @vulkan
           if ($LASTEXITCODE -ne 0) { throw 'ggml configure failed' }
           cmake --build ggml-src/build --config Release -j $env:NUMBER_OF_PROCESSORS
           if ($LASTEXITCODE -ne 0) { throw 'ggml build failed' }
           cmake --install ggml-src/build --config Release
-          cmake -S . -B build-parakeet -G 'Visual Studio 17 2022' -A x64 -DCMAKE_PREFIX_PATH="$install" -DSPEECH_BUILD_WHISPER=OFF -DSPEECH_BUILD_TTS=OFF -DSPEECH_BUILD_AUDIOGEN=OFF -DSPEECH_BUILD_PARAKEET=ON -DSPEECH_BUILD_EXECUTABLES=ON
+          cmake -S . -B build-parakeet -A x64 -DCMAKE_PREFIX_PATH="$install" -DSPEECH_BUILD_WHISPER=OFF -DSPEECH_BUILD_TTS=OFF -DSPEECH_BUILD_AUDIOGEN=OFF -DSPEECH_BUILD_PARAKEET=ON -DSPEECH_BUILD_EXECUTABLES=ON
           if ($LASTEXITCODE -ne 0) { throw 'qvac configure failed' }
           cmake --build build-parakeet --config Release -j $env:NUMBER_OF_PROCESSORS
           if ($LASTEXITCODE -ne 0) { throw 'qvac build failed' }
