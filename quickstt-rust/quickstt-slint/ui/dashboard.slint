@@ -478,6 +478,26 @@ export component DashboardWidget inherits Window {
     callback add-agentic-model(string);
     callback set-agentic-prompt(string);
     callback reset-agentic-prompt();
+    // ── External agent harness (voice commands; see models::harness) ──
+    in property <[string]> harness-kinds: [];
+    in property <int> harness-kind-index: 0;
+    in property <string> harness-binary-hint: "";
+    in property <string> harness-binary: "";
+    in property <string> harness-workdir: "";
+    in property <string> harness-args: "";
+    in property <string> harness-model: "";
+    in property <string> harness-agent: "";
+    in property <bool> harness-auto-approve: false;
+    in property <int> harness-output-index: 0;
+    callback set-harness-kind(string);
+    callback set-harness-binary(string);
+    callback set-harness-workdir(string);
+    callback set-harness-args(string);
+    callback set-harness-model(string);
+    callback set-harness-agent(string);
+    callback set-harness-auto-approve(bool);
+    callback set-harness-output(string);
+    callback test-harness();
     /// Hardware-aware recommended model name (legacy, use `recommend-model`).
     in property <string> recommend-name: "";
     in property <string> recommend-reason: "";
@@ -3065,6 +3085,103 @@ export component DashboardWidget inherits Window {
                                     Button {
                                         text: "Reset to default";
                                         clicked => { root.reset-agentic-prompt(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // External agent harness (voice commands)
+                        Rectangle {
+                            background: #0E0E0E;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #262626;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                Text { text: "External agent (voice commands)"; font-size: 15px; font-weight: 600; color: #FFFFFF; }
+                                Text {
+                                    text: "Instead of the built-in Needle 3, send Ctrl+Alt+Space / agent-wakeword commands to your own OpenCode, Pi, OpenBot or any CLI. The harness runs in the workdir below with its own auth and models — QuickSTT just speaks (and optionally pastes) the answer. Detection only: nothing is bundled. Dictation cleanup above is unchanged.";
+                                    font-size: 13px;
+                                    color: #7A7A7A;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Backend"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    ChevronDropdown {
+                                        model: root.harness-kinds;
+                                        current-index: root.harness-kind-index;
+                                        selected(v) => { root.set-harness-kind(v); }
+                                    }
+                                }
+                                if root.harness-kind-index != 3 && root.harness-kind-index != 0 : HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Binary"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    LineEdit {
+                                        height: 34px;
+                                        text: root.harness-binary;
+                                        placeholder-text: root.harness-binary-hint == "" ? "Full path (optional)" : root.harness-binary-hint;
+                                        edited(t) => { root.set-harness-binary(t); }
+                                    }
+                                }
+                                if root.harness-kind-index != 3 && root.harness-kind-index != 0 : HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Workdir"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    LineEdit {
+                                        height: 34px;
+                                        text: root.harness-workdir;
+                                        placeholder-text: "Project folder the agent runs in";
+                                        edited(t) => { root.set-harness-workdir(t); }
+                                    }
+                                }
+                                if root.harness-kind-index == 1 || root.harness-kind-index == 2 : HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Model"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    LineEdit {
+                                        height: 34px;
+                                        text: root.harness-model;
+                                        placeholder-text: "Blank = harness default model";
+                                        edited(t) => { root.set-harness-model(t); }
+                                    }
+                                }
+                                if root.harness-kind-index == 1 || root.harness-kind-index == 3 : HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Agent"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    LineEdit {
+                                        height: 34px;
+                                        text: root.harness-agent;
+                                        placeholder-text: root.harness-kind-index == 3 ? "OpenBot agent name (blank = first)" : "OpenCode --agent (optional)";
+                                        edited(t) => { root.set-harness-agent(t); }
+                                    }
+                                }
+                                if root.harness-kind-index == 1 || root.harness-kind-index == 2 || root.harness-kind-index == 4 : HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Extra args"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    LineEdit {
+                                        height: 34px;
+                                        text: root.harness-args;
+                                        placeholder-text: "Extra CLI args, space-separated";
+                                        edited(t) => { root.set-harness-args(t); }
+                                    }
+                                }
+                                if root.harness-kind-index == 1 : CheckBox {
+                                    height: 40px;
+                                    text: "Auto-approve OpenCode permission asks (--auto)";
+                                    checked: root.harness-auto-approve;
+                                    toggled => { root.set-harness-auto-approve(self.checked); }
+                                }
+                                if root.harness-kind-index != 0 : HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Answer"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    ChevronDropdown {
+                                        model: ["Speak answer", "Paste answer", "Speak + paste"];
+                                        current-index: root.harness-output-index;
+                                        selected(v) => { root.set-harness-output(v); }
+                                    }
+                                    Button {
+                                        text: "Test harness";
+                                        clicked => { root.test-harness(); }
                                     }
                                 }
                             }

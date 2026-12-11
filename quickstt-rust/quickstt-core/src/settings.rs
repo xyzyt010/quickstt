@@ -137,6 +137,37 @@ pub struct Settings {
     /// System instruction for agentic cleanup.
     #[serde(default = "default_agentic_prompt")]
     pub agentic_prompt: String,
+    /// Voice-command backend: "needle" (built-in, default), "opencode",
+    /// "pi", "openbot" or "custom" (user's own CLI). External backends are
+    /// detected on the user's machine and never bundled — see
+    /// `models::harness`. Dictation cleanup above is unaffected.
+    #[serde(default = "default_agent_backend")]
+    pub agent_backend: String,
+    /// Explicit harness binary path ("" = resolve on PATH / common dirs).
+    #[serde(default)]
+    pub harness_binary: String,
+    /// Working directory the harness runs in (required for opencode/pi/
+    /// custom; OpenBot agents carry their own workspace). "" = invalid.
+    #[serde(default)]
+    pub harness_workdir: String,
+    /// Extra argv for the harness, split on whitespace (no quoting).
+    #[serde(default)]
+    pub harness_args: String,
+    /// Model passthrough ("" = the harness's own default model).
+    #[serde(default)]
+    pub harness_model: String,
+    /// OpenCode `--agent` name, or the OpenBot agent name/id ("" = first).
+    #[serde(default)]
+    pub harness_agent: String,
+    /// Kill deadline for one harness turn, seconds (clamped 10..=1800).
+    #[serde(default = "default_harness_timeout")]
+    pub harness_timeout_secs: u32,
+    /// OpenCode only: pass `--auto` (auto-approve permission asks).
+    #[serde(default)]
+    pub harness_auto_approve: bool,
+    /// Where the harness answer goes: "speak" (default), "paste" or "both".
+    #[serde(default = "default_harness_output")]
+    pub harness_output: String,
     /// Dashboard sidebar collapsed to icons (56px) instead of labels (200px).
     #[serde(default = "default_dash_sidebar_collapsed")]
     pub dash_sidebar_collapsed: bool,
@@ -251,6 +282,9 @@ fn default_clean_disfluencies() -> bool { true }
 fn default_disfluency_engine() -> u32 { 0 }
 fn default_agentic_provider() -> String { "groq".to_string() }
 fn default_agentic_prompt() -> String { crate::models::llm::DEFAULT_PROMPT.to_string() }
+fn default_agent_backend() -> String { "needle".to_string() }
+fn default_harness_timeout() -> u32 { 600 }
+fn default_harness_output() -> String { "speak".to_string() }
 
 /// Parse "key=value" multi-string entries into a map (last wins). Tolerates
 /// values containing '=' by splitting on the FIRST '=' only.
@@ -386,6 +420,15 @@ impl Default for Settings {
             agentic_models: HashMap::new(),
             agentic_custom_models: HashMap::new(),
             agentic_prompt: default_agentic_prompt(),
+            agent_backend: default_agent_backend(),
+            harness_binary: String::new(),
+            harness_workdir: String::new(),
+            harness_args: String::new(),
+            harness_model: String::new(),
+            harness_agent: String::new(),
+            harness_timeout_secs: default_harness_timeout(),
+            harness_auto_approve: false,
+            harness_output: default_harness_output(),
             dash_sidebar_collapsed: false,
             dash_sidebar_width: 225,
             history_enabled: true,
@@ -614,6 +657,21 @@ impl Settings {
             parse_kv_lists(read_multi_string(key, "agenticModels").unwrap_or_default());
         settings.agentic_custom_models =
             parse_kv_lists(read_multi_string(key, "agenticCustomModels").unwrap_or_default());
+        // External agent harness (voice-command backend; see models::harness).
+        settings.agent_backend =
+            read_string(key, "agentBackend").unwrap_or_else(default_agent_backend);
+        settings.harness_binary = read_string(key, "harnessBinary").unwrap_or_default();
+        settings.harness_workdir = read_string(key, "harnessWorkdir").unwrap_or_default();
+        settings.harness_args = read_string(key, "harnessArgs").unwrap_or_default();
+        settings.harness_model = read_string(key, "harnessModel").unwrap_or_default();
+        settings.harness_agent = read_string(key, "harnessAgent").unwrap_or_default();
+        settings.harness_timeout_secs = read_dword(key, "harnessTimeoutSecs")
+            .unwrap_or_else(default_harness_timeout)
+            .clamp(10, 1800);
+        settings.harness_auto_approve =
+            read_bool(key, "harnessAutoApprove").unwrap_or(false);
+        settings.harness_output =
+            read_string(key, "harnessOutput").unwrap_or_else(default_harness_output);
         settings.dash_sidebar_collapsed =
             read_bool(key, "dashSidebarCollapsed").unwrap_or(false);
         settings.dash_sidebar_width = read_dword(key, "dashSidebarWidth")
@@ -920,6 +978,19 @@ impl Settings {
             "chromeProfile" | "chrome_profile" => self.chrome_profile = value.to_string(),
             "firefoxProfile" | "firefox_profile" => self.firefox_profile = value.to_string(),
             "defaultMediaPlatform" | "default_media_platform" => self.default_media_platform = value.to_string(),
+            "agentBackend" | "agent_backend" => self.agent_backend = value.to_string(),
+            "harnessBinary" | "harness_binary" => self.harness_binary = value.to_string(),
+            "harnessWorkdir" | "harness_workdir" => self.harness_workdir = value.to_string(),
+            "harnessArgs" | "harness_args" => self.harness_args = value.to_string(),
+            "harnessModel" | "harness_model" => self.harness_model = value.to_string(),
+            "harnessAgent" | "harness_agent" => self.harness_agent = value.to_string(),
+            "harnessTimeoutSecs" | "harness_timeout_secs" => {
+                self.harness_timeout_secs = value.parse::<u32>().unwrap_or(600).clamp(10, 1800)
+            }
+            "harnessAutoApprove" | "harness_auto_approve" => {
+                self.harness_auto_approve = value.eq_ignore_ascii_case("true") || value == "1"
+            }
+            "harnessOutput" | "harness_output" => self.harness_output = value.to_string(),
             _ => { self.extra.insert(key.to_string(), value.to_string()); }
         }
     }
@@ -1174,6 +1245,15 @@ impl Settings {
                 "agenticCustomModels",
                 &flatten_kv_lists(&self.agentic_custom_models),
             );
+            let _ = write_str("agentBackend", &self.agent_backend);
+            let _ = write_str("harnessBinary", &self.harness_binary);
+            let _ = write_str("harnessWorkdir", &self.harness_workdir);
+            let _ = write_str("harnessArgs", &self.harness_args);
+            let _ = write_str("harnessModel", &self.harness_model);
+            let _ = write_str("harnessAgent", &self.harness_agent);
+            let _ = write_dword("harnessTimeoutSecs", self.harness_timeout_secs.clamp(10, 1800));
+            let _ = write_str("harnessAutoApprove", if self.harness_auto_approve { "true" } else { "false" });
+            let _ = write_str("harnessOutput", &self.harness_output);
             let _ = write_str("dashSidebarCollapsed", if self.dash_sidebar_collapsed { "true" } else { "false" });
             let _ = write_dword("dashSidebarWidth", self.dash_sidebar_width.clamp(225, 280));
             let _ = write_str("historyEnabled", if self.history_enabled { "true" } else { "false" });

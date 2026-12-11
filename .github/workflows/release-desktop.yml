@@ -35,6 +35,7 @@ jobs:
             libasound2-dev libpulse-dev portaudio19-dev \
             libx11-dev libxi-dev libxtst-dev libxdo-dev libssl-dev \
             libopenblas-dev \
+            libvulkan-dev glslang-tools \
             qt6-base-dev libqt6svg6-dev qt6-multimedia-dev \
             libgl1-mesa-dev \
             file patchelf zsync desktop-file-utils
@@ -116,6 +117,35 @@ jobs:
           cp -f "$BIN_LLM" quickstt-rust/target/release/tools/lfm3_audio/llama-cli
           file quickstt-rust/target/release/tools/lfm3_audio/llama-cli
           ldd quickstt-rust/target/release/tools/lfm3_audio/llama-cli | head -20
+      - name: Build QVAC parakeet engine (TranscribePsy2 GGUF)
+        run: |
+          # Official QVAC speech engine for the TranscribePsy2 cards (their
+          # GGUF dialect is not loadable by transcribe.cpp). Pinned ggml per
+          # upstream BUILD.md; Vulkan attempted, CPU fallback.
+          git clone --depth 1 https://github.com/tetherto/qvac-fabric-speech.cpp /tmp/qvac
+          cd /tmp/qvac
+          GGML_REF="$(grep -rhoE 'GGML_REF[^0-9a-f]*[0-9a-f]{7,40}' .github/workflows/ | head -1 | grep -oE '[0-9a-f]{7,40}')"
+          git init -q ggml-src
+          git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric-llm.cpp "$GGML_REF"
+          git -C ggml-src checkout -q FETCH_HEAD
+          GGML_COMMON="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_LLAMAFILE=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DCMAKE_INSTALL_PREFIX=$PWD/ggml-install"
+          GEN_TOOL="$(which glslangValidator || which glslc || true)"
+          if ! cmake -S ggml-src/ggml -B ggml-src/build $GGML_COMMON -DGGML_VULKAN=ON -DGGML_VULKAN_SHADERS_GEN_TOOL="$GEN_TOOL"; then
+            echo "Vulkan ggml configure failed; falling back to CPU"
+            rm -rf ggml-src/build
+            cmake -S ggml-src/ggml -B ggml-src/build $GGML_COMMON
+          fi
+          cmake --build ggml-src/build -j"$(nproc)"
+          cmake --install ggml-src/build
+          cmake -S . -B build-parakeet -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/ggml-install" -DSPEECH_BUILD_WHISPER=OFF -DSPEECH_BUILD_TTS=OFF -DSPEECH_BUILD_AUDIOGEN=OFF -DSPEECH_BUILD_PARAKEET=ON -DSPEECH_BUILD_EXECUTABLES=ON
+          cmake --build build-parakeet -j"$(nproc)"
+          QVAC_BIN="$(find build-parakeet -maxdepth 4 -type f -name parakeet | head -1)"
+          [ -n "$QVAC_BIN" ] || { echo "parakeet binary not found"; find build-parakeet -maxdepth 4 -type f | head -20; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet"
+          cp -f "$QVAC_BIN" "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/parakeet"
+          cp -f ggml-install/lib/libggml*.so* "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/" || true
+          file "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/parakeet"
+          ls -lh "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/"
       # The legacy Qt/C++ build products (quickstt-app, stt_service) are no
       # longer shipped: they aren't exec'd by the Rust Slint app and aren't
       # referenced by the Linux desktop entry — dropping them entirely
@@ -147,6 +177,9 @@ jobs:
           cp -f target/release/tools/whisper_cpp/whisper-cli dist/AppDir/usr/bin/tools/whisper_cpp/ 2>/dev/null || true
           mkdir -p dist/AppDir/usr/bin/tools/lfm3_audio
           cp -f target/release/tools/lfm3_audio/llama-cli dist/AppDir/usr/bin/tools/lfm3_audio/ 2>/dev/null || true
+          mkdir -p dist/AppDir/usr/bin/tools/qvac_parakeet
+          cp -f target/release/tools/qvac_parakeet/parakeet dist/AppDir/usr/bin/tools/qvac_parakeet/ 2>/dev/null || true
+          cp -f target/release/tools/qvac_parakeet/libggml*.so* dist/AppDir/usr/bin/tools/qvac_parakeet/ 2>/dev/null || true
           cp -f assets/Inter-VariableFont.ttf dist/AppDir/usr/bin/Inter-VariableFont.ttf 2>/dev/null || true
           cp -f assets/MaterialSymbolsOutlined.ttf dist/AppDir/usr/bin/MaterialSymbolsOutlined.ttf 2>/dev/null || true
           mkdir -p dist/AppDir/usr/lib/quickstt
@@ -267,6 +300,26 @@ jobs:
           [ -n "$BIN_LLM" ] || { echo "llama-cli binary not found"; exit 1; }
           cp -f "$BIN_LLM" quickstt-rust/target/release/tools/lfm3_audio/llama-cli
           file quickstt-rust/target/release/tools/lfm3_audio/llama-cli
+      - name: Build QVAC parakeet engine (TranscribePsy2 GGUF, best effort on arm64)
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://github.com/tetherto/qvac-fabric-speech.cpp /tmp/qvac
+          cd /tmp/qvac
+          GGML_REF="$(grep -rhoE 'GGML_REF[^0-9a-f]*[0-9a-f]{7,40}' .github/workflows/ | head -1 | grep -oE '[0-9a-f]{7,40}')"
+          git init -q ggml-src
+          git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric-llm.cpp "$GGML_REF"
+          git -C ggml-src checkout -q FETCH_HEAD
+          cmake -S ggml-src/ggml -B ggml-src/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_LLAMAFILE=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DCMAKE_INSTALL_PREFIX="$PWD/ggml-install"
+          cmake --build ggml-src/build -j"$(nproc)"
+          cmake --install ggml-src/build
+          cmake -S . -B build-parakeet -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/ggml-install" -DSPEECH_BUILD_WHISPER=OFF -DSPEECH_BUILD_TTS=OFF -DSPEECH_BUILD_AUDIOGEN=OFF -DSPEECH_BUILD_PARAKEET=ON -DSPEECH_BUILD_EXECUTABLES=ON
+          cmake --build build-parakeet -j"$(nproc)"
+          QVAC_BIN="$(find build-parakeet -maxdepth 4 -type f -name parakeet | head -1)"
+          [ -n "$QVAC_BIN" ] || { echo "parakeet binary not found"; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet"
+          cp -f "$QVAC_BIN" "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/parakeet"
+          cp -f ggml-install/lib/libggml*.so* "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/" || true
+          file "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/parakeet"
       - name: Stage aarch64 tarball payload
         working-directory: quickstt-rust
         run: |
@@ -333,6 +386,40 @@ jobs:
           New-Item -ItemType Directory -Force -Path 'tools\whisper_cpp' | Out-Null
           Copy-Item "$wcpp\build\bin\Release\whisper-cli.exe" 'tools\whisper_cpp\whisper-cli.exe' -Force
           Write-Host 'whisper-cli staged'
+      - name: Build QVAC parakeet engine (TranscribePsy2 GGUF)
+        shell: pwsh
+        # Official QVAC speech engine for the TranscribePsy2 cards. Pinned
+        # ggml per upstream BUILD.md; Vulkan when the runner SDK exists.
+        run: |
+          $qvac = Join-Path $env:RUNNER_TEMP 'qvac-fabric'
+          git clone --depth 1 https://github.com/tetherto/qvac-fabric-speech.cpp $qvac
+          if ($LASTEXITCODE -ne 0) { throw 'qvac clone failed' }
+          Set-Location $qvac
+          $refLine = Select-String -Path '.github\workflows\whisper-ci.yml' -Pattern 'GGML_REF[^0-9a-f]*([0-9a-f]{7,40})' | Select-Object -First 1
+          $GGML_REF = $refLine.Matches[0].Groups[1].Value
+          git init -q ggml-src
+          git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric-llm.cpp $GGML_REF
+          git -C ggml-src checkout -q FETCH_HEAD
+          $install = Join-Path $qvac 'ggml-install'
+          $vulkan = @()
+          if ($env:VULKAN_SDK) { $vulkan = @('-DGGML_VULKAN=ON'); Write-Host "Vulkan SDK: $env:VULKAN_SDK" } else { Write-Host 'no Vulkan SDK on runner; CPU engine' }
+          cmake -S ggml-src/ggml -B ggml-src/build -G 'Visual Studio 17 2022' -A x64 -DBUILD_SHARED_LIBS=ON -DGGML_LLAMAFILE=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DCMAKE_INSTALL_PREFIX="$install" @vulkan
+          if ($LASTEXITCODE -ne 0) { throw 'ggml configure failed' }
+          cmake --build ggml-src/build --config Release -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { throw 'ggml build failed' }
+          cmake --install ggml-src/build --config Release
+          cmake -S . -B build-parakeet -G 'Visual Studio 17 2022' -A x64 -DCMAKE_PREFIX_PATH="$install" -DSPEECH_BUILD_WHISPER=OFF -DSPEECH_BUILD_TTS=OFF -DSPEECH_BUILD_AUDIOGEN=OFF -DSPEECH_BUILD_PARAKEET=ON -DSPEECH_BUILD_EXECUTABLES=ON
+          if ($LASTEXITCODE -ne 0) { throw 'qvac configure failed' }
+          cmake --build build-parakeet --config Release -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { throw 'qvac build failed' }
+          $dst = Join-Path $env:GITHUB_WORKSPACE 'tools\qvac_parakeet'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          $bin = Get-ChildItem build-parakeet -Recurse -File -Filter 'parakeet.exe' | Select-Object -First 1
+          Copy-Item $bin.FullName (Join-Path $dst 'parakeet.exe') -Force
+          foreach ($cand in @((Join-Path $install 'bin'), (Join-Path $install 'bin\Release'))) {
+            if (Test-Path $cand) { Get-ChildItem $cand -File | Copy-Item -Destination $dst -Force }
+          }
+          Write-Host 'qvac parakeet staged'
       - name: Cargo build (Rust GUI)
         working-directory: quickstt-rust
         run: cargo build -p quickstt-slint --release
@@ -372,7 +459,7 @@ jobs:
             } else { "skip $path (not staged on this runner)" }
           }
           New-Item -ItemType Directory -Force -Path (Join-Path $src 'tools') | Out-Null
-          foreach ($d in @('tools\whisper_cpp', 'tools\lfm3_audio')) { Copy-Engine $d }
+          foreach ($d in @('tools\whisper_cpp', 'tools\lfm3_audio', 'tools\qvac_parakeet')) { Copy-Engine $d }
           # Parakeet engine ships in git (repo-root tools/parakeet); exclude
           # DirectML.dll like the installer does (GPU-only extra).
           if (Test-Path 'tools\parakeet') {

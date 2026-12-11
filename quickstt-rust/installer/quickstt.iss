@@ -17,13 +17,13 @@
 
 #define MyAppName "QuickSTT"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0-alpha.79"
+  #define MyAppVersion "2.0.0-alpha.80"
 #endif
 ; The Windows file-version resource needs four numeric fields; the app's own
 ; version carries a pre-release label ("2.0.0-alpha.29"). Build-Installer.ps1
 ; derives the numeric form and passes it in (/DMyAppVersionNumeric=2.0.0.33).
 #ifndef MyAppVersionNumeric
-  #define MyAppVersionNumeric "2.0.0.79"
+  #define MyAppVersionNumeric "2.0.0.80"
 #endif
 #define MyAppNameVersion MyAppName + " " + MyAppVersion
 #define MyAppPublisher "QuickSTT"
@@ -125,6 +125,8 @@ Source: "..\..\tools\canary\*"; DestDir: "{app}\tools\canary"; Flags: ignorevers
 ; llama-cli loads the encoder and kernels at startup from this folder.
 Source: "..\..\tools\lfm3_audio\*"; DestDir: "{app}\tools\lfm3_audio"; Excludes: "*.a,*.bak,*.def,*.py"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
 Source: "..\..\tools\whisper_cpp\*"; DestDir: "{app}\tools\whisper_cpp"; Excludes: "*.obj,*.pdb,*.lib"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
+; QVAC parakeet engine (TranscribePsy2 GGUFs) + its ggml shared libraries.
+Source: "..\..\tools\qvac_parakeet\*"; DestDir: "{app}\tools\qvac_parakeet"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines; Excludes: "*.a,*.bak,*.def,*.py,*.lib,*.exp"
 
 ; ── GPU backends (optional): Vulkan (llama.cpp) + DirectML (ONNX Runtime) ──
 ; Same destination paths as the core tools, so selecting the component puts

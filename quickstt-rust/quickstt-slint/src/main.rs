@@ -253,6 +253,277 @@ fn set_footprint(p: &PillWidget, w: i32, h: i32) {
 }
 
 /// Move the pill window: native move without triggering non-client frame repaints.
+/// DotScope — a faithful port of OpenCode Android's dictation waveform
+/// (`DotScopeSimulation.kt`, MIT-ish reference behaviour): a single helical
+/// voice trace simulated at a fixed 240 Hz (envelope/amplitude springs,
+/// glow follower, 4 synthetic sub-bands, 512-deep history ring), rasterized
+/// onto an LED dot grid with head/tail decay trails. Drives the expanded
+/// pill's recording phase; levels come from the poll's live audio level.
+struct DotScope {
+    // voice dynamics
+    level: f32,
+    reservoir: f32,
+    energy: f32,
+    kick: f32,
+    kick_vel: f32,
+    raw_bands: [f32; 16],
+    bands: [f32; 16],
+    // trace dynamics
+    envelope: f32,
+    amplitude: f32,
+    amplitude_vel: f32,
+    glow_follower: f32,
+    glow_spring: f32,
+    glow_spring_vel: f32,
+    glow_body: f32,
+    glow: f32,
+    phases: [f32; 4],
+    history: Vec<f32>,
+    head: usize,
+    carrier: f32,
+    time: f32,
+    pending: f32,
+    // raster state (reallocated on grid change)
+    ys: Vec<f32>,
+    bright: Vec<f32>,
+    head_f: Vec<f32>,
+    tail_f: Vec<f32>,
+    grid_cols: usize,
+    grid_rows: usize,
+}
+
+const DS_TAU: f32 = 6.2831855;
+const DS_STEP: f32 = 1.0 / 240.0;
+const DS_HISTORY: usize = 512;
+const DS_SPATIAL: [f32; 4] = [3.3, 5.7, 9.1, 13.7];
+const DS_SPEEDS: [f32; 4] = [0.8, 1.25, 1.85, 2.6];
+const DS_BASE: [f32; 4] = [0.55, 0.42, 0.3, 0.2];
+
+fn ds_smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl DotScope {
+    fn new() -> Self {
+        Self {
+            level: 0.0,
+            reservoir: 0.0,
+            energy: 0.0,
+            kick: 0.0,
+            kick_vel: 0.0,
+            raw_bands: [0.0; 16],
+            bands: [0.0; 16],
+            envelope: 0.0,
+            amplitude: 0.0,
+            amplitude_vel: 0.0,
+            glow_follower: 0.0,
+            glow_spring: 0.0,
+            glow_spring_vel: 0.0,
+            glow_body: 0.0,
+            glow: 0.0,
+            phases: [0.1, 1.7, 3.3, 4.6],
+            history: vec![0.0; DS_HISTORY * 5],
+            head: 0,
+            carrier: 0.0,
+            time: 0.0,
+            pending: 0.0,
+            ys: Vec::new(),
+            bright: Vec::new(),
+            head_f: Vec::new(),
+            tail_f: Vec::new(),
+            grid_cols: 0,
+            grid_rows: 0,
+        }
+    }
+
+    fn advance(&mut self, dt: f32, raw_level: f32) {
+        self.pending += dt.min(0.25);
+        let mut guard = 0;
+        while self.pending >= DS_STEP - 1e-9 && guard < 240 {
+            self.step(raw_level.max(0.0).min(1.0));
+            self.pending -= DS_STEP;
+            guard += 1;
+        }
+        if guard >= 240 {
+            self.pending = 0.0;
+        }
+    }
+
+    fn step(&mut self, raw: f32) {
+        let h = DS_STEP;
+        let t = self.time;
+        for j in 0..16 {
+            self.raw_bands[j] =
+                raw * (0.55 + 0.45 * (j as f32 * 0.9 + t * 7.0 + (t * 3.1 + j as f32).sin()));
+        }
+        self.step_voice(raw, h);
+        self.tick(h);
+        self.carrier = (self.carrier + h * DS_TAU * (0.14 + 0.22 * self.energy)) % DS_TAU;
+        self.time += h;
+    }
+
+    fn step_voice(&mut self, raw: f32, h: f32) {
+        let prev = self.level;
+        self.level += (raw - self.level) * (1.0 - (-h / if raw > self.level { 0.035 } else { 0.095 }).exp());
+        let rise = ((self.level - prev) / h).max(0.0);
+        self.reservoir += (1.75 * self.level * self.level - self.reservoir / 1.8) * h;
+        self.energy = 1.0 - (-self.reservoir * 1.45).exp();
+        let w = DS_TAU * 1.3;
+        let z: f32 = 0.22;
+        self.kick_vel +=
+            (-w * w * self.kick - 2.0 * z * w * self.kick_vel + 15.0 * rise + 2.2 * self.level) * h;
+        self.kick += self.kick_vel * h;
+        for j in 0..16 {
+            let x = self.raw_bands[j];
+            let y = self.bands[j];
+            self.bands[j] = y + (x - y) * (1.0 - (-h / if x > y { 0.025 } else { 0.14 }).exp());
+        }
+    }
+
+    fn tick(&mut self, h: f32) {
+        let v_level = self.level;
+        self.envelope += (v_level - self.envelope)
+            * (1.0 - (-h / if v_level > self.envelope { 0.022 } else { 0.15 }).exp());
+        let w = DS_TAU * 6.5;
+        let z: f32 = 0.52;
+        self.amplitude_vel +=
+            (-w * w * (self.amplitude - self.envelope) - 2.0 * z * w * self.amplitude_vel) * h;
+        self.amplitude += self.amplitude_vel * h;
+        self.glow_follower += (v_level - self.glow_follower)
+            * (1.0 - (-h / if v_level > self.glow_follower { 0.045 } else { 0.13 }).exp());
+        let gw = DS_TAU * 3.6;
+        let gz: f32 = 0.5;
+        self.glow_spring_vel += (-gw * gw * (self.glow_spring - self.glow_follower)
+            - 2.0 * gz * gw * self.glow_spring_vel)
+            * h;
+        self.glow_spring += self.glow_spring_vel * h;
+        self.glow_body += (v_level - self.glow_body)
+            * (1.0 - (-h / if v_level > self.glow_body { 0.15 } else { 0.7 }).exp());
+        let swell = 0.8 * (self.glow_spring - 0.25).max(0.0) + 0.04 * self.kick.max(-0.5);
+        self.glow = (swell.max(0.0) + 0.42 * self.glow_body + 0.2 * self.energy).min(1.15);
+        let go = 0.6 + 1.1 * (self.envelope * 1.6).min(1.0);
+        let mut mean = 0.0f32;
+        for c in 0..4 {
+            self.phases[c] = (self.phases[c] + h * DS_TAU * DS_SPEEDS[c] * go) % DS_TAU;
+            for j in 0..4 {
+                mean += self.bands[c * 4 + j] / 16.0;
+            }
+        }
+        let a = self.amplitude.max(0.0);
+        let o = self.head * 5;
+        self.history[o] = a;
+        for c in 0..4 {
+            let mut group = 0.0f32;
+            for j in 0..4 {
+                group += self.bands[c * 4 + j] / 4.0;
+            }
+            self.history[o + 1 + c] =
+                a * DS_BASE[c] * (0.35 + 0.65 * (group / (mean + 0.06)).min(2.0));
+        }
+        self.head = (self.head + 1) % DS_HISTORY;
+    }
+
+    fn past(&self, delay: f32, c: usize) -> f32 {
+        let d = (delay * 240.0).min((DS_HISTORY - 2) as f32);
+        let i = d as usize;
+        let k = d - i as f32;
+        let a = (self.head + DS_HISTORY - 1 - i) % DS_HISTORY;
+        let b = (a + DS_HISTORY - 1) % DS_HISTORY;
+        self.history[a * 5 + c] * (1.0 - k) + self.history[b * 5 + c] * k
+    }
+
+    /// Rasterize one frame: returns per-dot intensities (row-major,
+    /// cols*rows), ready for the Slint dot grid.
+    fn render(&mut self, cols: usize, rows: usize, width: f32, pitch: f32, dt: f32) -> Vec<f32> {
+        if cols != self.grid_cols || rows != self.grid_rows {
+            self.grid_cols = cols;
+            self.grid_rows = rows;
+            let n = cols * rows;
+            self.head_f = vec![0.0; n];
+            self.tail_f = vec![0.0; n];
+            let samples = (cols - 1) * 3 + 1;
+            self.ys = vec![0.0; samples];
+            self.bright = vec![0.0; samples];
+        }
+        let samples = (cols - 1) * 3 + 1;
+        let mid = (rows - 1) as f32 / 2.0;
+        let half = (mid - 0.55).max(0.5);
+        let breath = 0.5 + 0.5 * (self.time * DS_TAU / 5.5).sin();
+        let rest = 0.55 + 0.35 * breath;
+        let origin_x = ((width - cols as f32 * pitch) / 2.0).max(0.0);
+        let left_inset = width * 0.15;
+        let right_inset = width * 0.15;
+        let flatten = width * 0.135;
+        let velocity = 430.0 * width / 340.0;
+        let glow_lift = 0.55 + 0.45 * self.glow.clamp(0.0, 1.0);
+        for s in 0..samples {
+            let x = origin_x + (s as f32 / 3.0 + 0.5) * pitch;
+            let xn = x / width.max(1.0);
+            let ends = ds_smoothstep(left_inset, left_inset + flatten, x)
+                .min(ds_smoothstep(right_inset, right_inset + flatten, width - x));
+            let reach = 1.0 - 0.8 * ds_smoothstep(width * 0.29, width - 16.0, x);
+            let delay = ((x - left_inset).max(0.0)) / velocity;
+            let a = self.past(delay, 0);
+            let mut spread = 0.0f32;
+            for c in 0..4 {
+                spread += self.past(delay, 1 + c) * (DS_TAU * DS_SPATIAL[c] * xn - self.phases[c]).sin();
+            }
+            let helix = (rest + half * 0.55 * a * reach)
+                * (DS_TAU * 2.2 * (x / width.max(1.0)) - self.carrier).sin();
+            let y = half * ((helix + half * 0.7 * spread * reach) / half).tanh() * ends;
+            self.ys[s] = mid - y;
+            self.bright[s] = (0.3 + 0.7 * (a * 1.8).min(1.0))
+                * (0.3 + 0.7 * (1.0 - ds_smoothstep(width * 0.32, width - 6.0, x)))
+                * (0.45 + 0.55 * ends)
+                * glow_lift;
+        }
+        // Rasterize: per column, nearest segment distance per row.
+        let dx = 1.0f32 / 3.0;
+        let head_keep = (-dt.max(0.001) / 0.15).exp();
+        let tail_keep = (-dt.max(0.001) / 0.6).exp();
+        let mut out = vec![0.0f32; cols * rows];
+        let mut distances = vec![1e9f32; rows];
+        for i in 0..cols {
+            let s0 = ((i as isize - 3) * 3).max(0) as usize;
+            let s1 = ((i + 3) * 3).min(samples - 1);
+            distances.fill(1e9);
+            let mut nearest = vec![i * 3; rows];
+            for s in s0..s1 {
+                let ay = self.ys[s];
+                let dy = self.ys[s + 1] - ay;
+                let px = i as f32 - s as f32 * dx;
+                let proj_x = px * dx;
+                let len2 = dx * dx + dy * dy;
+                for (j, d) in distances.iter_mut().enumerate() {
+                    let py = j as f32 - ay;
+                    let t = (((proj_x + py * dy) / len2).clamp(0.0, 1.0));
+                    let ex = px - t * dx;
+                    let ey = py - t * dy;
+                    let d2 = ex * ex + ey * ey;
+                    if d2 < *d {
+                        *d = d2;
+                        nearest[j] = s;
+                    }
+                }
+            }
+            for j in 0..rows {
+                let m = j * cols + i;
+                let best = distances[j];
+                let bright = self.bright[nearest[j]];
+                let on_beam = (-best / 0.25).exp();
+                let instant = (on_beam + 0.5 * (-best.sqrt() / 0.8).exp()).min(1.2) * bright;
+                let core = on_beam * bright;
+                self.head_f[m] = (self.head_f[m] * head_keep).max(core);
+                self.tail_f[m] = (self.tail_f[m] * tail_keep).max(core);
+                out[m] = instant.max(self.head_f[m].max(0.55 * self.tail_f[m]));
+            }
+        }
+        out
+    }
+}
+
+/// Move the pill window: native move without triggering non-client frame repaints.
 fn place_pill(p: &PillWidget, x: i32, y: i32) {
     p.window().set_position(slint::PhysicalPosition { x, y });
 }
@@ -2676,6 +2947,31 @@ fn deliver_transcription_output(delta: &str, output_mode: u32, target_hwnd: Opti
     deliver_linux(&text, target_hwnd);
 }
 
+/// Deliver a finished external-harness answer VERBATIM (no prose
+/// flattening — agent output is often code/logs whose newlines matter).
+fn deliver_raw_text(text: &str, target_hwnd: Option<isize>) {
+    if text.is_empty() {
+        return;
+    }
+    log_line(&format!("harness answer: paste {} chars", text.len()));
+    #[cfg(target_os = "windows")]
+    {
+        if copy_to_windows_clipboard(text) {
+            let focus_ok = unsafe { restore_typing_focus(target_hwnd) };
+            unsafe {
+                paste_via_ctrl_v(target_hwnd);
+            }
+            if !focus_ok {
+                note_clipboard_fallback(text.len());
+            }
+        } else {
+            note_clipboard_fallback(text.len());
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    deliver_linux(text, target_hwnd);
+}
+
 /// Tiny on-screen notice: "Copied to clipboard". Raised for ~2.5s on the pill
 /// (the `alert` slot, which renders as a small caption under the capsule) so a
 /// turn with no text box to type into is visibly saved and recoverable.
@@ -3909,14 +4205,18 @@ fn dock_hop(
                                         s.status_message = "Listening...".into();
                                     }
                                 }
+                                // Stop the wakeword engine ASYNC (channel
+                                // send only) and open the foreground stream
+                                // IMMEDIATELY. The old code busy-waited up to
+                                // 400ms for the wakeword thread to die before
+                                // StartListening: speech spoken in that window
+                                // (plus stream-open latency) was lost, so short
+                                // PTT utterances arrived as empty turns with a
+                                // yellow "!". The mic-icon path never waited —
+                                // and the core audio thread serializes stream
+                                // opens anyway, so fg+bg overlap is safe.
                                 if let Some(ref wh) = *mlock(&wh_for_ptt) {
                                     wh.stop();
-                                    for _ in 0..80 {
-                                        if !wh.is_active() {
-                                            break;
-                                        }
-                                        std::thread::sleep(std::time::Duration::from_millis(5));
-                                    }
                                 }
                                 if tx.try_send(OrchestratorCommand::StartListening).is_err() {
                                     log_line("PTT send FAILED (command loop dead?)");
@@ -3987,14 +4287,10 @@ fn dock_hop(
                                     }
                                     s.status_message = "Agentic listening…".into();
                                 }
+                                // Async stop only (see Ctrl+Space note): never
+                                // block the foreground open on wakeword death.
                                 if let Some(ref wh) = *mlock(&wh_for_ptt) {
                                     wh.stop();
-                                    for _ in 0..80 {
-                                        if !wh.is_active() {
-                                            break;
-                                        }
-                                        std::thread::sleep(std::time::Duration::from_millis(5));
-                                    }
                                 }
                                 if tx.try_send(OrchestratorCommand::StartAssistantListening).is_err() {
                                     log_line("Agentic PTT Start failed");
@@ -4114,6 +4410,20 @@ fn dock_hop(
             }
         }
     });
+
+    {
+        let tx_cmd = tx_cmd.clone();
+        let mic_live = mic_live.clone();
+        let turn_done_at_stop = turn_done_at.clone();
+        pill.on_stop_recording(move || {
+            log_line("ui: pill stop button");
+            *mlock(&mic_live) = false;
+            *mlock(&turn_done_at_stop) = None;
+            if tx_cmd.try_send(OrchestratorCommand::StopListening).is_err() {
+                log_line("stop send FAILED (command loop dead?)");
+            }
+        });
+    }
 
     // Models are managed in the full Qt dashboard (right-click the pill
     // or use the tray menu) — the mini pill itself carries no menu.
@@ -5399,6 +5709,8 @@ fn dock_hop(
 
     // ── 50ms poll: state -> Slint props (waveform smoothing here) ──
     let mut smooth = vec![0.0f32; 24];
+    let mut dot_scope = DotScope::new();
+    let mut last_dot_tick = std::time::Instant::now();
     let mut tick: u32 = 0;
     let mut prev_transcribing = false;
     let mut was_live = false;
@@ -5581,6 +5893,7 @@ fn dock_hop(
     let mut last_cursor: (i32, i32) = (0, 0);
     let mut prev_snoozed = false;
     let mut last_assistant_reply_seq = 0u64;
+    let mut last_assistant_paste_seq = 0u64;
     #[allow(unused_variables)]
     let show_traymenu_poll = show_traymenu.clone();
     // Regression opener for the dark pill menu (left-tap no longer opens
@@ -7968,6 +8281,16 @@ fn dock_hop(
                         alert_until = now + std::time::Duration::from_millis(3500);
                     }
                 }
+                // External-harness answer opted into pasting: deliver the
+                // full text verbatim to wherever the user was typing.
+                if s.assistant_paste_seq != last_assistant_paste_seq {
+                    last_assistant_paste_seq = s.assistant_paste_seq;
+                    let paste_text = s.assistant_paste_text.clone();
+                    if !paste_text.trim().is_empty() {
+                        let target_fg = *mlock(&last_external_fg_timer);
+                        deliver_raw_text(&paste_text, target_fg);
+                    }
+                }
                 // ── Transcript buffer compaction ──
                 // The buffer used to accumulate every utterance for the whole
                 // app lifetime: hours of dictation stayed resident, each turn
@@ -8099,6 +8422,10 @@ fn dock_hop(
                         + 32.0
                 } else if phase == 2 {
                     widget_platform::measure_text(p.window(), "Transcribing…", 14.0, true) + 24.0
+                } else if phase == 1 {
+                    // Recording: DotScope dot grid gets a proper stage
+                    // (~196px; was the 120px bar strip).
+                    196.0
                 } else {
                     120.0
                 };
@@ -8633,6 +8960,64 @@ fn dock_hop(
                             if d.get_agentic_prompt().as_str() != prompt.as_str() {
                                 d.set_agentic_prompt(prompt.into());
                             }
+                            // ── External agent harness (voice commands) ──
+                            {
+                                use quickstt_core::models::harness;
+                                let labels = harness::kind_labels();
+                                if cur_str(&d.get_harness_kinds()) != labels {
+                                    d.set_harness_kinds(rc_str(&labels));
+                                }
+                                let backend = s.settings.agent_backend.trim().to_lowercase();
+                                let hidx = labels
+                                    .iter()
+                                    .position(|l| harness::kind_id_for_label(l) == backend)
+                                    .unwrap_or(0) as i32;
+                                if d.get_harness_kind_index() != hidx {
+                                    d.set_harness_kind_index(hidx);
+                                }
+                                let hint = harness::default_binary_for(&backend);
+                                if d.get_harness_binary_hint().as_str() != hint {
+                                    d.set_harness_binary_hint(hint.into());
+                                }
+                                if d.get_harness_binary().as_str()
+                                    != s.settings.harness_binary.as_str()
+                                {
+                                    d.set_harness_binary(s.settings.harness_binary.clone().into());
+                                }
+                                if d.get_harness_workdir().as_str()
+                                    != s.settings.harness_workdir.as_str()
+                                {
+                                    d.set_harness_workdir(
+                                        s.settings.harness_workdir.clone().into(),
+                                    );
+                                }
+                                if d.get_harness_args().as_str() != s.settings.harness_args.as_str()
+                                {
+                                    d.set_harness_args(s.settings.harness_args.clone().into());
+                                }
+                                if d.get_harness_model().as_str()
+                                    != s.settings.harness_model.as_str()
+                                {
+                                    d.set_harness_model(s.settings.harness_model.clone().into());
+                                }
+                                if d.get_harness_agent().as_str()
+                                    != s.settings.harness_agent.as_str()
+                                {
+                                    d.set_harness_agent(s.settings.harness_agent.clone().into());
+                                }
+                                if d.get_harness_auto_approve()
+                                    != s.settings.harness_auto_approve
+                                {
+                                    d.set_harness_auto_approve(s.settings.harness_auto_approve);
+                                }
+                                let oidx = ["speak", "paste", "both"]
+                                    .iter()
+                                    .position(|o| *o == s.settings.harness_output.trim())
+                                    .unwrap_or(0) as i32;
+                                if d.get_harness_output_index() != oidx {
+                                    d.set_harness_output_index(oidx);
+                                }
+                            }
                         }
                         let prio = s.settings.model_priority.min(2) as i32;
                         if d.get_model_priority() != prio {
@@ -8756,6 +9141,32 @@ fn dock_hop(
                     })
                     .collect();
                 p.set_levels(ModelRc::new(VecModel::from_slice(&display)));
+                // DotScope dot-matrix waveform (expanded pill, recording):
+                // advance the 240 Hz trace sim with the same gated level,
+                // rasterize to the LED grid, hand intensities to Slint.
+                {
+                    let dt = last_dot_tick.elapsed().as_secs_f32().min(0.1);
+                    last_dot_tick = std::time::Instant::now();
+                    dot_scope.advance(dt, if live_bars { target } else { 0.0 });
+                    if phase == 1 {
+                        let w = last_upper_w.max(90) as f32;
+                        let pitch = 3.5f32;
+                        let cols = ((w / pitch).floor() as usize).clamp(24, 64);
+                        let mut rows = ((34.0f32 / pitch).floor() as usize).saturating_sub(1);
+                        if rows % 2 == 0 {
+                            rows = rows.saturating_sub(1);
+                        }
+                        let rows = rows.max(5);
+                        if p.get_dot_cols() != cols as i32 {
+                            p.set_dot_cols(cols as i32);
+                        }
+                        if p.get_dot_rows() != rows as i32 {
+                            p.set_dot_rows(rows as i32);
+                        }
+                        let field = dot_scope.render(cols, rows, w, pitch, dt);
+                        p.set_dot_field(ModelRc::new(VecModel::from_slice(&field)));
+                    }
+                }
 
                 // ── TextBoard sync: CURRENT TURN ONLY (never history) —
                 // unless history mode was opened from the dark menu, which
@@ -10855,6 +11266,111 @@ fn dock_hop(
     }
     {
         let state = state.clone();
+        dashboard.on_set_harness_kind(move |label: slint::SharedString| {
+            if let Ok(mut s) = state.lock() {
+                let id = quickstt_core::models::harness::kind_id_for_label(label.as_str())
+                    .to_string();
+                if s.settings.agent_backend != id {
+                    s.settings.agent_backend = id.clone();
+                    let _ = s.settings.save_all();
+                    log_line(&format!("harness: backend -> {id}"));
+                }
+            }
+        });
+    }
+    {
+        macro_rules! harness_text_field {
+            ($cb:ident, $field:ident, $name:expr) => {{
+                let state = state.clone();
+                dashboard.$cb(move |v: slint::SharedString| {
+                    if let Ok(mut s) = state.lock() {
+                        s.settings.$field = v.trim().to_string();
+                        let _ = s.settings.save_all();
+                        log_line(&format!("harness: {} updated", $name));
+                    }
+                });
+            }};
+        }
+        harness_text_field!(on_set_harness_binary, harness_binary, "binary");
+        harness_text_field!(on_set_harness_workdir, harness_workdir, "workdir");
+        harness_text_field!(on_set_harness_args, harness_args, "args");
+        harness_text_field!(on_set_harness_model, harness_model, "model");
+        harness_text_field!(on_set_harness_agent, harness_agent, "agent");
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_harness_auto_approve(move |on: bool| {
+            if let Ok(mut s) = state.lock() {
+                s.settings.harness_auto_approve = on;
+                let _ = s.settings.save_all();
+                log_line(&format!("harness: auto_approve={on}"));
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_set_harness_output(move |label: slint::SharedString| {
+            if let Ok(mut s) = state.lock() {
+                let id = match label.as_str() {
+                    "Paste answer" => "paste",
+                    "Speak + paste" => "both",
+                    _ => "speak",
+                };
+                s.settings.harness_output = id.to_string();
+                let _ = s.settings.save_all();
+                log_line(&format!("harness: output -> {id}"));
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_test_harness(move || {
+            let cfg = match state.lock() {
+                Ok(s) => quickstt_core::models::harness::HarnessConfig {
+                    kind: s.settings.agent_backend.trim().to_lowercase(),
+                    binary: s.settings.harness_binary.clone(),
+                    workdir: s.settings.harness_workdir.clone(),
+                    args: s.settings.harness_args.clone(),
+                    model: s.settings.harness_model.clone(),
+                    agent: s.settings.harness_agent.clone(),
+                    timeout_secs: s.settings.harness_timeout_secs,
+                    auto_approve: s.settings.harness_auto_approve,
+                },
+                Err(_) => return,
+            };
+            let st = state.clone();
+            std::thread::Builder::new()
+                .name("harness-test".to_string())
+                .spawn(move || {
+                    use quickstt_core::models::harness;
+                    let msg = if cfg.kind == "needle" || cfg.kind.is_empty() {
+                        "harness: built-in Needle 3 selected".to_string()
+                    } else if !harness::configured(&cfg) {
+                        match cfg.kind.as_str() {
+                            "openbot" => {
+                                "harness test failed: OpenBot local scripts not enabled".into()
+                            }
+                            "custom" => {
+                                "harness test failed: set the binary path and a valid workdir".into()
+                            }
+                            _ => "harness test failed: set a valid working directory".into(),
+                        }
+                    } else {
+                        match harness::available(&cfg) {
+                            Ok(p) => format!("harness: {} found ({})", cfg.kind, p.display()),
+                            Err(e) => format!("harness test failed: {e}"),
+                        }
+                    };
+                    log_line(&format!("harness-test: {msg}"));
+                    if let Ok(mut s) = st.lock() {
+                        s.agentic_status = msg;
+                    }
+                })
+                .ok();
+        });
+    }
+    {
+        let state = state.clone();
         dashboard.on_fetch_agentic_models(move || {
             let (provider, base, key) = match state.lock() {
                 Ok(s) => {
@@ -11526,6 +12042,39 @@ mod ptt_watchdog_tests {
     #[test]
     fn idle_state_does_not_poll_for_a_hold_release() {
         assert!(!should_watch_ptt_release(0, false, false, false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod dotscope_tests {
+    use super::DotScope;
+
+    #[test]
+    fn silence_renders_a_dim_baseline_trace() {
+        let mut ds = DotScope::new();
+        for _ in 0..30 {
+            ds.advance(1.0 / 30.0, 0.0);
+        }
+        let field = ds.render(48, 7, 196.0, 3.5, 1.0 / 30.0);
+        assert_eq!(field.len(), 48 * 7);
+        let max = field.iter().cloned().fold(0.0f32, f32::max);
+        assert!(max > 0.05 && max < 0.9, "calm baseline trace lit but dim, max={max}");
+    }
+
+    #[test]
+    fn speech_lights_the_grid_warm_and_bounded() {
+        let mut ds = DotScope::new();
+        for _ in 0..60 {
+            ds.advance(1.0 / 30.0, 0.85);
+        }
+        let field = ds.render(48, 7, 196.0, 3.5, 1.0 / 30.0);
+        let max = field.iter().cloned().fold(0.0f32, f32::max);
+        let lit = field.iter().filter(|v| **v > 0.35).count();
+        assert!(max > 0.7 && max <= 1.25, "speech trace bright but bounded, max={max}");
+        assert!(lit > 20, "a lit trace band, not a single dot: {lit}");
+        // Grid resize reallocates cleanly.
+        let field2 = ds.render(32, 9, 120.0, 3.5, 1.0 / 30.0);
+        assert_eq!(field2.len(), 32 * 9);
     }
 }
 

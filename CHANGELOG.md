@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0-alpha.80] — 2026-12-11
+
+### Desktop — Added
+- **DotScope waveform in the expanded pill** — the recording view is now a faithful port of OpenCode Android's LED dot-matrix dictation scope (`DotScopeSimulation`): a helical voice trace simulated at 240 Hz in Rust (envelope/amplitude springs, glow, synthetic sub-bands, history ring) and rasterized onto a 3.5 px dot grid with head/tail decay trails and edge fade, plus the mobile bar's stop button (dark circle + white square). The recording pill widens to ~196 px to give it a proper stage.
+- **External agent harness for voice commands** (Agentic tab → "External agent"): route Ctrl+Alt+Space / agent-wakeword commands to your own **OpenCode** (`opencode run`), **Pi agent** (`pi --mode json`), **OpenBot** (nightly-labs local scripts API) or any custom CLI instead of building everything in-app. The binary is auto-detected on PATH/common install dirs (or set explicitly), with workdir / model / agent / extra-args fields and a Test button. Answers are spoken via Pocket TTS and can optionally be pasted verbatim ("Speak + paste"). Built-in Needle 3 stays the fallback when the harness is missing; dictation cleanup is unchanged. Harnesses are detected, never bundled — your installs, your auth, your models.
+- **QVAC TranscribePsy2 speech models** (Tether QVAC): **TranscribePsy2 0.6B** (627M, 25 European languages) and **TranscribePsy2 250M EU-sub** (254M, 8 languages), as downloadable GGUF cards with int4–int8 weights (Q4_0 default … Q8_0) and the Runtime dropdown (Auto/CPU/Vulkan). These use QVAC's own parakeet GGUF dialect, so they run on the bundled QVAC `parakeet` engine (`tools/qvac_parakeet`, built in CI for the Linux/Windows releases; the Windows setup engine is the CPU build). Verified end-to-end on a reference clip.
+
+### Desktop — Fixed
+- **Ctrl+Space yellow "!" on empty turns**: the hotkey handler busy-waited up to 400 ms for the wakeword engine to stop *before* opening the microphone, swallowing speech onsets (the mic-icon path never waited, so it never showed this). Start now fires immediately (wakeword stop is async), and session start resets the mic-health state so a stale verdict from the previous turn can't fire the turn-end alert.
+- **Stale autostart on Windows**: a legacy autostart entry pointed QuickSTT at an old alpha.18 binary left in the repo root, so login relaunched that ancient build. The entry now points at the installed app and the stray binary is gone.
+
 ## [2.0.0-alpha.79] — 2026-12-11
 
 ### Desktop — Added

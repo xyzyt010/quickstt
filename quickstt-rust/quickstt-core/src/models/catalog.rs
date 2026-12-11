@@ -42,6 +42,7 @@ impl ModelDescriptor {
             ParakeetUnified | SenseVoiceGguf | WhisperGguf => {
                 vec![threads_param(), ctx_param(), tcpp_quant_param(), backend_param()]
             }
+            TranscribePsy2 => vec![threads_param(), psy_quant_param(), backend_param()],
             Whistle => vec![threads_param(), mode_param()],
             Canary => vec![threads_param(), ctx_param(), translate_param()],
             Photon => vec![],
@@ -175,6 +176,38 @@ pub fn whisper_gguf_name(model_dir: &str, quant: &str) -> String {
     format!("{stem}-{quant}.gguf")
 }
 
+/// QVAC TranscribePsy2 weights: Q4_0/Q5_0 are imatrix builds, Q8_0 plain —
+/// QVAC's published filenames (lowercase stem, e.g.
+/// "transcribepsy2-0.6b-q4_0-imat.gguf", "transcribepsy2-250m-eu-sub-q8_0.gguf").
+pub const PSY_QUANTS: [&str; 3] = ["Q4_0", "Q5_0", "Q8_0"];
+
+fn psy_quant_param() -> ParamSpec {
+    ParamSpec {
+        key: "quant".into(),
+        label: "Weights (int4–int8)".into(),
+        kind: ParamKind::Choice(PSY_QUANTS.iter().map(|q| q.to_string()).collect()),
+        default: "Q4_0".into(),
+        hint: "Q4_0 = int4 (smallest, fastest) … Q8_0 = int8 (most accurate). GPU and CPU both run the same file.".into(),
+    }
+}
+
+/// Validated TranscribePsy2 quant — anything else falls back to Q4_0.
+pub fn psy_quant(value: Option<String>) -> &'static str {
+    match value.as_deref().map(str::trim) {
+        Some(q) => PSY_QUANTS.iter().copied().find(|c| *c == q).unwrap_or("Q4_0"),
+        None => "Q4_0",
+    }
+}
+
+pub fn transcribepsy2_gguf_name(model_dir: &str, quant: &str) -> String {
+    let stem = model_dir.rsplit('/').next().unwrap_or(model_dir);
+    match quant {
+        "Q5_0" => format!("{stem}-q5_0-imat.gguf"),
+        "Q8_0" => format!("{stem}-q8_0.gguf"),
+        _ => format!("{stem}-q4_0-imat.gguf"),
+    }
+}
+
 /// Runtime for engines that can run on more than the CPU. The transcribe.cpp
 /// backend picks the device itself ("Auto": Vulkan GPU when the shipped
 /// build has the backend and a device exists, else CPU); explicit choices
@@ -299,6 +332,13 @@ pub enum EngineFamily {
     /// worker (Handy port). Same quant/runtime story as the other GGUF cards;
     /// distinct from the whisper.cpp GGML cards (WhisperCpp family).
     WhisperGguf,
+    /// QVAC TranscribePsy2 (Tether QVAC; 0.6B 25-language + 250M EU-sub):
+    /// Parakeet-TDT fine-tunes whose GGUFs use QVAC's own parakeet dialect
+    /// (`parakeet-ctc` arch — NOT loadable by Handy's transcribe.cpp), so
+    /// they run on the one-shot QVAC `parakeet` engine CLI instead. One
+    /// weights file per model; "quant" picks Q4_0..Q8_0, Runtime picks
+    /// Auto/CPU/Vulkan on that engine.
+    TranscribePsy2,
     /// Cactus Whistle (Apache-2.0): a single 16.9 MB `.cact` container run by
     /// the Cactus engine CLI. Offline, CPU-only, 7 languages with language
     /// detection. One-shot process per utterance (no idle RAM to release).
@@ -374,6 +414,7 @@ impl EngineFamily {
             EngineFamily::ParakeetUnified => "parakeet-unified-en",
             EngineFamily::SenseVoiceGguf => "sensevoice-gguf",
             EngineFamily::WhisperGguf => "whisper-gguf",
+            EngineFamily::TranscribePsy2 => "transcribepsy2",
             EngineFamily::Whistle => "cactus-whistle",
             EngineFamily::Canary => "canary",
             EngineFamily::Photon => "photon",
@@ -544,6 +585,33 @@ pub fn all_descriptors() -> Vec<ModelDescriptor> {
             accuracy: 88,
             speed: 95,
             blurb: "242M • 99 languages • int4–int8 weights, GPU or CPU".into(),
+            gpu_only: false,
+        },
+        // QVAC TranscribePsy2 (Tether QVAC Psy; Apache-2.0, NVIDIA Parakeet
+        // TDT lineage CC-BY-4.0). 0.6B multilingual (25 EU languages, beats
+        // its Parakeet-TDT-v3 base) + 250M EU-sub distilled (8 languages).
+        // QVAC-dialect GGUFs -> QVAC parakeet engine (tools/qvac_parakeet);
+        // "quant" picks Q4_0..Q8_0, Runtime Auto/CPU/Vulkan on that engine.
+        ModelDescriptor {
+            name: "TranscribePsy2 0.6B (GGUF)".into(),
+            engine_family: EngineFamily::TranscribePsy2,
+            model_dir: "transcribepsy2/transcribepsy2-0.6b".into(),
+            size_mb: 431,
+            widget_selectable: true,
+            accuracy: 92,
+            speed: 88,
+            blurb: "627M • 25 languages • int4–int8 weights, GPU or CPU".into(),
+            gpu_only: false,
+        },
+        ModelDescriptor {
+            name: "TranscribePsy2 250M EU (GGUF)".into(),
+            engine_family: EngineFamily::TranscribePsy2,
+            model_dir: "transcribepsy2/transcribepsy2-250m-eu-sub".into(),
+            size_mb: 188,
+            widget_selectable: true,
+            accuracy: 88,
+            speed: 96,
+            blurb: "254M • 8 EU languages • int4–int8 weights, GPU or CPU".into(),
             gpu_only: false,
         },
         // Cactus Whistle — Cactus Compute (Apache-2.0). A single 16.9 MB
@@ -968,6 +1036,21 @@ pub fn is_model_installed(desc: &ModelDescriptor) -> bool {
                 || complete(&whisper_gguf_name(&desc.model_dir, "Q6_K"), mb * 1_000_000)
                 || complete(&whisper_gguf_name(&desc.model_dir, "Q8_0"), mb * 1_200_000)
         }
+        EngineFamily::TranscribePsy2 => {
+            // QVAC sizes (desc.size_mb = Q4_0 bytes): Q5_0 ≈ 1.18× Q4_0,
+            // Q8_0 ≈ 1.62× (250M) / 1.74× (0.6B) — floors keep margin.
+            let complete = |name: &str, min: u64| {
+                model_path
+                    .join(name)
+                    .metadata()
+                    .map(|m| m.len() >= min)
+                    .unwrap_or(false)
+            };
+            let mb = desc.size_mb as u64;
+            complete(&transcribepsy2_gguf_name(&desc.model_dir, "Q4_0"), mb * 900_000)
+                || complete(&transcribepsy2_gguf_name(&desc.model_dir, "Q5_0"), mb * 1_100_000)
+                || complete(&transcribepsy2_gguf_name(&desc.model_dir, "Q8_0"), mb * 1_500_000)
+        }
         EngineFamily::Lfm3Audio => {
             // BOTH halves must be on disk: the speech LLM GGUF and an mmproj
             // (audio encoder). The mmproj may be ANY quant — Liquid ships
@@ -1220,7 +1303,7 @@ pub fn supported_languages(desc: &ModelDescriptor) -> Vec<String> {
     // is the only valid selection.
     if matches!(
         desc.engine_family,
-        EngineFamily::Qwen3Asr | EngineFamily::Cohere | EngineFamily::WhisperGguf
+        EngineFamily::Qwen3Asr | EngineFamily::Cohere | EngineFamily::WhisperGguf | EngineFamily::TranscribePsy2
     ) {
         return vec!["Auto".to_string()];
     }
@@ -1318,6 +1401,7 @@ pub fn models_for_hardware(
                     || d.name.contains("Parakeet Unified")
                     || d.name.contains("SenseVoice-Small (GGUF)")
                     || d.name.contains("Whisper Small (GGUF)")
+                    || d.name.contains("TranscribePsy2")
                     || d.name.contains("Whistle")
                     || d.name.contains("LFM3-Audio")
                     // Cloud models run identically on GPU and CPU machines.
@@ -1924,6 +2008,33 @@ mod tests {
             .find(|x| x.engine_family == EngineFamily::WhisperGguf)
             .unwrap();
         assert_eq!(supported_languages(&wg), vec!["Auto".to_string()]);
+    }
+
+    #[test]
+    fn transcribepsy2_registered_qvac_gguf() {
+        let psy: Vec<ModelDescriptor> = all_descriptors()
+            .into_iter()
+            .filter(|x| x.engine_family == EngineFamily::TranscribePsy2)
+            .collect();
+        assert_eq!(psy.len(), 2, "0.6B + 250M EU-sub cards");
+        for d in &psy {
+            assert_eq!(supported_languages(d), vec!["Auto".to_string()]);
+            let params = d.params();
+            let keys: Vec<&str> = params.iter().map(|p| p.key.as_str()).collect();
+            assert!(keys.contains(&"quant"), "quant param on {}", d.name);
+            assert!(keys.contains(&"backend"), "runtime param on {}", d.name);
+            assert!(keys.contains(&"threads"), "threads param on {}", d.name);
+            // QVAC published filenames (verified against the HF repos).
+            let q4 = transcribepsy2_gguf_name(&d.model_dir, "Q4_0");
+            assert!(q4.ends_with("-q4_0-imat.gguf"), "{}", q4);
+            assert!(transcribepsy2_gguf_name(&d.model_dir, "Q5_0").ends_with("-q5_0-imat.gguf"));
+            assert!(transcribepsy2_gguf_name(&d.model_dir, "Q8_0").ends_with("-q8_0.gguf"));
+        }
+        assert_eq!(psy_quant(Some("Q8_0".into())), "Q8_0");
+        assert_eq!(psy_quant(Some("Q4_K_M".into())), "Q4_0");
+        assert_eq!(psy_quant(None), "Q4_0");
+        // Visible on GPU machines too (Runtime dropdown reaches Vulkan).
+        assert!(models_for_hardware(true).iter().any(|d| d.name.contains("TranscribePsy2")));
     }
 
     #[test]

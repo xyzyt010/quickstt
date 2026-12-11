@@ -138,6 +138,11 @@ pub struct AppState {
     pub assistant_options: Vec<crate::actions::MediaCandidate>,
     /// Bumped each time a new assistant reply lands so the UI shows a brief pill alert.
     pub assistant_reply_seq: u64,
+    /// Full external-harness answer to paste verbatim (code-safe, no
+    /// flattening) when `harness_output` is paste|both. Consumed by the
+    /// Slint poll via `assistant_paste_seq`.
+    pub assistant_paste_text: String,
+    pub assistant_paste_seq: u64,
     /// Pocket TTS *engine* download (dashboard progress bar, 0-100).
     pub tts_engine_downloading: bool,
     pub tts_engine_progress: u8,
@@ -222,6 +227,8 @@ impl AppState {
             assistant_last_reply: String::new(),
             assistant_options: Vec::new(),
             assistant_reply_seq: 0,
+            assistant_paste_text: String::new(),
+            assistant_paste_seq: 0,
             tts_engine_downloading: false,
             tts_engine_progress: 0,
             tts_voice_downloading: false,
@@ -1556,11 +1563,17 @@ impl AppOrchestrator {
             }
         }
 
-        let (want_disfluency, cleanup_engine, want_assistant, want_tts) = (
+        let (want_disfluency, cleanup_engine, want_assistant, want_tts, want_needle) = (
             app_state.settings.clean_disfluencies,
             app_state.settings.disfluency_engine,
             app_state.settings.assistant_enabled,
             app_state.settings.tts_enabled,
+            // An external harness backend replaces Needle — don't preload
+            // a model that will never run (TTS warmup still applies).
+            {
+                let b = app_state.settings.agent_backend.trim();
+                b.is_empty() || b.eq_ignore_ascii_case("needle")
+            },
         );
         let state = Arc::new(Mutex::new(app_state));
         if want_disfluency
@@ -1573,7 +1586,7 @@ impl AppOrchestrator {
                 .name("assistant-warmup".to_string())
                 .spawn(move || {
                     let _ = crate::actions::media::detect_browsers_cached();
-                    if crate::models::assistant::AssistantEngine::assets_present() {
+                    if want_needle && crate::models::assistant::AssistantEngine::assets_present() {
                         let _ = crate::models::assistant::AssistantEngine::global().ensure_loaded();
                     }
                     if want_tts && crate::models::tts::TtsEngine::assets_present() {
@@ -1648,6 +1661,10 @@ impl AppOrchestrator {
                         s.status_message = "Listening...".into();
                         s.model_offloaded = false;
                         s.session_saw_speech = false;
+                        // Fresh session, fresh health: a stale SATURATED/DEAD
+                        // from the last turn must not fire the turn-end "!"
+                        // for a session that hasn't published health yet.
+                        s.input_health = crate::audio::conditioner::HEALTH_OK;
                         s.assistant_mode_active = false;
                         s.sleepword_triggered = false;
                         s.closing_audio
@@ -1670,6 +1687,7 @@ impl AppOrchestrator {
                         s.status_message = "Agentic listening…".into();
                         s.model_offloaded = false;
                         s.session_saw_speech = false;
+                        s.input_health = crate::audio::conditioner::HEALTH_OK;
                         s.assistant_mode_active = true;
                         s.sleepword_triggered = false;
                         s.closing_audio
@@ -2291,7 +2309,7 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str) {
     use crate::models::assistant::{execute_action, AssistantAction, AssistantEngine, ControlIntent};
     use crate::models::tts::TtsEngine;
 
-    let (prefs, default_platform, tts_enabled, cached_options) = {
+    let (prefs, default_platform, tts_enabled, cached_options, harness_cfg, harness_output) = {
         let mut s = state.lock().unwrap();
         s.assistant_busy = true;
         s.assistant_status = format!("Running: {}", query_text.trim());
@@ -2300,8 +2318,90 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str) {
             s.settings.default_media_platform.clone(),
             s.settings.tts_enabled,
             s.assistant_options.clone(),
+            crate::models::harness::HarnessConfig {
+                kind: s.settings.agent_backend.trim().to_lowercase(),
+                binary: s.settings.harness_binary.clone(),
+                workdir: s.settings.harness_workdir.clone(),
+                args: s.settings.harness_args.clone(),
+                model: s.settings.harness_model.clone(),
+                agent: s.settings.harness_agent.clone(),
+                timeout_secs: s.settings.harness_timeout_secs,
+                auto_approve: s.settings.harness_auto_approve,
+            },
+            s.settings.harness_output.trim().to_lowercase(),
         )
     };
+
+    // External harness backend (OpenCode / Pi / OpenBot / custom CLI):
+    // the user's own agent runs the spoken command; QuickSTT speaks (and
+    // optionally pastes) the answer. Pre-flight failures (not configured,
+    // binary not found) fall through to the built-in Needle path below;
+    // a failure AFTER the harness accepted the prompt is reported, never
+    // silently re-run through Needle (side effects may already exist).
+    if !harness_cfg.kind.is_empty() && harness_cfg.kind != "needle" {
+        use crate::models::harness;
+        if harness::configured(&harness_cfg) {
+            match harness::available(&harness_cfg) {
+                Ok(_bin) => {
+                    let label = match harness_cfg.kind.as_str() {
+                        "opencode" => "OpenCode",
+                        "pi" => "Pi",
+                        "openbot" => "OpenBot",
+                        _ => "Agent",
+                    };
+                    if let Ok(mut s) = state.lock() {
+                        s.assistant_status = format!("{label} is working…");
+                    }
+                    let spoken_of = |text: &str| -> String {
+                        let mut out: String = text.chars().take(400).collect();
+                        if text.chars().count() > 400 {
+                            out.push_str("…");
+                        }
+                        out
+                    };
+                    match harness::run(&harness_cfg, query_text) {
+                        Ok(answer) => {
+                            let spoken = spoken_of(&answer);
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.assistant_busy = false;
+                                s.assistant_status = format!("{label} done");
+                                s.assistant_last_reply = answer.clone();
+                                s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+                                if harness_output == "paste" || harness_output == "both" {
+                                    s.assistant_paste_text = answer.clone();
+                                    s.assistant_paste_seq = s.assistant_paste_seq.saturating_add(1);
+                                }
+                            }
+                            info!("Harness [{label}] reply: {}", spoken);
+                            if tts_enabled {
+                                TtsEngine::global().speak(&spoken);
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            let spoken = spoken_of(&format!("Agent failed: {e:#}"));
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.assistant_busy = false;
+                                s.assistant_status = spoken.clone();
+                                s.assistant_last_reply = spoken.clone();
+                                s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+                            }
+                            warn!("Harness [{label}] failed: {e:#}");
+                            if tts_enabled {
+                                TtsEngine::global().speak(&spoken);
+                            }
+                            return;
+                        }
+                    }
+                }
+                Err(reason) => {
+                    warn!("Harness unavailable ({reason}); falling back to Needle 3");
+                }
+            }
+        }
+    }
 
     if !AssistantEngine::assets_present() {
         if let Ok(mut s) = state.lock() {

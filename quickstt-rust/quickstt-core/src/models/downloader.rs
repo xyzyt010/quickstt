@@ -170,6 +170,7 @@ fn install_model(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<
         EngineFamily::ParakeetUnified => install_parakeet_unified(desc, state),
         EngineFamily::SenseVoiceGguf => install_sensevoice_gguf(desc, state),
         EngineFamily::WhisperGguf => install_whisper_gguf(desc, state),
+        EngineFamily::TranscribePsy2 => install_transcribepsy2(desc, state),
         EngineFamily::Lfm3Audio => install_lfm3_audio(desc, state),
         EngineFamily::Whistle => install_whistle(desc, state),
         EngineFamily::Canary => install_canary(desc, state),
@@ -1130,6 +1131,8 @@ const COHERE_REPO_2B: &str = "handy-computer/cohere-transcribe-2.0-gguf";
 const PARAKEET_UNIFIED_REPO: &str = "handy-computer/parakeet-unified-en-0.6b-gguf";
 const SENSEVOICE_GGUF_REPO: &str = "handy-computer/SenseVoiceSmall-gguf";
 const WHISPER_GGUF_REPO: &str = "handy-computer/whisper-small-gguf";
+const TRANSCRIBEPSY2_REPO_06B: &str = "qvac/TranscribePsy2-0.6B-ggufs";
+const TRANSCRIBEPSY2_REPO_250M: &str = "qvac/TranscribePsy2-250M-EU-sub-ggufs";
 
 /// Read the user's int4..int8 choice now (the lock is released before any
 /// download work so the UI thread never blocks on us).
@@ -1246,6 +1249,22 @@ fn install_whisper_gguf(desc: &ModelDescriptor, state: &SharedState) -> anyhow::
         "whisper-small-",
         "Whisper Small",
     )
+}
+
+fn install_transcribepsy2(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<()> {
+    let quant = {
+        let st = state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("app state lock poisoned"))?;
+        catalog::psy_quant(desc.param_value(&st.settings.model_params, "quant"))
+    };
+    let file = catalog::transcribepsy2_gguf_name(&desc.model_dir, quant);
+    let (repo, label) = if desc.model_dir.contains("250m") {
+        (TRANSCRIBEPSY2_REPO_250M, "TranscribePsy2 250M EU")
+    } else {
+        (TRANSCRIBEPSY2_REPO_06B, "TranscribePsy2 0.6B")
+    };
+    install_tcpp_gguf(desc, state, repo, &file, "transcribepsy2-", label)
 }
 
 // ── Liquid AI LFM3-Audio-2B (llama.cpp GGUF, b11960 / v0.8.0+) ──

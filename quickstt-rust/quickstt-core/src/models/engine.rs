@@ -23,6 +23,9 @@ pub struct SttEngineConfig {
     pub whisper_cli_path: Option<PathBuf>,
     pub sherpa_onnx_path: Option<PathBuf>,
     pub parakeet_engine_path: Option<PathBuf>,
+    /// QVAC `parakeet` engine CLI (tools/qvac_parakeet) for TranscribePsy2
+    /// GGUF models — one-shot per utterance.
+    pub qvac_parakeet_path: Option<PathBuf>,
     pub vosk_path: Option<PathBuf>,
     pub nemotron_path: Option<PathBuf>,
     /// Cactus engine CLI for Whistle `.cact` models (one-shot per turn,
@@ -136,6 +139,15 @@ impl SttEngineConfig {
             exe_dir.join(format!("tools/parakeet/parakeet_engine{}", exe_ext)),
             models_root.join(format!("runtimes/parakeet/parakeet_engine{}", exe_ext)),
             PathBuf::from(format!("/usr/lib/quickstt/tools/parakeet/parakeet_engine{}", exe_ext)),
+        ];
+
+        // QVAC parakeet engine (TranscribePsy2 GGUFs). Ships under
+        // tools/qvac_parakeet next to its ggml shared libraries.
+        let qvac_candidates = [
+            bundled_tools.join(format!("qvac_parakeet/parakeet{}", exe_ext)),
+            exe_dir.join(format!("tools/qvac_parakeet/parakeet{}", exe_ext)),
+            models_root.join(format!("runtimes/qvac_parakeet/parakeet{}", exe_ext)),
+            PathBuf::from(format!("/usr/lib/quickstt/tools/qvac_parakeet/parakeet{}", exe_ext)),
         ];
 
         // Vosk: libvosk.so is loaded by native stt_service; Rust-side helper binary (optional)
@@ -262,6 +274,7 @@ impl SttEngineConfig {
             whisper_cli_path: whisper_existing.first().cloned(),
             sherpa_onnx_path: sherpa_candidates.iter().find(|p| p.exists()).cloned(),
             parakeet_engine_path: parakeet_candidates.iter().find(|p| p.exists()).cloned(),
+            qvac_parakeet_path: qvac_candidates.iter().find(|p| p.exists()).cloned(),
             vosk_path: vosk_candidates.iter().find(|p| p.exists()).cloned(),
             nemotron_path: nemotron_existing.first().cloned(),
             whistle_path: whistle_existing.first().cloned(),
@@ -480,6 +493,9 @@ pub fn transcribe_with_language(
         }
         EngineFamily::WhisperGguf => {
             transcribe_whisper_gguf(config, &model_dir, wav_path, descriptor)
+        }
+        EngineFamily::TranscribePsy2 => {
+            transcribe_qvac_parakeet(config, &model_dir, wav_path, descriptor)
         }
         EngineFamily::Lfm3Audio => transcribe_lfm3_audio(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Whistle => transcribe_whistle(config, &model_dir, wav_path, language, descriptor),
@@ -2338,6 +2354,111 @@ fn transcribe_whisper_gguf(
     )
 }
 
+/// QVAC TranscribePsy2 via the one-shot QVAC `parakeet` engine CLI
+/// (tools/qvac_parakeet). Unlike the Handy TCPP models these GGUFs use
+/// QVAC's own parakeet dialect, so they never touch transcribe.cpp.
+/// Runtime: explicit CPU/Vulkan maps to `--backend`; Auto omits it and
+/// the engine picks (GPU backend when the shipped build has one).
+fn transcribe_qvac_parakeet(
+    config: &SttEngineConfig,
+    model_dir: &Path,
+    wav_path: &Path,
+    descriptor: &ModelDescriptor,
+) -> Result<String> {
+    let cli = config.qvac_parakeet_path.as_ref().context(
+        "QVAC parakeet engine not found — it ships with the app under tools/qvac_parakeet",
+    )?;
+    let gguf = find_transcribepsy2_gguf(model_dir)?;
+    let threads = param_threads_auto(descriptor);
+    let backend = param(descriptor, "backend").trim().to_lowercase();
+    info!(
+        "TranscribePsy2 via QVAC parakeet {:?} gguf={:?} threads={} backend={}",
+        cli, gguf, threads, backend
+    );
+    let mut cmd = Command::new(cli);
+    no_window(&mut cmd);
+    // The engine loads ggml shared libraries staged beside the binary.
+    if let Some(dir) = cli.parent() {
+        cmd.current_dir(dir);
+        #[cfg(target_os = "linux")]
+        {
+            let cur = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let joined = if cur.is_empty() {
+                dir.display().to_string()
+            } else {
+                format!("{}:{}", dir.display(), cur)
+            };
+            cmd.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+    cmd.arg("--model")
+        .arg(&gguf)
+        .arg("--wav")
+        .arg(wav_path)
+        .arg("--threads")
+        .arg(threads.to_string());
+    if backend == "cpu" || backend == "vulkan" {
+        cmd.arg("--backend").arg(&backend);
+    }
+    let output = cmd.output().context("Failed to run QVAC parakeet engine")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        warn!("QVAC parakeet error: {}", stderr);
+        anyhow::bail!(
+            "QVAC parakeet failed ({}): {}",
+            describe_exit(&output.status),
+            stderr
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_qvac_output(&stdout))
+}
+
+/// Extract the transcript from QVAC parakeet CLI stdout. The CLI prints
+/// log chatter plus the transcript; JSON lines carrying a `text` field
+/// win, then an explicit `text:`/`transcript:` line, then the remaining
+/// non-log lines joined.
+fn parse_qvac_output(stdout: &str) -> String {
+    let mut json_text: Option<String> = None;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Some(t) = v.get("text").and_then(|s| s.as_str()) {
+                    json_text = Some(t.to_string());
+                }
+            }
+        }
+    }
+    if let Some(t) = json_text {
+        if !t.trim().is_empty() {
+            return t.trim().to_string();
+        }
+    }
+    for line in stdout.lines() {
+        let t = line.trim();
+        for prefix in ["text:", "transcript:", "Transcript:"] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                return rest.trim().to_string();
+            }
+        }
+    }
+    let is_log = |l: &str| {
+        l.starts_with('[')
+            || l.starts_with("ggml")
+            || l.starts_with("parakeet")
+            || l.to_lowercase().contains("elapsed")
+            || l.to_lowercase().contains("loading model")
+            || l.to_lowercase().contains("detected language")
+    };
+    let kept: Vec<&str> = stdout
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('{') && !is_log(l))
+        .collect();
+    kept.join(" ")
+}
+
 /// Shared transcribe.cpp GGUF path (Qwen3-ASR, Cohere Transcribe, Parakeet
 /// Unified, SenseVoice-Small): try every
 /// available engine binary in priority order, `finder` resolving the weights.
@@ -2602,6 +2723,10 @@ fn find_sensevoice_gguf(model_dir: &Path) -> Result<PathBuf> {
 
 fn find_whisper_gguf(model_dir: &Path) -> Result<PathBuf> {
     find_tcpp_gguf_by_prefix(model_dir, "whisper-small-", "Whisper Small")
+}
+
+fn find_transcribepsy2_gguf(model_dir: &Path) -> Result<PathBuf> {
+    find_tcpp_gguf_by_prefix(model_dir, "transcribepsy2-", "TranscribePsy2")
 }
 
 /// Liquid AI LFM3-Audio-2B via llama.cpp's `llama cli` (one-shot, offline).
