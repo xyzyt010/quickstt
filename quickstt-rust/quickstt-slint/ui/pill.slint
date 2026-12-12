@@ -20,6 +20,27 @@
 // Upper pill carries NO transcript text — waveform/bars only. The transcript
 // lives in the TextBoard popup only.
 
+// Square stop button (dark circle + white square): the ONLY stop control
+// while recording/transcribing — the mic capsule is hidden in those phases.
+component StopButton inherits Rectangle {
+    callback clicked();
+    width: 26px;
+    height: 26px;
+    border-radius: 13px;
+    background: #2E2E33;
+    Rectangle {
+        width: 9px;
+        height: 9px;
+        x: 8.5px;
+        y: 8.5px;
+        background: #FFFFFF;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { clicked(); }
+    }
+}
+
 // Shared status pill content: black rounded pill, 34px tall (roomy — 16px
 // idle text), width comes from `upper_w` (Rust shrink-wraps it around the
 // status line, +40% air).
@@ -80,54 +101,54 @@ component UpperPill inherits Rectangle {
         width: parent.width;
         height: parent.height;
         for v[idx] in dot_field: Rectangle {
-            width: 1.9px;
-            height: 1.9px;
-            border-radius: 0.95px;
-            x: (parent.width - dot_cols * 3.5px) / 2 + mod(idx, dot_cols) * 3.5px - 0.95px;
-            y: (parent.height - dot_rows * 3.5px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 3.5px - 0.95px;
+            width: 2.7px;
+            height: 2.7px;
+            border-radius: 1.35px;
+            // 4.0px pitch (mirrors Rust), shifted left to clear the stop
+            // button on the right.
+            x: (parent.width - dot_cols * 4.0px) / 2 - 14px + mod(idx, dot_cols) * 4.0px - 1.35px;
+            y: (parent.height - dot_rows * 4.0px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 4.0px - 1.35px;
             background: #FFFFFF;
-            opacity: min(1.0, v);
-            visible: v > 0.02;
+            opacity: min(1.0, v * 1.4 + 0.06);
+            visible: v > 0.015;
         }
-        Rectangle {
-            x: parent.width - 30px;
-            y: 5px;
-            width: 24px;
-            height: 24px;
-            border-radius: 12px;
-            background: #26262A;
-            Rectangle {
-                width: 8px;
-                height: 8px;
-                x: 8px;
-                y: 8px;
-                background: #FFFFFF;
-            }
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { stop_recording(); }
-            }
+        StopButton {
+            x: parent.width - 31px;
+            y: 4px;
+            clicked => { stop_recording(); }
         }
     }
 
-    // 2 transcribing — compact label + bouncing dots, centred.
-    if phase == 2 && alert_text == "": HorizontalLayout {
+    // 2 transcribing — compact label + bouncing dots, centred in the space
+    // left of the stop button (full recording width — no shrink).
+    if phase == 2 && alert_text == "": Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
-        spacing: 6px;
-        alignment: center;
-        Text {
-            text: "Transcribing…";
-            color: #FFFFFF;
-            font-size: 14px;
-            font-weight: 600;
-            vertical-alignment: center;
+        HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width - 36px;
+            height: parent.height;
+            spacing: 6px;
+            alignment: center;
+            Text {
+                text: "Transcribing…";
+                color: #FFFFFF;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            Rectangle { width: 5px; height: 5px; y: 14.5px; border-radius: 2.5px; background: (mod(loading_tick, 3) == 0) ? #FFFFFF : #555555; }
+            Rectangle { width: 5px; height: 5px; y: 14.5px; border-radius: 2.5px; background: (mod(loading_tick, 3) == 1) ? #FFFFFF : #555555; }
+            Rectangle { width: 5px; height: 5px; y: 14.5px; border-radius: 2.5px; background: (mod(loading_tick, 3) == 2) ? #FFFFFF : #555555; }
         }
-        Rectangle { width: 5px; height: 5px; y: 14.5px; border-radius: 2.5px; background: (mod(loading_tick, 3) == 0) ? #FFFFFF : #555555; }
-        Rectangle { width: 5px; height: 5px; y: 14.5px; border-radius: 2.5px; background: (mod(loading_tick, 3) == 1) ? #FFFFFF : #555555; }
-        Rectangle { width: 5px; height: 5px; y: 14.5px; border-radius: 2.5px; background: (mod(loading_tick, 3) == 2) ? #FFFFFF : #555555; }
+        StopButton {
+            x: parent.width - 31px;
+            y: 4px;
+            clicked => { stop_recording(); }
+        }
     }
 
     // 3 done — green check + "Done" only (no transcript tail here).
@@ -353,7 +374,10 @@ export component PillWidget inherits Window {
     // mic capsule (gap = 3px, y: 13px, height: 34px, mic top at 50px).
     if expanded && !vertical: Rectangle {
         x: (win_w - 240px) / 2 + slide_px * 1px;
-        y: (13 + rise_px) * 1px;
+        // While recording/transcribing the mic capsule is gone and the
+        // square stop lives in the status pill: drop the pill to the dock
+        // edge (where the capsule sat) at full recording width.
+        y: (phase == 1 || phase == 2) ? win_h - 40px : (13 + rise_px) * 1px;
         width: 240px;
         height: 34px;
         opacity: upper_op;
@@ -376,6 +400,9 @@ export component PillWidget inherits Window {
     }
     if expanded && !vertical: Rectangle {
         // Morphs from 36x8 mini bar into 43x32 oval (slim mic pill, radius 16px).
+        // Hidden while recording/transcribing: no red mic to close the turn —
+        // the square stop button in the status pill is the only stop there.
+        visible: !(phase == 1 || phase == 2);
         x: Math.round((win_w / 1px - (36 + 7 * mic_grow)) / 2) * 1px;
         y: win_h - Math.round(8 + 24 * mic_grow) * 1px;
         width: Math.round(36 + 7 * mic_grow) * 1px;
@@ -444,6 +471,8 @@ export component PillWidget inherits Window {
     }
     if expanded && vertical && !mirror: Rectangle {
         // Morphs from the 9x41 mini bar into the slender 32x47 vertical capsule.
+        // Hidden while recording/transcribing (see bottom dock note).
+        visible: !(phase == 1 || phase == 2);
         x: win_w - Math.round(9 + 23 * mic_grow) * 1px - 2px;
         y: Math.round((win_h / 1px - (41 + 6 * mic_grow)) / 2) * 1px;
         width: Math.round(9 + 23 * mic_grow) * 1px;
@@ -493,6 +522,8 @@ export component PillWidget inherits Window {
     }
     if expanded && vertical && mirror: Rectangle {
         // Mirrored morph: left (screen-edge) side pinned, slender 32x47 vertical capsule.
+        // Hidden while recording/transcribing (see bottom dock note).
+        visible: !(phase == 1 || phase == 2);
         x: 2px;
         y: Math.round((win_h / 1px - (41 + 6 * mic_grow)) / 2) * 1px;
         width: Math.round(9 + 23 * mic_grow) * 1px;

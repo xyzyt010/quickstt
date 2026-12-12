@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.0-alpha.81] — 2026-12-12
+
+### Desktop — Fixed
+- **Stuck "Transcribing…" resolved.** Three separate latches could wedge the pill on the spinner forever: (1) a hung background cleanup worker held the pill in phase 2 while the old watchdog only aborted the core transcribe — it could never clear the cleanup latch; a dedicated 25 s cleanup-only fuse now abandons the cleanup (raw text is delivered), discards the zombie worker's late result via a generation guard, and kills the worker. (2) The watchdog's PID lookups locked the very session mutexes a hung worker holds, so the watchdog blocked on the hang it was meant to clear — worker PIDs are now kept in a lock-free registry, and the general fuse (120 s) kills every registered worker. (3) One-shot engines (whisper-cli, transcribe-cli, QVAC, sherpa, LFM3, Whistle, Vosk, DeepFilter) ran with `Command::output()` and no deadline; they now run bounded by audio length and are killed on expiry, and an epoch guard drops results from aborted turns instead of pasting stale text later.
+- **Intermittent Ctrl+Space fixed.** In toggle mode a press while the previous turn was still transcribing (mic already closed) was misread as "stop", so the press did nothing and a second press was needed — a toggle press now stops only a session that is actually capturing. A lost key-release event latched the hotkey's key-down flag forever (every later press swallowed as autorepeat until restart); the latch is now reconciled against the physical key state. Hotkey command sends also retry briefly instead of being dropped when the command channel is momentarily full.
+
+### Desktop — Improved
+- **DotScope waveform is much more visible**: larger dots (2.7 px on a 4 px pitch, up from 1.9 px on 3.5 px), brighter rendering, a full-width (200 px) recording pill, and a lower quiet gate with a gain curve so quiet speech no longer flat-lines the trace.
+- **Pill during dictation**: the red mic capsule is gone while recording/transcribing — the square stop button in the status pill is now the only stop control (it also aborts an in-flight transcription), and the pill no longer shrinks to a smaller size while transcribing.
+
 ## [2.0.0-alpha.80] — 2026-12-11
 
 ### Desktop — Added

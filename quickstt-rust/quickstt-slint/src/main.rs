@@ -106,6 +106,18 @@ fn should_watch_ptt_release(
         && (recording || transcribing || mic_open)
 }
 
+/// Toggle-mode Ctrl+Space: does this press STOP the live session (vs start
+/// a new one)? Only a session that is actually capturing counts as "live":
+/// Recording, or Transcribing while the mic is still open (a streaming
+/// segment boundary mid-dictation). The old check also treated
+/// `pending_transcribes > 0` / a merely-open mic as live, so pressing
+/// Ctrl+Space to start dictating while the previous turn was still
+/// transcribing (mic already closed) issued a Stop instead — the press
+/// appeared to do nothing and a second press was needed.
+pub fn toggle_press_stops(recording: bool, transcribing: bool, mic_open: bool) -> bool {
+    recording || (transcribing && mic_open)
+}
+
 /// Leave debounce for the hover-expand state machine. The pill expands the
 /// instant the cursor arrives, but only collapses once the cursor has been
 /// gone for this long. Mint proved why: a single flaky X pointer round-trip
@@ -3676,8 +3688,11 @@ fn main() -> QuickSttResult<()> {
     // pill mid-morph (the observed lock-up). The poll ships the raw turn
     // text, keeps animating, and pastes the cleaned text when it lands.
     let cleanup_busy: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-    // (raw, cleaned) published by the worker; poll takes it and delivers.
-    let cleanup_result: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    // (generation, raw, cleaned) published by the worker; poll takes it and
+    // delivers. The generation lets the poll discard a result from a worker
+    // whose turn was already abandoned by the stuck-cleanup watchdog (a
+    // late result must never swap/paste into a newer turn).
+    let cleanup_result: Arc<Mutex<Option<(u64, String, String)>>> = Arc::new(Mutex::new(None));
     // How long this cleanup engine took last turn. The paste grace below is
     // derived from it, so a fast engine keeps its cleaned-text window and a
     // per-turn GGUF loader never makes the user wait out a fixed 1.5 s.
@@ -4113,6 +4128,21 @@ fn dock_hop(
                 // lives until the process exits.
                 std::mem::forget(manager);
                 *mlock(&hotkey_ok) = true;
+                // Command sends from this thread retry briefly instead of a
+                // single try_send: the command channel is only 256 deep and
+                // audio-level traffic can fill it while the command loop is
+                // busy (e.g. during a model-switch unload), which dropped
+                // whole presses ("Ctrl+Space sometimes does nothing"). This
+                // dedicated thread may block briefly (~1 s worst case).
+                let send_cmd = |make: &dyn Fn() -> OrchestratorCommand| -> bool {
+                    for _ in 0..100 {
+                        if tx.try_send(make()).is_ok() {
+                            return true;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    false
+                };
                 loop {
                     // Pump THIS thread's message queue on Windows: the global-hotkey
                     // hidden window was created on this thread, and its
@@ -4149,9 +4179,22 @@ fn dock_hop(
                                 continue;
                             }
                             if ev.state == HotKeyState::Pressed {
-                                if key_down_c.swap(true, Ordering::AcqRel) {
-                                    log_line("Ctrl+Space autorepeat-pressed ignored");
-                                    continue;
+                                let was_down = key_down_c.swap(true, Ordering::AcqRel);
+                                if was_down {
+                                    if widget_platform::ctrl_space_down() == Some(false) {
+                                        // The latch says "down" but the keys are
+                                        // physically up: a Released event was
+                                        // lost. Without this repair every later
+                                        // press is swallowed as autorepeat and
+                                        // Ctrl+Space stays dead until restart
+                                        // (toggle mode had no watchdog reset).
+                                        log_line(
+                                            "Ctrl+Space: stale key-down latch reset (physical keys up)",
+                                        );
+                                    } else {
+                                        log_line("Ctrl+Space autorepeat-pressed ignored");
+                                        continue;
+                                    }
                                 }
                             } else if ev.state == HotKeyState::Released {
                                 key_down_c.store(false, Ordering::Release);
@@ -4170,19 +4213,17 @@ fn dock_hop(
                                     let live = st
                                         .lock()
                                         .map(|s| {
-                                            s.mode == AppMode::Recording
-                                                || s.mode == AppMode::Transcribing
-                                                || s.pending_transcribes > 0
-                                                || s.mic_open
+                                            toggle_press_stops(
+                                                s.mode == AppMode::Recording,
+                                                s.mode == AppMode::Transcribing,
+                                                s.mic_open,
+                                            )
                                         })
                                         .unwrap_or(false);
                                     if live {
                                         *mlock(&ph) = false;
                                         log_line("toggle: session live → stopping");
-                                        if tx
-                                            .try_send(OrchestratorCommand::StopListening)
-                                            .is_err()
-                                        {
+                                        if !send_cmd(&|| OrchestratorCommand::StopListening) {
                                             log_line("PTT send FAILED (command loop dead?)");
                                         }
                                         continue;
@@ -4222,7 +4263,7 @@ fn dock_hop(
                                 if let Some(ref wh) = *mlock(&wh_for_ptt) {
                                     wh.stop();
                                 }
-                                if tx.try_send(OrchestratorCommand::StartListening).is_err() {
+                                if !send_cmd(&|| OrchestratorCommand::StartListening) {
                                     log_line("PTT send FAILED (command loop dead?)");
                                 } else if toggle {
                                     log_line("toggle: started (release ignored; next press/timeout/sleepword stops)");
@@ -4233,7 +4274,7 @@ fn dock_hop(
                                 }
                                 log_line("PTT release");
                                 *mlock(&ph) = false;
-                                if tx.try_send(OrchestratorCommand::StopListening).is_err() {
+                                if !send_cmd(&|| OrchestratorCommand::StopListening) {
                                     log_line("PTT send FAILED (command loop dead?)");
                                 }
                             }
@@ -4249,8 +4290,15 @@ fn dock_hop(
                                 continue;
                             }
                             if ev.state == HotKeyState::Pressed {
-                                if asst_key_down_c.swap(true, Ordering::AcqRel) {
-                                    continue;
+                                let was_down = asst_key_down_c.swap(true, Ordering::AcqRel);
+                                if was_down {
+                                    if widget_platform::assistant_hotkey_down() == Some(false) {
+                                        log_line(
+                                            "Ctrl+Alt+Space: stale key-down latch reset (physical keys up)",
+                                        );
+                                    } else {
+                                        continue;
+                                    }
                                 }
                                 log_line(&format!(
                                     "Ctrl+Alt+Space Agentic PTT pressed ({} mode)",
@@ -4260,16 +4308,17 @@ fn dock_hop(
                                     let live = st
                                         .lock()
                                         .map(|s| {
-                                            s.mode == AppMode::Recording
-                                                || s.mode == AppMode::Transcribing
-                                                || s.pending_transcribes > 0
-                                                || s.mic_open
+                                            toggle_press_stops(
+                                                s.mode == AppMode::Recording,
+                                                s.mode == AppMode::Transcribing,
+                                                s.mic_open,
+                                            )
                                         })
                                         .unwrap_or(false);
                                     if live {
                                         *mlock(&asst_ph) = false;
                                         log_line("Agentic toggle: session live → stopping");
-                                        if tx.try_send(OrchestratorCommand::StopListening).is_err() {
+                                        if !send_cmd(&|| OrchestratorCommand::StopListening) {
                                             log_line("Agentic PTT Stop failed");
                                         }
                                         continue;
@@ -4296,7 +4345,7 @@ fn dock_hop(
                                 if let Some(ref wh) = *mlock(&wh_for_ptt) {
                                     wh.stop();
                                 }
-                                if tx.try_send(OrchestratorCommand::StartAssistantListening).is_err() {
+                                if !send_cmd(&|| OrchestratorCommand::StartAssistantListening) {
                                     log_line("Agentic PTT Start failed");
                                 }
                             } else if ev.state == HotKeyState::Released {
@@ -4306,7 +4355,7 @@ fn dock_hop(
                                 }
                                 log_line("Ctrl+Alt+Space Agentic PTT released");
                                 *mlock(&asst_ph) = false;
-                                if tx.try_send(OrchestratorCommand::StopListening).is_err() {
+                                if !send_cmd(&|| OrchestratorCommand::StopListening) {
                                     log_line("Agentic PTT Stop failed");
                                 }
                             }
@@ -4419,12 +4468,30 @@ fn dock_hop(
         let tx_cmd = tx_cmd.clone();
         let mic_live = mic_live.clone();
         let turn_done_at_stop = turn_done_at.clone();
+        let state_stop = state.clone();
         pill.on_stop_recording(move || {
             log_line("ui: pill stop button");
             *mlock(&mic_live) = false;
             *mlock(&turn_done_at_stop) = None;
             if tx_cmd.try_send(OrchestratorCommand::StopListening).is_err() {
                 log_line("stop send FAILED (command loop dead?)");
+            }
+            // Same square during the Transcribing phase: StopListening only
+            // flips the turn INTO Transcribing when a job is pending, so
+            // abort the in-flight transcribe too — otherwise the square
+            // appears to do nothing while the spinner runs on.
+            let core_busy = state_stop
+                .lock()
+                .map(|s| {
+                    s.mode == AppMode::Transcribing || s.pending_transcribes > 0
+                })
+                .unwrap_or(false);
+            if core_busy
+                && tx_cmd
+                    .try_send(OrchestratorCommand::AbortTranscribe)
+                    .is_err()
+            {
+                log_line("stop abort send FAILED (command loop dead?)");
             }
         });
     }
@@ -5834,6 +5901,13 @@ fn dock_hop(
     let mut cleanup_deadline: Option<std::time::Instant> = None;
     let mut cleanup_delivered = false;
     let mut cleanup_raw = String::new();
+    // Generation of the in-flight cleanup worker (see cleanup_result). The
+    // stuck-cleanup watchdog bumps it on abandon so the zombie worker's
+    // late result is discarded instead of applied to a newer turn.
+    let mut cleanup_gen: u64 = 0;
+    // Anchor for the cleanup-only stuck fuse: phase 2 held purely by
+    // `cleanup_busy` while the core is idle (see watchdog below).
+    let mut cleanup_stuck_since: Option<std::time::Instant> = None;
     let mut tb_until = std::time::Instant::now();
     let mut transcribing_since: Option<std::time::Instant> = None;
     let mut alert_until = std::time::Instant::now();
@@ -7380,6 +7454,29 @@ fn dock_hop(
                     ptt_key_down_timer.store(false, Ordering::Release);
                     asst_key_down_timer.store(false, Ordering::Release);
                 }
+                // Physical key reconciliation: a lost Released event latches
+                // the hotkey thread's key-down flag forever, and every later
+                // press is then swallowed as "autorepeat" — Ctrl+Space dead
+                // until restart (toggle mode had no watchdog to clear it).
+                // The physical state is the truth: latch down + keys really
+                // up ⇒ clear the latch (the session-stop repairs below own
+                // the session itself; this only un-wedges future presses).
+                if ptt_key_down_timer.load(Ordering::Acquire)
+                    && widget_platform::ctrl_space_down() == Some(false)
+                {
+                    ptt_key_down_timer.store(false, Ordering::Release);
+                    log_line(
+                        "key latch reconciled: physical Ctrl+Space up (lost release repaired)",
+                    );
+                }
+                if asst_key_down_timer.load(Ordering::Acquire)
+                    && widget_platform::assistant_hotkey_down() == Some(false)
+                {
+                    asst_key_down_timer.store(false, Ordering::Release);
+                    log_line(
+                        "key latch reconciled: physical Ctrl+Alt+Space up (lost release repaired)",
+                    );
+                }
                 // PTT held + mic capsule ON both count as live for display.
                 let asst_ptt = *mlock(&assistant_ptt_held_timer);
                 let ptt = *mlock(&ptt_held_timer) || asst_ptt;
@@ -7918,7 +8015,14 @@ fn dock_hop(
                     // above, so the pill held its "Transcribing…" phase the
                     // whole time — no freeze, no flicker.
                     let finished = mlock(&cleanup_result_timer).take();
-                    if let Some((raw, cleaned)) = finished {
+                    if let Some((fgen, raw, cleaned)) = finished {
+                        if fgen != cleanup_gen {
+                            // Worker from an abandoned turn finishing late:
+                            // discard — busy/result belong to the current
+                            // cleanup, and applying this would swap text in
+                            // the wrong turn's buffer region.
+                            log_line("cleanup result discarded (stale generation)");
+                        } else {
                         cleanup_busy_timer.store(false, Ordering::Relaxed);
                         cleanup_deadline = None;
                         let full = if cleaned.trim().is_empty() {
@@ -7996,6 +8100,7 @@ fn dock_hop(
                             deliver_transcription_output(&full, out_mode, target_fg);
                         }
                         cleanup_delivered = false;
+                        }
                     }
 
                     // Grace deadline: cleanup engines load their weights per
@@ -8149,6 +8254,7 @@ fn dock_hop(
                                 let local_engine = engine;
                                 let res_slot = Arc::clone(&cleanup_result_timer);
                                 let last_ms_slot = Arc::clone(&cleanup_last_ms_timer);
+                                let cleanup_gen_spawn = cleanup_gen;
                                 let spawn_res = std::thread::Builder::new()
                                     .name("cleanup-final".into())
                                     .spawn(move || {
@@ -8213,7 +8319,8 @@ fn dock_hop(
                                         // model load.
                                         *mlock(&last_ms_slot) =
                                             t0.elapsed().as_millis() as u64;
-                                        *mlock(&res_slot) = Some((raw_thread, cleaned));
+                                        *mlock(&res_slot) =
+                                            Some((cleanup_gen_spawn, raw_thread, cleaned));
                                     });
                                 match spawn_res {
                                     Ok(_) => {
@@ -8367,31 +8474,102 @@ fn dock_hop(
                     logged_msg = msg.clone();
                 }
                 p.set_phase(phase);
-                // Watchdog: a hung engine must never wedge the pill in
-                // "Transcribing…" forever. Past 150s, kill the helper by PID
-                // (Slint's own parakeet child only — C++ untouched) and abort
-                // the turn; the next turn respawns the engine session.
+                // Watchdogs: a hung engine OR a hung cleanup worker must never
+                // wedge the pill in "Transcribing…" forever. Two fuses:
+                //  - cleanup-only (core idle, phase 2 held purely by the
+                //    UI-side cleanup latch): 25 s. The old watchdog only
+                //    aborted the CORE transcribe, which cannot clear
+                //    `cleanup_busy` — the pill spun forever and every 150 s
+                //    abort just re-armed the fuse ("sometimes stuck
+                //    transcribing"). Abandoning delivers the raw turn (if
+                //    the grace path has not already), bumps the cleanup
+                //    generation so the zombie worker's late result is
+                //    discarded, and kills the worker processes.
+                //  - any phase 2 stuck for 120 s: kill every registered
+                //    worker PID (lock-free registry — the session mutexes
+                //    are held by the hung workers themselves, so the old
+                //    lock-based PID accessors blocked this very watchdog),
+                //    abandon the cleanup, abort the core turn. Killing
+                //    unblocks the workers' read_line (EOF) so their threads
+                //    unwind; the next turn respawns the sessions.
                 if phase == 2 {
+                    let core_busy = s.pending_transcribes > 0
+                        || s.mode == AppMode::Transcribing
+                        || s.closing_audio.load(Ordering::Acquire);
+                    if !core_busy && cleanup_busy_timer.load(Ordering::Relaxed) {
+                        let stuck = match cleanup_stuck_since {
+                            None => {
+                                cleanup_stuck_since = Some(now);
+                                false
+                            }
+                            Some(t) => {
+                                now.duration_since(t) > std::time::Duration::from_secs(25)
+                            }
+                        };
+                        if stuck {
+                            cleanup_stuck_since = None;
+                            log_line(
+                                "watchdog: cleanup worker stuck (core idle) — abandoning cleanup",
+                            );
+                            if !cleanup_delivered && !cleanup_raw.is_empty() {
+                                let target_fg = cleanup_target_fg;
+                                deliver_transcription_output(
+                                    &cleanup_raw,
+                                    out_mode,
+                                    target_fg,
+                                );
+                            }
+                            cleanup_busy_timer.store(false, Ordering::Relaxed);
+                            cleanup_deadline = None;
+                            cleanup_delivered = false;
+                            cleanup_raw.clear();
+                            cleanup_gen = cleanup_gen.wrapping_add(1);
+                            *mlock(&cleanup_result_timer) = None;
+                            for pid in
+                                quickstt_core::models::engine::hung_worker_pids()
+                            {
+                                log_line(&format!(
+                                    "watchdog: killing hung worker pid {pid}"
+                                ));
+                                kill_pid(pid);
+                            }
+                        }
+                    } else {
+                        cleanup_stuck_since = None;
+                    }
                     if transcribing_since.is_none() {
                         transcribing_since = Some(now);
                     } else if transcribing_since
                         .map(|t| {
-                            now.duration_since(t) > std::time::Duration::from_secs(150)
+                            now.duration_since(t) > std::time::Duration::from_secs(120)
                         })
                         .unwrap_or(false)
                     {
                         transcribing_since = None;
                         *mlock(&mic_live_timer) = false;
-                        if let Some(pid) =
-                            quickstt_core::models::engine::parakeet_child_pid()
-                        {
-                            log_line(&format!("watchdog: killing hung parakeet {pid}"));
-                            kill_pid(pid);
+                        log_line(
+                            "watchdog: transcription stuck 120s — killing workers, abandoning cleanup, aborting turn",
+                        );
+                        // Abandon any cleanup latch too (same reasoning as
+                        // the cleanup-only fuse above).
+                        if cleanup_busy_timer.load(Ordering::Relaxed) {
+                            if !cleanup_delivered && !cleanup_raw.is_empty() {
+                                let target_fg = cleanup_target_fg;
+                                deliver_transcription_output(
+                                    &cleanup_raw,
+                                    out_mode,
+                                    target_fg,
+                                );
+                            }
+                            cleanup_busy_timer.store(false, Ordering::Relaxed);
+                            cleanup_deadline = None;
+                            cleanup_delivered = false;
+                            cleanup_raw.clear();
+                            cleanup_gen = cleanup_gen.wrapping_add(1);
+                            *mlock(&cleanup_result_timer) = None;
                         }
-                        if let Some(pid) =
-                            quickstt_core::models::engine::photon_child_pid()
-                        {
-                            log_line(&format!("watchdog: killing hung photon {pid}"));
+                        for pid in quickstt_core::models::engine::hung_worker_pids() {
+                            log_line(&format!("watchdog: killing hung worker pid {pid}"));
                             kill_pid(pid);
                         }
                         if tx_cmd_timer
@@ -8403,6 +8581,7 @@ fn dock_hop(
                     }
                 } else {
                     transcribing_since = None;
+                    cleanup_stuck_since = None;
                 }
                 // Pill carries NO transcript text (bars / fixed labels only —
                 // the transcript lives in the TextBoard). This kills the old
@@ -8425,11 +8604,16 @@ fn dock_hop(
                         + widget_platform::measure_text(p.window(), "Ctrl + Space", 17.0, true)
                         + 32.0
                 } else if phase == 2 {
-                    widget_platform::measure_text(p.window(), "Transcribing…", 14.0, true) + 24.0
+                    // No smaller pill while transcribing: keep the recording
+                    // width through the Transcribing phase instead of
+                    // shrinking to the label width.
+                    (widget_platform::measure_text(p.window(), "Transcribing…", 14.0, true)
+                        + 24.0)
+                        .max(196.0)
                 } else if phase == 1 {
                     // Recording: DotScope dot grid gets a proper stage
-                    // (~196px; was the 120px bar strip).
-                    196.0
+                    // (full 200px width; was the 120px bar strip).
+                    200.0
                 } else {
                     120.0
                 };
@@ -8441,7 +8625,7 @@ fn dock_hop(
                 };
                 let mut uw = ((meas.clamp(lo, hi) / 2.0).round() * 2.0) as i32;
                 if phase == 2 {
-                    uw = uw.max(140);
+                    uw = uw.max(196);
                 }
                 if (uw - last_upper_w).abs() > 8 || phase != last_phase {
                     p.set_upper_w(uw);
@@ -9114,9 +9298,18 @@ fn dock_hop(
                 // steady ~0, so all 24 bars sit at the same minimal height.
                 // Apply the same quiet deadzone here (aligned with the VAD's
                 // 0.0055 RMS speech floor ≈ 25/100) so both look identical.
-                const QUIET_GATE: f32 = 0.20;
+                // Low quiet gate + soft gain curve: capture levels can run
+                // very low (quiet rooms, DSP-gated inputs), and the old
+                // 0.20 gate flat-lined the waveform for real speech. The
+                // gate still swallows steady room noise; the 0.65-power
+                // curve lifts quiet speech into visibility.
+                const QUIET_GATE: f32 = 0.08;
                 let raw_level = (s.audio_level as f32 / 100.0).clamp(0.0, 1.0);
-                let target = if raw_level < QUIET_GATE { 0.0 } else { raw_level };
+                let target = if raw_level < QUIET_GATE {
+                    0.0
+                } else {
+                    ((raw_level - QUIET_GATE) / (1.0 - QUIET_GATE)).powf(0.65)
+                };
                 let live_bars = live_session || transcribing;
                 // Fast attack: when speech starts, wake the whole 24-bar
                 // history at once — otherwise bars fill in from the left
@@ -9154,8 +9347,10 @@ fn dock_hop(
                     dot_scope.advance(dt, if live_bars { target } else { 0.0 });
                     if phase == 1 {
                         let w = last_upper_w.max(90) as f32;
-                        let pitch = 3.5f32;
-                        let cols = ((w / pitch).floor() as usize).clamp(24, 64);
+                        // 4.0px pitch with 2.7px dots (pill.slint mirrors
+                        // this); the grid stops short of the stop button.
+                        let pitch = 4.0f32;
+                        let cols = (((w - 44.0) / pitch).floor() as usize).clamp(20, 52);
                         let mut rows = ((34.0f32 / pitch).floor() as usize).saturating_sub(1);
                         if rows % 2 == 0 {
                             rows = rows.saturating_sub(1);
@@ -12046,6 +12241,21 @@ mod ptt_watchdog_tests {
     #[test]
     fn idle_state_does_not_poll_for_a_hold_release() {
         assert!(!should_watch_ptt_release(0, false, false, false, false, false));
+    }
+
+    #[test]
+    fn toggle_press_starts_when_previous_turn_still_transcribing() {
+        // The intermittent "Ctrl+Space does nothing": mic already closed,
+        // previous turn still transcribing — the press must START, not stop.
+        assert!(!super::toggle_press_stops(false, true, false));
+    }
+
+    #[test]
+    fn toggle_press_stops_only_a_capturing_session() {
+        assert!(super::toggle_press_stops(true, false, true)); // recording
+        assert!(super::toggle_press_stops(false, true, true)); // segment boundary, mic open
+        assert!(!super::toggle_press_stops(false, false, true)); // parked wakeword mic
+        assert!(!super::toggle_press_stops(false, false, false)); // idle
     }
 }
 

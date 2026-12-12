@@ -243,6 +243,16 @@ struct DisfluencySession {
 
 static SESSION: Lazy<Mutex<Option<DisfluencySession>>> =
     Lazy::new(|| Mutex::new(None));
+
+/// Same rule as the STT sessions: dropping must terminate the helper (and
+/// unregister it from the watchdog PID registry), never detach it.
+impl Drop for DisfluencySession {
+    fn drop(&mut self) {
+        crate::models::engine::unregister_worker_pid(self.child.id());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 static WARNED_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 fn spawn_session(python: &Path, worker: &Path) -> Result<DisfluencySession> {
@@ -265,6 +275,7 @@ fn spawn_session(python: &Path, worker: &Path) -> Result<DisfluencySession> {
         .stderr(err_log)
         .spawn()
         .context("Failed to start disfluency_worker.py")?;
+    crate::models::engine::register_worker_pid(child.id());
     let stdin = child.stdin.take().context("worker stdin unavailable")?;
     let stdout = child.stdout.take().context("worker stdout unavailable")?;
     Ok(DisfluencySession {

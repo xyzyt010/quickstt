@@ -102,6 +102,11 @@ pub struct AppState {
     /// Non-zero keeps the turn non-settled until the last segment lands in
     /// `transcript_buffer`, so turn-end post-processing sees the whole text.
     pub pending_transcribes: u32,
+    /// Generation of the in-flight transcribe jobs. Bumped by
+    /// `AbortTranscribe` (UI watchdog / pill cancel): jobs spawned under an
+    /// older epoch drop their result instead of delivering it late into a
+    /// newer turn (stale text pasted into the wrong window).
+    pub transcribe_epoch: u64,
     /// Dashboard provider filter ("Local" / "Groq" / "OpenAI" / "DeepGram").
     /// Filters the Model dropdown. Default "Local"; follows the provider of
     /// the active model when the user picks one.
@@ -214,6 +219,7 @@ impl AppState {
             history_seq: 0,
             history_push_ms: 0,
             pending_transcribes: 0,
+            transcribe_epoch: 0,
             active_provider: "Local".to_string(),
             last_by_provider: std::collections::HashMap::new(),
             connect_for: String::new(),
@@ -779,12 +785,13 @@ fn flush_pending_utterance(
         }
     };
     // Mark transcribing instantly so the pill swaps mic->spinner with no delay.
-    {
+    let transcribe_epoch = {
         let mut s = state.lock().unwrap();
         s.mode = AppMode::Transcribing;
         s.status_message = "Transcribing…".into();
         s.pending_transcribes = s.pending_transcribes.saturating_add(1);
-    }
+        s.transcribe_epoch
+    };
     let tx_clone = tx_cmd.clone();
     let state_err = Arc::clone(state);
     let model_params_snapshot = state.lock().map(|s| s.settings.model_params.clone()).unwrap_or_default();
@@ -830,6 +837,20 @@ fn flush_pending_utterance(
                     } else {
                         text
                     };
+                    // Aborted while the engine ran (watchdog/cancel): the
+                    // pending count was already zeroed and this result must
+                    // not land in whatever turn is current by now.
+                    let epoch_current = state_err
+                        .lock()
+                        .map(|s| s.transcribe_epoch == transcribe_epoch)
+                        .unwrap_or(true);
+                    if !epoch_current {
+                        info!(
+                            "transcribe result dropped (turn aborted mid-flight): {:?}",
+                            wav_path
+                        );
+                        return;
+                    }
                     if tx_clone
                         .try_send(OrchestratorCommand::UtteranceTranscribed {
                             text: text.clone(),
@@ -848,12 +869,23 @@ fn flush_pending_utterance(
                 Err(e) => {
                     // Complete the turn even on failure (empty result): the
                     // old PartialText("") path left mode=Transcribing forever
-                    // and wedged the widget on every engine error.
+                    // and wedged the widget on every engine error. Skipped
+                    // when the turn was aborted meanwhile (epoch moved): the
+                    // abort already zeroed the count, and a late completion
+                    // must not stomp the new turn's mode.
                     warn!("Transcribe failed for {:?}: {}", wav_path, e);
-                    if let Ok(mut s) = state_err.lock() {
-                        s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
+                    let epoch_current = state_err
+                        .lock()
+                        .map(|s| {
+                            s.transcribe_epoch == transcribe_epoch
+                        })
+                        .unwrap_or(true);
+                    if epoch_current {
+                        if let Ok(mut s) = state_err.lock() {
+                            s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
+                        }
+                        let _ = tx_clone.try_send(OrchestratorCommand::TextRecognized(String::new()));
                     }
-                    let _ = tx_clone.try_send(OrchestratorCommand::TextRecognized(String::new()));
                 }
             }
         })
@@ -1119,10 +1151,11 @@ fn process_audio_chunk(
 
         // Transcription runs in a one-shot thread so we don't block the audio
         // loop for the multi-second inference.
-        {
+        let transcribe_epoch = {
             let mut s = state.lock().unwrap();
             s.pending_transcribes = s.pending_transcribes.saturating_add(1);
-        }
+            s.transcribe_epoch
+        };
         let tx_clone = tx_cmd.clone();
         let wav_clone = wav_path.clone();
         let state_err = Arc::clone(state);
@@ -1173,6 +1206,20 @@ fn process_audio_chunk(
                         };
                         #[cfg(not(feature = "audio-capture"))]
                         let text = text;
+                        // Aborted while the engine ran: drop the result
+                        // (see the flush path) instead of landing stale
+                        // text in the current turn.
+                        let epoch_current = state_err
+                            .lock()
+                            .map(|s| s.transcribe_epoch == transcribe_epoch)
+                            .unwrap_or(true);
+                        if !epoch_current {
+                            info!(
+                                "segment result dropped (turn aborted mid-flight): {:?}",
+                                wav_clone
+                            );
+                            return;
+                        }
                         if tx_clone
                             .try_send(OrchestratorCommand::UtteranceTranscribed {
                                 text: text.clone(),
@@ -1188,14 +1235,21 @@ fn process_audio_chunk(
                         }
                     }
                     Err(e) => {
-                        // Complete the turn even on failure (see above).
+                        // Complete the turn even on failure (see above),
+                        // unless the turn was aborted meanwhile (epoch moved).
                         warn!("Transcribe failed for {:?}: {}", wav_clone, e);
-                        if let Ok(mut s) = state_err.lock() {
-                            s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
+                        let epoch_current = state_err
+                            .lock()
+                            .map(|s| s.transcribe_epoch == transcribe_epoch)
+                            .unwrap_or(true);
+                        if epoch_current {
+                            if let Ok(mut s) = state_err.lock() {
+                                s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
+                            }
+                            let _ = tx_clone.try_send(OrchestratorCommand::TextRecognized(
+                                String::new(),
+                            ));
                         }
-                        let _ = tx_clone.try_send(OrchestratorCommand::TextRecognized(
-                            String::new(),
-                        ));
                     }
                 }
             });
@@ -1907,6 +1961,11 @@ impl AppOrchestrator {
                 OrchestratorCommand::AbortTranscribe => {
                     let mut s = state.lock().unwrap();
                     s.pending_transcribes = 0;
+                    // Invalidate every in-flight job: when a wedged engine
+                    // finally returns, its thread sees the epoch moved and
+                    // drops the result rather than pasting stale text into
+                    // whatever turn/window is current by then.
+                    s.transcribe_epoch = s.transcribe_epoch.wrapping_add(1);
                     s.closing_audio
                         .store(false, std::sync::atomic::Ordering::Release);
                     if s.mode == AppMode::Transcribing {

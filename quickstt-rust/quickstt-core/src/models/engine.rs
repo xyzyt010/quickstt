@@ -2,11 +2,11 @@ use crate::models::catalog::{EngineFamily, ModelDescriptor};
 use anyhow::{Context, Result};
 use once_cell::sync::Lazy;
 use serde_json::json;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 /// Never flash a terminal window when spawning transcription helpers.
@@ -17,6 +17,117 @@ fn no_window(cmd: &mut Command) {
 }
 #[cfg(not(target_os = "windows"))]
 fn no_window(_cmd: &mut Command) {}
+
+/// PIDs of every persistent STT/cleanup worker process, registered at spawn
+/// and unregistered at drop. The UI watchdog snapshots this list to kill a
+/// hung worker by PID. It must NOT go through the session mutexes: a worker
+/// wedged in `read_line` holds its session lock for the whole request, so
+/// the old `*_child_pid()` accessors blocked the UI on exactly the hang they
+/// were meant to clear. This registry's lock is only ever held for the
+/// duration of a push/remove.
+static WORKER_PIDS: Lazy<Mutex<Vec<u32>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+pub fn register_worker_pid(pid: u32) {
+    if let Ok(mut v) = WORKER_PIDS.lock() {
+        if !v.contains(&pid) {
+            v.push(pid);
+        }
+    }
+}
+
+pub fn unregister_worker_pid(pid: u32) {
+    if let Ok(mut v) = WORKER_PIDS.lock() {
+        v.retain(|p| *p != pid);
+    }
+}
+
+/// Snapshot of all live persistent-worker PIDs (STT workers + cleanup
+/// worker) for the UI hung-engine watchdog.
+pub fn hung_worker_pids() -> Vec<u32> {
+    WORKER_PIDS.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+/// Run a one-shot engine command with stdout/stderr captured (like
+/// `Command::output`) but a hard deadline: on expiry the child is killed
+/// and an error returned. `output()` alone blocks forever on a wedged
+/// GPU/Vulkan process — the transcribe thread never returns, `pending_
+/// transcribes` never decrements, and the pill sits in "Transcribing…"
+/// until the UI watchdog fires (and even then the zombie thread could
+/// deliver stale text later). Reader threads drain both pipes
+/// concurrently so a chatty engine cannot deadlock on a full pipe.
+fn run_bounded_output(cmd: &mut Command, timeout: Duration) -> Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("Failed to spawn engine")?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::Builder::new()
+        .name("engine-stdout".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = out_pipe.as_mut() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+        .ok();
+    let err_thread = std::thread::Builder::new()
+        .name("engine-stderr".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = err_pipe.as_mut() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+        .ok();
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    warn!(
+                        "engine {:?} exceeded {:?} — killing hung process",
+                        cmd.get_program(),
+                        timeout
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!(
+                        "engine timed out after {}s (killed)",
+                        timeout.as_secs()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e).context("engine wait failed");
+            }
+        }
+    };
+    let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Per-utterance engine deadline scaled to the audio length (load time +
+/// generous decode headroom), clamped so a wedged process always dies and
+/// the turn always completes.
+fn engine_timeout(wav_path: &Path) -> Duration {
+    let dur_secs = hound::WavReader::open(wav_path)
+        .ok()
+        .map(|r| r.duration() as f64 / r.spec().sample_rate.max(1) as f64)
+        .unwrap_or(30.0);
+    let secs = (30.0 + 4.0 * dur_secs).clamp(60.0, 600.0);
+    Duration::from_secs(secs as u64)
+}
 
 #[derive(Clone)]
 pub struct SttEngineConfig {
@@ -800,8 +911,8 @@ fn maybe_preprocess_audio(
             .arg("18")
             .arg("-o")
             .arg(&out_dir)
-            .arg(wav_path)
-            .output()
+            .arg(wav_path);
+        run_bounded_output(&mut c, engine_timeout(wav_path))
     };
 
     let output = match output {
@@ -987,6 +1098,7 @@ struct ParakeetSession {
 /// several hundred MB of stranded models thrashing the working set).
 impl Drop for ParakeetSession {
     fn drop(&mut self) {
+        unregister_worker_pid(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1205,6 +1317,7 @@ fn spawn_parakeet_session(exe: &Path, worker_args: &[String]) -> Result<Parakeet
         .stderr(err_log)
         .spawn()
         .context("Failed to start parakeet_engine")?;
+    register_worker_pid(child.id());
 
     let stdin = child.stdin.take().context("Parakeet stdin unavailable")?;
     let stdout = child.stdout.take().context("Parakeet stdout unavailable")?;
@@ -1282,6 +1395,7 @@ static PHOTON_SESSION: Lazy<Mutex<Option<PhotonSession>>> = Lazy::new(|| Mutex::
 /// never detach it with its model resident.
 impl Drop for PhotonSession {
     fn drop(&mut self) {
+        unregister_worker_pid(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1377,6 +1491,7 @@ fn spawn_photon_session(python: &Path, worker: &Path) -> Result<PhotonSession> {
         .stderr(err_log)
         .spawn()
         .context("Failed to start photon_worker.py")?;
+    register_worker_pid(child.id());
 
     let stdin = child.stdin.take().context("Photon stdin unavailable")?;
     let stdout = child.stdout.take().context("Photon stdout unavailable")?;
@@ -1479,6 +1594,7 @@ static CANARY_QWEN_SESSION: Lazy<Mutex<Option<CanaryQwenSession>>> = Lazy::new(|
 /// never detach it with its model resident.
 impl Drop for CanaryQwenSession {
     fn drop(&mut self) {
+        unregister_worker_pid(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1604,6 +1720,7 @@ fn spawn_canary_session(python: &Path, worker: &Path) -> Result<CanaryQwenSessio
         .stderr(err_log)
         .spawn()
         .context("Failed to start canary_worker.py")?;
+    register_worker_pid(child.id());
 
     let stdin = child.stdin.take().context("Canary stdin unavailable")?;
     let stdout = child.stdout.take().context("Canary stdout unavailable")?;
@@ -1755,8 +1872,7 @@ fn transcribe_whisper_cpp_with(
     if translate {
         cmd.arg("-tr");
     }
-    let output = cmd
-        .arg("--no-timestamps")
+    cmd.arg("--no-timestamps")
         .arg("--suppress-nst")
         // Anti-hallucination: the default 0.60 no-speech threshold lets
         // room-noise clips decode as "you"/"yeah" (measured on 1s noise
@@ -1767,8 +1883,8 @@ fn transcribe_whisper_cpp_with(
         .arg("-t")
         .arg(thread_n.to_string())
         .arg("-bs")
-        .arg(beam_n.to_string())
-        .output()
+        .arg(beam_n.to_string());
+    let output = run_bounded_output(&mut cmd, engine_timeout(wav_path))
         .context("Failed to run whisper-cli")?;
 
     if !output.status.success() {
@@ -1906,8 +2022,7 @@ fn transcribe_sherpa_onnx(
 
     info!("Sherpa ONNX: {:?}", cmd);
 
-    let output = cmd
-        .output()
+    let output = run_bounded_output(&mut cmd, engine_timeout(wav_path))
         .context("Failed to run sherpa-onnx-offline")?;
 
     if !output.status.success() {
@@ -1978,10 +2093,8 @@ fn transcribe_vosk(
             info!("Vosk CLI: {:?} model: {:?} wav: {:?}", cli, model_dir, wav_path);
             let mut vc = Command::new(cli);
             no_window(&mut vc);
-            let output = vc
-                .arg("-m").arg(model_dir)
-                .arg("-i").arg(wav_path)
-                .output()
+            vc.arg("-m").arg(model_dir).arg("-i").arg(wav_path);
+            let output = run_bounded_output(&mut vc, engine_timeout(wav_path))
                 .context("Failed to run vosk_transcriber")?;
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -2264,14 +2377,13 @@ fn transcribe_nemotron_with(
         no_window(&mut nc);
         // CPU-optimised: user-tuned threads (the RNNT joint is memory-bound;
         // default 4), user-tuned KV ctx cap (0 = model max), correct locale.
-        let output = nc
-            .arg("-m").arg(&gguf)
+        nc.arg("-m").arg(&gguf)
             .arg("--language").arg(&lang_code)
             .arg("--threads").arg(thread_n.to_string())
             .arg("--n-ctx").arg(ctx_n.to_string())
             .arg("--backend").arg("cpu")
-            .arg(wav_path)
-            .output()
+            .arg(wav_path);
+        let output = run_bounded_output(&mut nc, engine_timeout(wav_path))
             .context("Failed to run transcribe-cli")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2477,7 +2589,8 @@ fn transcribe_qvac_parakeet(
     if backend == "cpu" || backend == "vulkan" {
         cmd.arg("--backend").arg(&backend);
     }
-    let output = cmd.output().context("Failed to run QVAC parakeet engine")?;
+    let output = run_bounded_output(&mut cmd, engine_timeout(wav_path))
+        .context("Failed to run QVAC parakeet engine")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         warn!("QVAC parakeet error: {}", stderr);
@@ -2630,9 +2743,8 @@ fn transcribe_tcpp_gguf_with(
         if backend != "auto" {
             nc.arg("--backend").arg(&backend);
         }
-        let output = nc
-            .arg(wav_path)
-            .output()
+        nc.arg(wav_path);
+        let output = run_bounded_output(&mut nc, engine_timeout(wav_path))
             .context("Failed to run transcribe-cli")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2933,8 +3045,7 @@ fn transcribe_lfm3_audio_with(
 
     let mut cmd = Command::new(cli);
     no_window(&mut cmd);
-    let output = cmd
-        .arg("--simple-io")
+    cmd.arg("--simple-io")
         .arg("--log-disable")
         .arg("--no-display-prompt")
         .arg("--no-show-timings")
@@ -2961,11 +3072,10 @@ fn transcribe_lfm3_audio_with(
         .arg("--temp")
         .arg("0")
         .arg("-o")
-        .arg(out_path)
-        // stdout is the banner/echo; the artifact file is the source of
-        // truth. stderr carries any llama.cpp/ggml diagnostics for the log.
-        .stdout(Stdio::null())
-        .output()
+        .arg(out_path);
+    // stdout is the banner/echo; the artifact file is the source of
+    // truth. stderr carries any llama.cpp/ggml diagnostics for the log.
+    let output = run_bounded_output(&mut cmd, engine_timeout(wav_path))
         .context("Failed to run llama-cli")?;
 
     if !output.status.success() {
@@ -3080,7 +3190,8 @@ fn transcribe_whistle_with(
         // as it is committed.
         cmd.arg("--audio-stream").arg("--audio-chunk").arg("1");
     }
-    let output = cmd.output().context("Failed to run Cactus cactus engine")?;
+    let output = run_bounded_output(&mut cmd, engine_timeout(wav_path))
+        .context("Failed to run Cactus cactus engine")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         warn!("cactus (Whistle) error: {}", stderr);
@@ -3197,9 +3308,8 @@ fn transcribe_canary(
             if param_bool(descriptor, "translate") {
                 nc.arg("--translate");
             }
-            let output = nc
-                .arg(wav_path)
-                .output()
+            nc.arg(wav_path);
+            let output = run_bounded_output(&mut nc, engine_timeout(wav_path))
                 .context("Failed to run transcribe-cli (Canary)")?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
