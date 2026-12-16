@@ -118,6 +118,18 @@ pub fn toggle_press_stops(recording: bool, transcribing: bool, mic_open: bool) -
     recording || (transcribing && mic_open)
 }
 
+/// Is the running session "trigger-owned" for this tick — i.e. a VOICE trigger
+/// (wakeword/clap) that the hands-free silence rules may end? A session the
+/// user opened with their own hotkey (Ctrl+Space / Ctrl+Alt+Space) never is,
+/// even when the ptt/mic latches are momentarily false. The reported bug: a
+/// QUICK Ctrl+Space tap (press+release inside one 50 ms poll tick) is born
+/// with `ptt == false`, so the old `!ptt && !mic_on` test called it a voice
+/// trigger — it flashed the "Speak your command…" coaching hint and obeyed
+/// the silence auto-stop, so the pill appeared to open and instantly close.
+pub fn session_is_voice_trigger(voice_trigger: bool, ptt: bool, mic_on: bool) -> bool {
+    voice_trigger && !ptt && !mic_on
+}
+
 /// Leave debounce for the hover-expand state machine. The pill expands the
 /// instant the cursor arrives, but only collapses once the cursor has been
 /// gone for this long. Mint proved why: a single flaky X pointer round-trip
@@ -464,12 +476,15 @@ impl DotScope {
 
     fn tick(tr: &mut DsTrace, v: &DsVoice, h: f32) {
         let v_level = v.level;
-        // Presence ("live"): calms the trace down during speech pauses —
-        // OpenCode scales rest-helix and glow by it. Fast attack, slow
-        // release so brief syllable gaps don't pump the amplitude.
-        let target_live = if v_level > 0.02 || tr.envelope > 0.02 { 1.0 } else { 0.0 };
-        let live_tau = if target_live > tr.live { 0.3 } else { 1.2 };
-        tr.live += (target_live - tr.live) * (1.0 - (-h / live_tau).exp());
+        // Presence ("live"): OpenCode's DICTATION scope runs `connected`
+        // for the WHOLE turn, so `live` eases to 1 and STAYS there — that is
+        // what keeps the rest-helix and glow breathing at full amplitude
+        // through silence (a faint braid that never goes completely still).
+        // (It only falls to 0 in a call PREVIEW that is not connected; our
+        // DotScope is dictation-only.) We used to decay `live` to 0 during
+        // speech pauses, which dropped the silent braid to 40% and made
+        // silence look dead — not OpenCode's picture.
+        tr.live += (1.0 - tr.live) * (1.0 - (-h / 0.55).exp());
         tr.envelope += (v_level - tr.envelope)
             * (1.0 - (-h / if v_level > tr.envelope { 0.022 } else { 0.15 }).exp());
         let w = DS_TAU * 6.5;
@@ -3905,6 +3920,17 @@ fn main() -> QuickSttResult<()> {
     // while the user holds PTT. While held: phase-1 bars + red mic + expand.
     let ptt_held = Arc::new(Mutex::new(false));
     let assistant_ptt_held = Arc::new(Mutex::new(false));
+    // Which kind of session is CURRENTLY opening? The user's own hotkey
+    // (Ctrl+Space / Ctrl+Alt+Space) sets this true right before it sends
+    // StartListening; a voice trigger (wakeword/clap) never touches it. The
+    // poll consumes it at the session birth to compute `session_voice_trigger`
+    // (see `session_is_voice_trigger`): only voice-trigger sessions get the
+    // "Speak your command…" coaching hint and the silence auto-stop. This is
+    // what fixes the reported yellow text + instant close — a QUICK Ctrl+Space
+    // tap (press and release inside one 50 ms poll tick) is born with
+    // `ptt=false`, so the old `!ptt && !mic_on` test wrongly called it a voice
+    // trigger.
+    let hotkey_session = Arc::new(Mutex::new(false));
     let ptt_key_down = Arc::new(AtomicBool::new(false));
     let asst_key_down = Arc::new(AtomicBool::new(false));
     // Mic-live (capsule toggled ON): same display-layer recording look as
@@ -4334,6 +4360,7 @@ fn dock_hop(
         let st = state.clone();
         let ph = ptt_held.clone();
         let asst_ph = assistant_ptt_held.clone();
+        let hotkey_session_hk = hotkey_session.clone();
         let fg_ptt = last_external_fg.clone();
         let hide_until_ptt = hide_until.clone();
         let snooze_ptt_show_ptt = snooze_ptt_show.clone();
@@ -4525,8 +4552,16 @@ fn dock_hop(
                                 }
                                 if !send_cmd(&|| OrchestratorCommand::StartListening) {
                                     log_line("PTT send FAILED (command loop dead?)");
-                                } else if toggle {
-                                    log_line("toggle: started (release ignored; next press/timeout/sleepword stops)");
+                                } else {
+                                    // User-owned session: the poll must not
+                                    // treat its birth as a voice trigger, even
+                                    // when the tap's release beat the birth
+                                    // (ptt already false) — that misread was
+                                    // the yellow "Speak your command…" + close.
+                                    *mlock(&hotkey_session_hk) = true;
+                                    if toggle {
+                                        log_line("toggle: started (release ignored; next press/timeout/sleepword stops)");
+                                    }
                                 }
                             } else if ev.state == HotKeyState::Released {
                                 if toggle {
@@ -4607,6 +4642,8 @@ fn dock_hop(
                                 }
                                 if !send_cmd(&|| OrchestratorCommand::StartAssistantListening) {
                                     log_line("Agentic PTT Start failed");
+                                } else {
+                                    *mlock(&hotkey_session_hk) = true;
                                 }
                             } else if ev.state == HotKeyState::Released {
                                 asst_key_down_c.store(false, Ordering::Release);
@@ -6178,6 +6215,11 @@ fn dock_hop(
     // Trigger-opened turn (wakeword/clap, not held PTT/mic): the silence
     // setting only auto-closes these — PTT/mic turns end by release/tap.
     let mut sess_triggered = false;
+    // Whether the CURRENT session was raised by a VOICE trigger (wakeword /
+    // clap) rather than the user's own hotkey. Stamped at the birth from the
+    // shared `hotkey_session` flag; the coaching hint and the trigger-only
+    // silence rules key off it (see `session_is_voice_trigger`).
+    let mut session_voice_trigger = true;
     // Last transcript growth (for the silence auto-close below).
     let mut sess_growth_seen = 0usize;
     let mut sess_last_growth = std::time::Instant::now();
@@ -6316,6 +6358,7 @@ fn dock_hop(
     let tx_cmd_timer = tx_cmd.clone();
     let ptt_held_timer = ptt_held.clone();
     let assistant_ptt_held_timer = assistant_ptt_held.clone();
+    let hotkey_session_timer = hotkey_session.clone();
     let ptt_key_down_timer = ptt_key_down.clone();
     let asst_key_down_timer = asst_key_down.clone();
     let mic_live_timer = mic_live.clone();
@@ -7860,14 +7903,17 @@ fn dock_hop(
                     mic_on = false;
                 }
                 // Push-to-talk policy: the silence setting and the safety
-                // floors only own TRIGGER-opened turns (wakeword / clap / the
-                // mic capsule). A HOLD-mode push-to-talk turn belongs to the
-                // user's finger and must never be ended by a timer. Recomputed
-                // EVERY tick — never latched at birth — so a stale `true`
-                // left over from the previous turn can no longer make a held
-                // PTT turn obey "auto-close on silence" (the reported bug:
-                // PTT cut the user off mid-hold and behaved like toggle).
-                sess_triggered = !ptt && !mic_on;
+                // floors only own VOICE-trigger turns (wakeword / clap). A
+                // hotkey turn — held PTT, or a toggle/quick-tap Ctrl+Space —
+                // belongs to the user and must never be ended by a timer.
+                // `session_voice_trigger` is stamped at the birth from the
+                // session's real origin instead of inferred from the live ptt
+                // latch, so a quick Ctrl+Space tap (press+release inside one
+                // poll tick, ptt already false at birth) can no longer
+                // masquerade as a voice trigger — which is what showed the
+                // "Speak your command…" hint and closed the pill on re-use.
+                sess_triggered =
+                    session_is_voice_trigger(session_voice_trigger, ptt, mic_on);
                 // Stranded-Recording repair (self-heal): the core says `mode == Recording`
                 // while the capture is closed and the user is not holding
                 // anything. The release race does this — a transcript that
@@ -8107,14 +8153,22 @@ fn dock_hop(
                 // silence from the very start does.
                 if is_birth {
                     sess_start_len = s.transcript_buffer.len();
+                    // Consume the origin flag the hotkey thread set when IT
+                    // opened this session. Absent that, the session was raised
+                    // by a voice trigger (wakeword/clap) — the only kind that
+                    // gets the coaching hint and the silence auto-stop.
+                    let hotkey_started = hotkey_session_timer
+                        .lock()
+                        .map(|mut g| std::mem::replace(&mut *g, false))
+                        .unwrap_or(false);
+                    session_voice_trigger = !hotkey_started;
                     sess_growth_seen = sess_start_len;
-                    // Ctrl+Space toggle behaves like a trigger-opened session:
-                    // it obeys auto-close-on-silence. Held PTT and Assistant
-                    // PTT remain exempt and end only on release.
-                    // Wakewords, Clap, and Toggle presses (ctrl_space_mode == 1)
-                    // leave ptt=false and obey auto-close-on-silence; held PTT
-                    // and deliberate Mic-tap remain exempt until release/tap.
-                    sess_triggered = !ptt && !mic_on;
+                    // Session ownership: a VOICE-trigger session (wakeword /
+                    // clap) obeys the silence setting + safety floors; a
+                    // session the user opened with Ctrl+Space (held PTT, a
+                    // toggle press, or a quick tap whose ptt latch already
+                    // cleared) never does — the user owns when it ends.
+                    sess_triggered = session_is_voice_trigger(session_voice_trigger, ptt, mic_on);
                     sess_peak = 0;
                     speech_peak = 0;
                     sess_start_t = now;
@@ -8150,7 +8204,7 @@ fn dock_hop(
                         // no beep, so users otherwise say the wakeword and
                         // wait. "Speak your command" teaches the one-breath
                         // flow in-product.
-                        if !ptt && !mic_on {
+                        if session_is_voice_trigger(session_voice_trigger, ptt, mic_on) {
                             alert_msg = "Speak your command…".to_string();
                             alert_until =
                                 now + std::time::Duration::from_millis(3000);
@@ -13000,8 +13054,8 @@ mod flyout_reveal_tests {
 #[cfg(test)]
 mod hover_state_tests {
     use super::{
-        hover_leave_anchor, may_collapse, pointer_hover, silence_alert_due, stranded_recording,
-        want_expand, HOVER_LEAVE_MS, HOVER_MARGIN,
+        hover_leave_anchor, may_collapse, pointer_hover, session_is_voice_trigger,
+        silence_alert_due, stranded_recording, want_expand, HOVER_LEAVE_MS, HOVER_MARGIN,
     };
     use std::time::{Duration, Instant};
 
@@ -13175,6 +13229,22 @@ mod hover_state_tests {
         // The invariant in one number: shrinking HOVER_MARGIN below the
         // trigger margin breaks the superset property on every dock.
         assert_eq!(HOVER_MARGIN, 12);
+    }
+
+    #[test]
+    fn a_quick_ctrl_space_tap_is_not_a_voice_trigger() {
+        // A voice trigger (wakeword/clap) with nothing held: trigger-owned —
+        // gets the coaching hint and the silence auto-stop.
+        assert!(session_is_voice_trigger(true, false, false));
+        // Held push-to-talk on a voice session: not trigger-owned.
+        assert!(!session_is_voice_trigger(true, true, false));
+        assert!(!session_is_voice_trigger(true, false, true));
+        // The reported bug: a Ctrl+Space session (voice_trigger == false)
+        // born after a quick tap, with ptt already false, must STILL not be
+        // treated as a voice trigger — no "Speak your command…", no instant
+        // silence close.
+        assert!(!session_is_voice_trigger(false, false, false));
+        assert!(!session_is_voice_trigger(false, true, false));
     }
 
     #[test]

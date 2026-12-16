@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.0-alpha.92] — 2026-12-17
+
+### Desktop — Fixed
+- **Ctrl+Space no longer flashes "Speak your command…" or closes the pill on quick re-use.** A fast press-and-release can land inside a single 50 ms UI poll tick, so the session was born with `ptt` already false and was mistaken for a *voice* trigger (wakeword/clap) — it showed the coaching hint and obeyed the hands-free silence rules, so the pill seemed to open and instantly shut. Sessions are now classified by their real origin: only wakeword/clap turns get the coaching hint and the silence auto-stop; Ctrl+Space (held or tapped) and the Agentic hotkey never do.
+
+### Desktop — Changed
+- **Waveform matches OpenCode's dictation scope exactly, including silence.** OpenCode's scope runs `connected` for the whole turn, so its rest-helix breathes at full amplitude even in silence (a faint braid that never goes completely still). We were decaying that "live" term to zero during speech pauses, dimming the silent braid to 40% and making silence look dead; it now eases to 1 and stays there.
+- **Slightly chunkier waveform dots** (~15% bigger, 0.6→0.93× pitch instead of 0.5→0.84×) for more presence, still with a clean gap at 3px pitch.
+
 ## [2.0.0-alpha.91] — 2026-12-15
 
 ### Desktop — Fixed

@@ -102,16 +102,17 @@ component UpperPill inherits Rectangle {
         height: parent.height;
         for v[idx] in dot_field: Rectangle {
             // OpenCode dot sizing: diameter grows with signal
-            // (0.5→0.84× pitch) and colour whitens pearl→core pearl on
-            // speech (their shader core = P²·1.1 mix, stepped here);
-            // unlit dots rest at a faint 0.055 grid floor.
-            width: (1.5 + 1.0 * min(1.0, v)) * 1px;
-            height: (1.5 + 1.0 * min(1.0, v)) * 1px;
-            border-radius: (0.75 + 0.5 * min(1.0, v)) * 1px;
+            // (0.5→0.84× pitch); nudged up ~15% here for a chunkier,
+            // easier-to-read wave, still with a clean gap at 3px pitch
+            // (0.6→0.93× pitch). Colour whitens pearl→core pearl on
+            // speech; unlit dots rest at a faint 0.055 grid floor.
+            width: (1.8 + 1.0 * min(1.0, v)) * 1px;
+            height: (1.8 + 1.0 * min(1.0, v)) * 1px;
+            border-radius: (0.9 + 0.5 * min(1.0, v)) * 1px;
             // 3.0px pitch (mirrors Rust), centred (the stop square now
             // lives on the separate mini island, not in this pill).
-            x: (parent.width - dot_cols * 3.0px) / 2 + mod(idx, dot_cols) * 3.0px - (0.75 + 0.5 * min(1.0, v)) * 1px;
-            y: (parent.height - dot_rows * 3.0px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 3.0px - (0.75 + 0.5 * min(1.0, v)) * 1px;
+            x: (parent.width - dot_cols * 3.0px) / 2 + mod(idx, dot_cols) * 3.0px - (0.9 + 0.5 * min(1.0, v)) * 1px;
+            y: (parent.height - dot_rows * 3.0px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 3.0px - (0.9 + 0.5 * min(1.0, v)) * 1px;
             background: v > 0.75 ? #FBF8F1 : (v > 0.5 ? #F1EBDC : (v > 0.32 ? #E6DEC9 : #DCD3BE));
             opacity: max(0.055, min(1.0, v * 1.4 + 0.06));
         }
