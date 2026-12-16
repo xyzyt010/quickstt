@@ -1,0 +1,536 @@
+name: Desktop Release
+
+on:
+  push:
+    tags: [ "desktop-v*" ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag (e.g. desktop-v2.0.0)"
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-deb-appimage:
+    name: Linux deb + AppImage (Ubuntu 22.04 amd64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: quickstt-rust
+      - name: System deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake protobuf-compiler \
+            libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+            libasound2-dev libpulse-dev portaudio19-dev \
+            libx11-dev libxi-dev libxtst-dev libxdo-dev libssl-dev \
+            libopenblas-dev \
+            libvulkan-dev glslang-tools spirv-headers \
+            qt6-base-dev libqt6svg6-dev qt6-multimedia-dev \
+            libgl1-mesa-dev \
+            file patchelf zsync desktop-file-utils
+          cargo install cargo-deb --locked || true
+          # glslc (shaderc): ggml's find_package(Vulkan) requires it or the
+          # QVAC Vulkan configure silently falls back to CPU (alpha.84/85
+          # packs shipped empty). Ubuntu 22.04 apt has no glslc package, so
+          # fetch the pinned LunarG SDK (1.4.328.1) and put glslc on PATH.
+          # SPIRV-Headers (apt, above) is ggml-vulkan's other hard require:
+          # alpha.86 found Vulkan+glslc, then failed on its config package.
+          mkdir -p /tmp/vsdk && curl -fsSL https://sdk.lunarg.com/sdk/download/1.4.328.1/linux/vulkan_sdk.tar.xz | tar -xJ -C /tmp/vsdk --wildcards '*/x86_64/bin/glslc' '*/x86_64/lib/*.so*' '*/x86_64/include/*' || true
+          SDK_BIN="$(echo /tmp/vsdk/*/x86_64/bin)"; SDK_LIB="$(echo /tmp/vsdk/*/x86_64/lib)"
+          if [ -x "$SDK_BIN/glslc" ]; then echo "$SDK_BIN" >> "$GITHUB_PATH"; export PATH="$SDK_BIN:$PATH"; echo "LD_LIBRARY_PATH=$SDK_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"; echo "VULKAN_SDK=$(dirname "$SDK_BIN")" >> "$GITHUB_ENV"; fi
+          which glslc || echo "WARNING: glslc unavailable — QVAC Vulkan build will fall back to CPU"
+          wget -q -O /tmp/linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x /tmp/linuxdeploy; sudo mv /tmp/linuxdeploy /usr/local/bin/linuxdeploy
+          wget -q -O /tmp/gtk-plugin.sh https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
+          chmod +x /tmp/gtk-plugin.sh; sudo mv /tmp/gtk-plugin.sh /usr/local/bin/linuxdeploy-plugin-gtk.sh
+      - name: Cargo build --release
+        working-directory: quickstt-rust
+        run: cargo build --release
+      - name: Build parakeet_engine (Parakeet TDT runtime)
+        working-directory: parakeet_engine
+        run: |
+          cargo build --release
+          mkdir -p ../quickstt-rust/target/release/tools/parakeet
+          cp -f target/release/parakeet_engine ../quickstt-rust/target/release/tools/parakeet/quickstt-parakeet-engine
+          file ../quickstt-rust/target/release/tools/parakeet/quickstt-parakeet-engine
+      - name: Stage wakeword models for tarball
+        run: |
+          mkdir -p quickstt-rust/target/release/wakeword_models
+          cp -f wakeword_models/hey_jarvis_v0.1.onnx wakeword_models/alexa_v0.1.onnx quickstt-rust/target/release/wakeword_models/
+          cp -r quickstt-rust/wakeword_models quickstt-rust/target/release/wakeword_models_legacy || true
+      - name: Stage Photon worker (Parakeet Ultra/Redux runtime)
+        run: |
+          mkdir -p quickstt-rust/target/release/tools/photon
+          cp -f quickstt-rust/tools/photon/photon_worker.py quickstt-rust/target/release/tools/photon/
+          ls -lh quickstt-rust/target/release/tools/photon/
+      - name: Stage Canary + disfluency workers (NeMo SALM runtime, filler cleanup)
+        run: |
+          mkdir -p quickstt-rust/target/release/tools/canary quickstt-rust/target/release/tools/disfluency
+          cp -f quickstt-rust/tools/canary/canary_worker.py quickstt-rust/target/release/tools/canary/
+          cp -f quickstt-rust/tools/disfluency/disfluency_worker.py quickstt-rust/target/release/tools/disfluency/
+          ls -lh quickstt-rust/target/release/tools/canary/ quickstt-rust/target/release/tools/disfluency/
+      - name: Build whisper.cpp (Whisper GGML engine)
+        run: |
+          git clone --depth 1 https://github.com/ggerganov/whisper.cpp /tmp/wcpp
+          cmake -S /tmp/wcpp -B /tmp/wcpp/build -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DCMAKE_C_FLAGS="-march=x86-64 -mtune=generic" -DCMAKE_CXX_FLAGS="-march=x86-64 -mtune=generic"
+          cmake --build /tmp/wcpp/build -j"$(nproc)" --target whisper-cli || cmake --build /tmp/wcpp/build -j"$(nproc)"
+          mkdir -p quickstt-rust/target/release/tools/whisper_cpp
+          BIN_W="$(find /tmp/wcpp/build -maxdepth 3 -type f -name whisper-cli | head -1)"
+          if [ -z "$BIN_W" ]; then BIN_W="$(find /tmp/wcpp/build -maxdepth 3 -type f -name main | head -1)"; fi
+          [ -n "$BIN_W" ] || { echo "whisper-cli binary not found"; find /tmp/wcpp/build -maxdepth 3 -type f | head -20; exit 1; }
+          cp -f "$BIN_W" quickstt-rust/target/release/tools/whisper_cpp/whisper-cli
+          file quickstt-rust/target/release/tools/whisper_cpp/whisper-cli
+      - name: Build transcribe.cpp (Nemotron GGUF engine)
+        run: |
+          git clone --depth 1 --branch v0.6.0 https://github.com/handy-computer/transcribe.cpp /tmp/tcpp
+          cmake -S /tmp/tcpp -B /tmp/tcpp/build -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DCMAKE_C_FLAGS="-march=x86-64 -mtune=generic" \
+            -DCMAKE_CXX_FLAGS="-march=x86-64 -mtune=generic"
+          cmake --build /tmp/tcpp/build -j"$(nproc)"
+          mkdir -p quickstt-rust/target/release/tools/nemotron
+          cp -f /tmp/tcpp/build/bin/transcribe-cli quickstt-rust/target/release/tools/nemotron/
+          file quickstt-rust/target/release/tools/nemotron/transcribe-cli
+          ldd quickstt-rust/target/release/tools/nemotron/transcribe-cli | head -20
+      - name: Build llama.cpp (LFM3-Audio engine, llama-cli)
+        run: |
+          # Pinned release tag b11960 (v0.8.0) — the minimum version that
+          # supports LFM3-Audio. GGML_NATIVE=OFF keeps the binary portable
+          # (no -march flags leak across hosts), GGML_OPENMP=OFF avoids a
+          # libgomp1 dependency the deb doesn't otherwise need.
+          # LLAMA_USE_PREBUILT_UI=OFF: we only build llama-cli (the LFM3-Audio
+          # engine), never the embedded web UI. Upstream's `llama-ui-assets`
+          # target is ALL and otherwise downloads a HF bucket whose dist layout
+          # changed (bundle[hash].js etc.), failing CMake validation. Skipping
+          # the prebuilt UI produces an empty ui.cpp — harmless for llama-cli.
+          git clone --depth 1 --branch b11960 https://github.com/ggml-org/llama.cpp /tmp/llamacpp
+          cmake -S /tmp/llamacpp -B /tmp/llamacpp/build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DCMAKE_C_FLAGS="-march=x86-64 -mtune=generic" \
+            -DCMAKE_CXX_FLAGS="-march=x86-64 -mtune=generic"
+          cmake --build /tmp/llamacpp/build -j"$(nproc)" --target llama-cli
+          mkdir -p quickstt-rust/target/release/tools/lfm3_audio
+          BIN_LLM="$(find /tmp/llamacpp/build -maxdepth 3 -type f -name llama-cli | head -1)"
+          [ -n "$BIN_LLM" ] || { echo "llama-cli binary not found"; find /tmp/llamacpp/build -maxdepth 3 -type f | head -20; exit 1; }
+          cp -f "$BIN_LLM" quickstt-rust/target/release/tools/lfm3_audio/llama-cli
+          file quickstt-rust/target/release/tools/lfm3_audio/llama-cli
+          ldd quickstt-rust/target/release/tools/lfm3_audio/llama-cli | head -20
+      - name: Build QVAC parakeet engine (TranscribePsy2 GGUF)
+        run: |
+          # Official QVAC speech engine for the TranscribePsy2 cards (their
+          # GGUF dialect is not loadable by transcribe.cpp). Pinned ggml per
+          # upstream BUILD.md; Vulkan attempted, CPU fallback.
+          git clone --depth 1 https://github.com/tetherto/qvac-fabric-speech.cpp /tmp/qvac
+          cd /tmp/qvac
+          GGML_REF="$(grep -rhoE 'GGML_REF[^0-9a-f]*[0-9a-f]{7,40}' .github/workflows/ | head -1 | grep -oE '[0-9a-f]{7,40}')"
+          git init -q ggml-src
+          git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric-llm.cpp "$GGML_REF"
+          git -C ggml-src checkout -q FETCH_HEAD
+          GGML_COMMON="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_LLAMAFILE=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DCMAKE_INSTALL_PREFIX=$PWD/ggml-install"
+          GEN_TOOL="$(which glslc || which glslangValidator || true)"
+          if ! cmake -S ggml-src/ggml -B ggml-src/build $GGML_COMMON -DGGML_VULKAN=ON -DGGML_VULKAN_SHADERS_GEN_TOOL="$GEN_TOOL"; then
+            echo "Vulkan ggml configure failed; falling back to CPU"
+            rm -rf ggml-src/build
+            cmake -S ggml-src/ggml -B ggml-src/build $GGML_COMMON
+          fi
+          cmake --build ggml-src/build -j"$(nproc)"
+          cmake --install ggml-src/build
+          cmake -S . -B build-parakeet -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/ggml-install" -DSPEECH_BUILD_WHISPER=OFF -DSPEECH_BUILD_TTS=OFF -DSPEECH_BUILD_AUDIOGEN=OFF -DSPEECH_BUILD_PARAKEET=ON -DSPEECH_BUILD_EXECUTABLES=ON
+          cmake --build build-parakeet -j"$(nproc)"
+          QVAC_BIN="$(find build-parakeet -maxdepth 4 -type f -name parakeet | head -1)"
+          [ -n "$QVAC_BIN" ] || { echo "parakeet binary not found"; find build-parakeet -maxdepth 4 -type f | head -20; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet"
+          cp -f "$QVAC_BIN" "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/quickstt-qvac-parakeet"
+          # CPU libs ship in the payload; the Vulkan backend goes into the
+          # on-demand GPU pack (app fetches it only on GPU machines).
+          for f in ggml-install/lib/libggml*.so*; do case "$f" in *vulkan*) ;; *) cp -f "$f" "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/" || true ;; esac; done
+          mkdir -p "$GITHUB_WORKSPACE/quickstt-rust/dist/gpu-pack/qvac_parakeet"
+          cp -f ggml-install/lib/libggml-vulkan.so* "$GITHUB_WORKSPACE/quickstt-rust/dist/gpu-pack/qvac_parakeet/" 2>/dev/null || true
+          (cd "$GITHUB_WORKSPACE/quickstt-rust/dist/gpu-pack" && python3 -m zipfile -c "../quickstt-${GITHUB_REF_NAME}-gpu-linux-x86_64.zip" qvac_parakeet) || true
+          ls -lh "$GITHUB_WORKSPACE/quickstt-rust/dist/gpu-pack/qvac_parakeet/" || true
+          file "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/quickstt-qvac-parakeet"
+          ls -lh "$GITHUB_WORKSPACE/quickstt-rust/target/release/tools/qvac_parakeet/"
+      # The legacy Qt/C++ build products (quickstt-app, stt_service) are no
+      # longer shipped: they aren't exec'd by the Rust Slint app and aren't
+      # referenced by the Linux desktop entry — dropping them entirely
+      # removes the Qt toolchain dependency from the Linux release, shortens
+      # the CI build, and removes ~5 MB of dead weight from the package.
+      - name: cargo deb
+        working-directory: quickstt-rust
+        run: |
+          cargo deb --no-build -p quickstt-slint
+          ls -lh target/debian/*.deb
+          mkdir -p dist
+          cp -f target/debian/*.deb dist/
+      - name: AppImage
+        working-directory: quickstt-rust
+        run: |
+          mkdir -p dist
+          BIN="target/release/quickstt-slint"
+          cp -f assets/icon_app.png assets/quickstt.png
+          linuxdeploy --appdir dist/AppDir -e "$BIN" -d assets/quickstt.desktop -i assets/quickstt.png --plugin gtk --output appimage > dist/linuxdeploy.log 2>&1 || true
+          tail -n 25 dist/linuxdeploy.log || true
+          mkdir -p dist/AppDir/usr/bin/wakeword_models
+          cp -f target/release/wakeword_models/*.onnx dist/AppDir/usr/bin/wakeword_models/ 2>/dev/null || true
+          mkdir -p dist/AppDir/usr/bin/tools/photon
+          cp -f target/release/tools/photon/photon_worker.py dist/AppDir/usr/bin/tools/photon/ 2>/dev/null || true
+          mkdir -p dist/AppDir/usr/bin/tools/canary dist/AppDir/usr/bin/tools/disfluency
+          cp -f target/release/tools/canary/canary_worker.py dist/AppDir/usr/bin/tools/canary/ 2>/dev/null || true
+          cp -f target/release/tools/disfluency/disfluency_worker.py dist/AppDir/usr/bin/tools/disfluency/ 2>/dev/null || true
+          mkdir -p dist/AppDir/usr/bin/tools/whisper_cpp
+          cp -f target/release/tools/whisper_cpp/whisper-cli dist/AppDir/usr/bin/tools/whisper_cpp/ 2>/dev/null || true
+          mkdir -p dist/AppDir/usr/bin/tools/lfm3_audio
+          cp -f target/release/tools/lfm3_audio/llama-cli dist/AppDir/usr/bin/tools/lfm3_audio/ 2>/dev/null || true
+          mkdir -p dist/AppDir/usr/bin/tools/qvac_parakeet
+          cp -f target/release/tools/qvac_parakeet/quickstt-qvac-parakeet dist/AppDir/usr/bin/tools/qvac_parakeet/ 2>/dev/null || true
+          cp -f target/release/tools/qvac_parakeet/libggml*.so* dist/AppDir/usr/bin/tools/qvac_parakeet/ 2>/dev/null || true
+          cp -f assets/Inter-VariableFont.ttf dist/AppDir/usr/bin/Inter-VariableFont.ttf 2>/dev/null || true
+          cp -f assets/MaterialSymbolsOutlined.ttf dist/AppDir/usr/bin/MaterialSymbolsOutlined.ttf 2>/dev/null || true
+          mkdir -p dist/AppDir/usr/lib/quickstt
+          cp -f assets/Inter-VariableFont.ttf dist/AppDir/usr/lib/quickstt/Inter-VariableFont.ttf 2>/dev/null || true
+          cp -f assets/MaterialSymbolsOutlined.ttf dist/AppDir/usr/lib/quickstt/MaterialSymbolsOutlined.ttf 2>/dev/null || true
+          if ! ls dist/*.AppImage 1>/dev/null 2>&1; then
+            echo "AppImage failed — building plain tarball payload"
+            rm -rf dist/payload && mkdir -p dist/payload
+            cp -f "$BIN" dist/payload/QuickSTT
+            cp -f ../Source/mic_active.svg ../Source/mic_inactive.svg ../Source/Untitled-1.svg dist/payload/ 2>/dev/null || true
+            cp -f assets/icon_app.png dist/payload/icon_app.png 2>/dev/null || true
+            cp -f assets/Inter-VariableFont.ttf dist/payload/Inter-VariableFont.ttf
+            cp -f assets/MaterialSymbolsOutlined.ttf dist/payload/MaterialSymbolsOutlined.ttf
+            cp -r target/release/tools dist/payload/tools 2>/dev/null || true
+            cp -r target/release/wakeword_models dist/payload/wakeword_models 2>/dev/null || true
+            mkdir -p dist/payload/assets
+            cp -f assets/quickstt.desktop assets/icon_app.png dist/payload/assets/
+            tar czf "dist/quickstt-${GITHUB_REF_NAME:-local}-x86_64.tar.gz" -C dist/payload .
+            tar tzf "dist/quickstt-${GITHUB_REF_NAME:-local}-x86_64.tar.gz" | head -20
+          fi
+          ls -lh dist/*
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: |
+            quickstt-rust/dist/*.deb
+            quickstt-rust/dist/*.AppImage
+            quickstt-rust/dist/*.tar.gz
+            quickstt-rust/dist/*-gpu-*.zip
+            quickstt-rust/dist/SHA256SUMS
+
+  # Linux aarch64 tarball: NOT built on GitHub (the ARM runner job hung
+  # 80 min in artifact upload on alpha.82). It is built natively on the
+  # maintainer's ARM64 VM from the same commit after tagging and uploaded
+  # to the release by hand (quickstt-desktop-v*-aarch64.tar.gz). Windows
+  # ARM64 stays on GitHub (windows-arm64-portable workflow).
+
+  build-windows:
+    name: Windows Portable (Rust Slint app)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: quickstt-rust
+      - name: Stage LFM3-Audio runtime (llama.cpp b11960 win-cpu-x64)
+        shell: pwsh
+        # The portable exe bundles the official llama.cpp CPU binary: the app
+        # shells out to llama-cli for LFM3-Audio GGUF models. Not built from
+        # source here (the Qt/MinGW toolchain in this job is wrong for ggml);
+        # the pinned official zip ships llama-cli.exe + every ggml/mtmd DLL it
+        # loads, dispatched to any x64 CPU at runtime.
+        run: |
+          $url = 'https://github.com/ggml-org/llama.cpp/releases/download/b11960/llama-b11960-bin-win-cpu-x64.zip'
+          $zip = Join-Path $env:RUNNER_TEMP 'llama-b11960-bin-win-cpu-x64.zip'
+          & curl.exe -L --fail --retry 3 -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "llama.cpp runtime download failed" }
+          New-Item -ItemType Directory -Force -Path 'tools\lfm3_audio' | Out-Null
+          $extract = Join-Path $env:RUNNER_TEMP 'lfm3_stage'
+          Expand-Archive $zip -DestinationPath $extract -Force
+          $copied = Get-ChildItem $extract -Recurse -File | Where-Object { $_.Extension -eq '.dll' -or $_.Name -ieq 'llama-cli.exe' }
+          foreach ($f in $copied) { Copy-Item $f.FullName (Join-Path 'tools\lfm3_audio' $f.Name) -Force }
+          Write-Host "staged $($copied.Count) files into tools\lfm3_audio"
+      - name: Build whisper.cpp (Whisper GGML engine)
+        shell: pwsh
+        # The Windows job built nothing usable for years — the Qt/MinGW toolchain
+        # was wrong for ggml and the portable came out empty. whisper.cpp is a
+        # clean MSVC build (no -march flags), static ggml, CPU-only.
+        run: |
+          $wcpp = Join-Path $env:RUNNER_TEMP 'whisper-cpp'
+          git clone --depth 1 https://github.com/ggerganov/whisper.cpp $wcpp
+          if ($LASTEXITCODE -ne 0) { throw "whisper.cpp clone failed" }
+          cmake -S $wcpp -B "$wcpp\build" -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF
+          if ($LASTEXITCODE -ne 0) { throw "whisper.cpp configure failed" }
+          cmake --build "$wcpp\build" --config Release -j $env:NUMBER_OF_PROCESSORS --target whisper-cli
+          if ($LASTEXITCODE -ne 0) { throw "whisper.cpp build failed" }
+          New-Item -ItemType Directory -Force -Path 'tools\whisper_cpp' | Out-Null
+          Copy-Item "$wcpp\build\bin\Release\whisper-cli.exe" 'tools\whisper_cpp\whisper-cli.exe' -Force
+          Write-Host 'whisper-cli staged'
+      - name: Fetch Vulkan SDK (for QVAC Vulkan dll)
+        shell: pwsh
+        # windows-latest has no VULKAN_SDK, so the QVAC engine built CPU-only
+        # and Psy2+Vulkan on Windows had no library to load. Fetch the pinned
+        # LunarG SDK zip (252 MB) and export VULKAN_SDK + Bin on PATH.
+        continue-on-error: true
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'vulkansdk.exe'
+          & curl.exe -L --fail --retry 3 -o $exe 'https://sdk.lunarg.com/sdk/download/1.4.328.1/windows/vulkan_sdk.zip'
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK download failed" }
+          # The endpoint serves the QtIF installer EXE whose embedded 7z
+          # payload is Bin-only (no Lib/Include) — extraction can't work
+          # (alpha.88, thrice). Silent-install instead (proven recipe):
+          # installs the full SDK under C:\VulkanSDK\<version>.
+          $inst = Start-Process $exe -ArgumentList '--accept-licenses --default-answer --confirm-command install' -NoNewWindow -Wait -PassThru
+          if ($inst.ExitCode -ne 0) { throw "Vulkan SDK install failed ($($inst.ExitCode))" }
+          $glslc = Get-ChildItem 'C:\VulkanSDK' -Recurse -File -Filter 'glslc.exe' | Select-Object -First 1
+          if (-not $glslc) { throw 'glslc.exe not found after SDK install' }
+          $binDir = Split-Path $glslc.FullName -Parent
+          $rootDir = $binDir
+          while (-not (Test-Path (Join-Path $rootDir 'Include'))) {
+            $up = Split-Path $rootDir -Parent
+            if ($up -eq $rootDir) { throw 'SDK root (with Include/) not found' }
+            $rootDir = $up
+          }
+          Write-Host "Vulkan SDK root: $rootDir"
+          echo "VULKAN_SDK=$rootDir" >> $env:GITHUB_ENV
+          echo "$binDir" >> $env:GITHUB_PATH
+      - name: Build QVAC parakeet engine (TranscribePsy2 GGUF)
+        shell: pwsh
+        # Official QVAC speech engine for the TranscribePsy2 cards. Pinned
+        # ggml per upstream BUILD.md; Vulkan when the runner SDK exists.
+        run: |
+          $qvac = Join-Path $env:RUNNER_TEMP 'qvac-fabric'
+          git clone --depth 1 https://github.com/tetherto/qvac-fabric-speech.cpp $qvac
+          if ($LASTEXITCODE -ne 0) { throw 'qvac clone failed' }
+          Set-Location $qvac
+          $refLine = Select-String -Path '.github\workflows\whisper-ci.yml' -Pattern 'GGML_REF[^0-9a-f]*([0-9a-f]{7,40})' | Select-Object -First 1
+          $GGML_REF = $refLine.Matches[0].Groups[1].Value
+          git init -q ggml-src
+          git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric-llm.cpp $GGML_REF
+          git -C ggml-src checkout -q FETCH_HEAD
+          $install = Join-Path $qvac 'ggml-install'
+          $vulkan = @()
+          if ($env:VULKAN_SDK) { $vulkan = @('-DGGML_VULKAN=ON'); Write-Host "Vulkan SDK: $env:VULKAN_SDK" } else { Write-Host 'no Vulkan SDK on runner; CPU engine' }
+          cmake -S ggml-src/ggml -B ggml-src/build -A x64 -DBUILD_SHARED_LIBS=ON -DGGML_LLAMAFILE=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DCMAKE_INSTALL_PREFIX="$install" @vulkan
+          if ($LASTEXITCODE -ne 0) { throw 'ggml configure failed' }
+          cmake --build ggml-src/build --config Release -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { throw 'ggml build failed' }
+          cmake --install ggml-src/build --config Release
+          cmake -S . -B build-parakeet -A x64 -DCMAKE_PREFIX_PATH="$install" -DSPEECH_BUILD_WHISPER=OFF -DSPEECH_BUILD_TTS=OFF -DSPEECH_BUILD_AUDIOGEN=OFF -DSPEECH_BUILD_PARAKEET=ON -DSPEECH_BUILD_EXECUTABLES=ON
+          if ($LASTEXITCODE -ne 0) { throw 'qvac configure failed' }
+          cmake --build build-parakeet --config Release -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { throw 'qvac build failed' }
+          $dst = Join-Path $env:GITHUB_WORKSPACE 'tools\qvac_parakeet'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          $bin = Get-ChildItem build-parakeet -Recurse -File -Filter 'parakeet.exe' | Select-Object -First 1
+          Copy-Item $bin.FullName (Join-Path $dst 'quickstt-qvac-parakeet.exe') -Force
+          foreach ($cand in @((Join-Path $install 'bin'), (Join-Path $install 'bin\Release'))) {
+            # CPU libs only: ggml-vulkan.dll ships via the on-demand GPU
+            # pack, never in the default payload (alpha.84+).
+            if (Test-Path $cand) { Get-ChildItem $cand -File | Where-Object { $_.Name -notlike 'ggml-vulkan*' } | Copy-Item -Destination $dst -Force }
+          }
+          # QVAC Vulkan dll (when the SDK build produced one) goes to the
+          # on-demand Windows GPU pack, merged locally at release time.
+          $vkDll = Get-ChildItem $install -Recurse -File -Filter 'ggml-vulkan.dll' | Select-Object -First 1
+          if ($vkDll) {
+            $packDst = Join-Path $env:GITHUB_WORKSPACE 'gpu-pack-win\qvac_parakeet'
+            New-Item -ItemType Directory -Force -Path $packDst | Out-Null
+            Copy-Item $vkDll.FullName (Join-Path $packDst 'ggml-vulkan.dll') -Force
+            Write-Host 'qvac ggml-vulkan.dll staged for GPU pack'
+          } else { Write-Host 'WARNING: ggml-vulkan.dll not built — Windows GPU pack ships without QVAC Vulkan' }
+          Write-Host 'qvac parakeet staged'
+      - name: Cargo build (Rust GUI)
+        working-directory: quickstt-rust
+        run: cargo build -p quickstt-slint --release
+      - name: Stage Windows portable (Rust Slint app)
+        shell: pwsh
+        # The Windows Portable job previously only produced an empty artifact:
+        # the Qt/C++ "Portable" build silently failed (it has not shipped a
+        # portable in any recent release) and these uploads just warned.
+        # Stage the same payload the installer ships as ONE self-contained
+        # directory so "Windows portable" download products actually run.
+        run: |
+          $src = 'QuickSTT-Portable'
+          if (Test-Path $src) { Remove-Item $src -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $src | Out-Null
+          $root = 'quickstt-rust'
+          $exe = Join-Path $root 'target\release\quickstt-slint.exe'
+          Copy-Item $exe (Join-Path $src 'QuickSTT.exe')
+          if (Test-Path 'wakeword_models') {
+            Copy-Item 'wakeword_models' (Join-Path $src 'wakeword_models') -Recurse
+          }
+          Copy-Item 'quickstt-rust\assets\Inter-VariableFont.ttf' (Join-Path $src 'Inter-VariableFont.ttf')
+          Copy-Item 'quickstt-rust\assets\MaterialSymbolsOutlined.ttf' (Join-Path $src 'MaterialSymbolsOutlined.ttf')
+          Copy-Item 'quickstt-rust\assets\Inter-VariableFont.ttf.license' (Join-Path $src 'Inter-VariableFont.ttf.license')
+          Copy-Item 'quickstt-rust\assets\icon_app.png' (Join-Path $src 'icon_app.png')
+          Copy-Item 'icon_app.ico' (Join-Path $src 'icon_app.ico')
+          Copy-Item 'LICENSE' (Join-Path $src 'LICENSE.txt')
+          # ── STT engines (everything staged earlier in this job lands in
+          # repo-root tools/). Absent engines are skipped with a note; the one
+          # engine whose absence would brick fresh installs (whisper) is
+          # verified explicitly below.
+          function Copy-Engine {
+            param([string] $path)
+            if (Test-Path $path) {
+              $leaf = Split-Path $path -Leaf
+              Copy-Item $path (Join-Path $src "tools\$leaf") -Recurse -Force
+              "staged $leaf"
+            } else { "skip $path (not staged on this runner)" }
+          }
+          New-Item -ItemType Directory -Force -Path (Join-Path $src 'tools') | Out-Null
+          foreach ($d in @('tools\whisper_cpp', 'tools\lfm3_audio', 'tools\qvac_parakeet')) { Copy-Engine $d }
+          # Parakeet engine ships in git (repo-root tools/parakeet); exclude
+          # DirectML.dll like the installer does (GPU-only extra).
+          if (Test-Path 'tools\parakeet') {
+            $dst = Join-Path $src 'tools\parakeet'
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            foreach ($f in Get-ChildItem 'tools\parakeet' -Recurse -File) {
+              if ($f.Name -ieq 'DirectML.dll') { continue }
+              Copy-Item $f.FullName (Join-Path $dst $f.Name) -Force
+            }
+            Write-Host 'staged parakeet (DirectML excluded)'
+          } else { Write-Host 'skip parakeet' }
+          # Nemotron transcribe-cli ships in git (quickstt-rust/tools/nemotron) —
+          # prefer it; the repo-root runtime (untracked, dev machine only) wins
+          # if present.
+          $nemotronDst = Join-Path $src 'tools\nemotron'
+          New-Item -ItemType Directory -Force -Path $nemotronDst | Out-Null
+          if (Test-Path 'tools\nemotron\transcribe-cli.exe') {
+            Get-ChildItem 'tools\nemotron' -Recurse -File | ForEach-Object {
+              if ($_.Name -match '^(ggml-vulkan|.*\.bak|.*\.def|.*\.py|libtranscribe\.a|DirectML)') { return }
+              Copy-Item $_.FullName (Join-Path $nemotronDst $_.Name) -Force
+            }
+            Write-Host 'staged repo-root nemotron runtime'
+          } else {
+            Copy-Item 'quickstt-rust\tools\nemotron\transcribe-cli.exe' (Join-Path $nemotronDst 'transcribe-cli.exe') -Force
+            Write-Host 'staged tracked nemotron transcribe-cli.exe'
+          }
+          # Python workers (Photon / Canary / disfluency) ship in git.
+          foreach ($d in @('photon', 'canary', 'disfluency')) {
+            $srcDir = "quickstt-rust\tools\$d"
+            if (-not (Test-Path $srcDir)) { Write-Host "skip $d"; continue }
+            $dst = Join-Path (Join-Path $src 'tools') $d
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            Copy-Item (Join-Path $srcDir '*.py') $dst -Force
+            Write-Host "staged $d"
+          }
+          # A README the user always sees after unzipping.
+          $readme = "QuickSTT portable`n=================`n`nDouble-click QuickSTT.exe to run it. Everything needed ships next to the exe;`nmodels download on demand (Speech Models tab).`n`nBundled engines: Whisper (whisper-cli), Parakeet (parakeet_engine), Nemotron`n(transcribe-cli), LFM3-Audio (llama-cli, via the llama.cpp project).`nGPU acceleration is not bundled — CPU-only build.`n`nThe tray icon right-click is the same menu the app has always had.`n"
+          Set-Content -Path (Join-Path $src 'README.txt') -Value $readme -Encoding UTF8
+          if (-not (Test-Path (Join-Path $src 'QuickSTT.exe'))) { throw 'portable stage is missing QuickSTT.exe' }
+          if (-not (Test-Path (Join-Path $src 'tools\whisper_cpp\whisper-cli.exe'))) {
+            throw 'portable stage is missing the whisper.cpp engine staged earlier in this job'
+          }
+          Write-Host "portable staged at $src"
+          Get-ChildItem $src -Recurse -File | Measure-Object Length -Sum | ForEach-Object { "total MB: {0:N1}" -f ($_.Sum / 1MB) }
+          Get-ChildItem $src -Recurse | Select-Object FullName | ForEach-Object { $_.FullName }
+      - name: Zip Windows portable
+        shell: pwsh
+        run: Compress-Archive -Path 'QuickSTT-Portable' -DestinationPath "quickstt-windows-portable.zip" -Force
+      - name: Rename portable zip per tag
+        shell: pwsh
+        run: Copy-Item "quickstt-windows-portable.zip" "quickstt-${{ github.ref_name }}-win64-portable.zip" -Force
+      - name: Upload LFM3-Audio runtime artifact
+        if: always()
+        # The 24 MB staged runtime, for the maintainer's local installer build
+        # (the installer build stages it separately, not the portable zip).
+        uses: actions/upload-artifact@v4
+        with:
+          name: lfm3-audio-runtime
+          path: tools/lfm3_audio
+      - name: Upload QVAC Vulkan dll artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-gpu-pack-qvac
+          path: gpu-pack-win
+      - name: Upload Windows portable artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          # The setup exe is built locally (untracked); the portable zip is
+          # what CI publishes into the release.
+          path: quickstt-${{ github.ref_name }}-win64-portable.zip
+
+  publish-release:
+    name: Publish Desktop Release
+    needs: [build-linux-deb-appimage, build-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect
+        run: |
+          mkdir -p release
+          find artifacts -type f \( -name "*.deb" -o -name "*.AppImage" -o -name "*.tar.gz" -o -name "*-win64-portable.zip" -o -name "*-gpu-*.zip" -o -name "QuickSTT-Setup-*.exe" -o -name "SHA256SUMS*" \) -exec cp -f {} release/ \;
+          if [ -f release/SHA256SUMS.txt ]; then
+            mv -f release/SHA256SUMS.txt release/SHA256SUMS_PORTABLE_WIN.txt
+          fi
+          ls -lh release/
+          ( cd release && sha256sum $(find . -maxdepth 1 -type f ! -name SHA256SUMS* -printf '%f\n' | sort) > SHA256SUMS && cat SHA256SUMS )
+      - name: Release notes
+        run: |
+          VER="${{ github.ref_name }}"
+          REPO="${{ github.repository }}"
+          # A quoted heredoc: backticked names must reach the notes as text.
+          cat > /tmp/notes.md <<'NOTES'
+          ## QuickSTT Desktop __VER__ — Linux · Windows
+
+          Floating offline voice typing pill — wakeword, VAD, tray, global hotkeys.
+
+          ### Desktop release (Rust & Slint)
+          - Windows installer: `QuickSTT-Setup-*.exe` — full install with autostart,
+            tray, wakewords, STT engines, and the intro tour on first launch.
+          - Windows portable: `quickstt-__VER__-win64-portable.zip` — unzip
+            and double-click `QuickSTT.exe`. Same self-contained payload as the
+            installer; models download on demand from Settings → Speech Models.
+          - Linux: `.deb` (Mint/Ubuntu/Debian, x86_64) or portable `.tar.gz`
+            (x86_64 and aarch64, any distro).
+
+          ### Install — Linux (one command)
+          ```bash
+          curl -fsSL https://raw.githubusercontent.com/__REPO__/main/install.sh | sh
+          ```
+          Manual `.deb` (x86_64) / tarball (x86_64 or aarch64):
+          ```bash
+          wget -O /tmp/quickstt.deb https://github.com/__REPO__/releases/download/__VER__/quickstt_*_amd64.deb
+          sudo apt install -y /tmp/quickstt.deb && quickstt &
+          wget -O /tmp/quickstt.tar.gz https://github.com/__REPO__/releases/download/__VER__/quickstt-__VER__-x86_64.tar.gz
+          mkdir -p ~/quickstt && tar xzf /tmp/quickstt.tar.gz -C ~/quickstt && ~/quickstt/QuickSTT &
+          ```
+
+          ### Install — Windows (one command, then follow the wizard)
+          ```powershell
+          irm https://raw.githubusercontent.com/__REPO__/main/install.ps1 | iex
+          ```
+          - Or install manually: run `QuickSTT-Setup-*.exe` and follow the wizard
+            (launches the app and shows the intro tour on first launch).
+          - Portable: unzip `quickstt-__VER__-win64-portable.zip`,
+            double-click `QuickSTT.exe`.
+
+          ### Checksums
+          See `SHA256SUMS`.
+          NOTES
+          sed -i "s|__VER__|${VER}|g; s|__REPO__|${REPO}|g" /tmp/notes.md
+          cat /tmp/notes.md
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          body_path: /tmp/notes.md
+          generate_release_notes: true

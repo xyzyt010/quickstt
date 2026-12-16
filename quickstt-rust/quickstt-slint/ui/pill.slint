@@ -1,0 +1,760 @@
+// MiniPill — orientation-aware widget (Rust sets `vertical` per dock).
+// Bottom dock: thin 36x8 collapsed bar; hover expands with a staged morph:
+// stage 1 grows the bar into the mic capsule IN PLACE (bottom-pinned, so
+// the bar's screen rect at grow=0 is pixel-identical to the mini), stage 2
+// fades + drifts the dictate pill in above it with 10px air between them.
+// Side docks: thin 9x41 collapsed bar
+// 6px off the edge; hover expands into
+// a 252x46 pair that starts EXACTLY where the mini sits — same 6px outer
+// edge, same vertical centre — capsule flush to the outer side, status pill
+// right-aligned beside it. Right dock: text left, mic right; left dock
+// mirrors (mic on the screen-edge side) so the mic always faces the edge.
+// All expanded content anchors to the LIVE window rect (win_w/win_h, driven
+// per-tick from Rust), never to final-size constants — that is what makes
+// the morph continuous instead of jumpy: at grow=0 the content IS the mini.
+// Quick left tap (no drag) intentionally opens NOTHING — menus belong to
+// right-click only. Right-click anywhere (including the mic) opens the menu.
+// Double-click hops docks; double-click WITH drag is a drag (Rust suppresses hop).
+// Proper widget chrome: no-frame + Win32 TOOLWINDOW/NOACTIVATE/TOPMOST (no
+// APPWINDOW), never in the taskbar, explicit title (never "Slint Window").
+// Upper pill carries NO transcript text — waveform/bars only. The transcript
+// lives in the TextBoard popup only.
+
+// Square stop button (dark circle + white square): the ONLY stop control
+// while recording/transcribing — the mic capsule is hidden in those phases.
+component StopButton inherits Rectangle {
+    callback clicked();
+    width: 26px;
+    height: 26px;
+    border-radius: 13px;
+    background: #2E2E33;
+    Rectangle {
+        width: 9px;
+        height: 9px;
+        x: 8.5px;
+        y: 8.5px;
+        background: #FFFFFF;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { clicked(); }
+    }
+}
+
+// Shared status pill content: black rounded pill, 34px tall (roomy — 16px
+// idle text), width comes from `upper_w` (Rust shrink-wraps it around the
+// status line, +40% air).
+component UpperPill inherits Rectangle {
+    in property <int> phase: 0;
+    in property <string> live_text: "";
+    in property <string> alert_text: "";
+    in property <[float]> levels: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    in property <[float]> dot_field: [];
+    in property <int> dot_cols: 40;
+    in property <int> dot_rows: 7;
+    callback stop_recording();
+    in property <int> loading_tick: 0;
+    in property <int> upper_w: 160;
+    in property <float> pill_opacity: 1.0;
+
+    width: upper_w * 1px;
+    height: 34px;
+    border-radius: 17px;
+    background: #000000;
+    opacity: pill_opacity;
+    border-width: 0px;
+    border-color: transparent;
+
+    // 0 idle — compact two-run hint, centered horizontally and vertically:
+    // "Dictate" + "Ctrl + Space", both 15px, heavier weights for presence.
+    if phase == 0 && alert_text == "": HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        spacing: 6px;
+        alignment: center;
+        Text {
+            text: "Dictate";
+            color: #CFCFCF;
+            font-size: 17px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: "Ctrl + Space";
+            color: #FFFFFF;
+            font-size: 17px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+
+    // 1 recording — DotScope LED dot-matrix waveform (port of OpenCode
+    // Android's DotScope dictation scope): the Rust 240 Hz trace sim
+    // rasterizes a helical voice trace onto the dot grid; Slint only
+    // places dots. A stop button (dark circle + white square, as in the
+    // mobile composer bar) ends the turn.
+    if phase == 1 && alert_text == "": Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        for v[idx] in dot_field: Rectangle {
+            // OpenCode dot sizing: diameter grows with signal
+            // (0.5→0.84× pitch) and colour whitens pearl→core pearl on
+            // speech (their shader core = P²·1.1 mix, stepped here);
+            // unlit dots rest at a faint 0.055 grid floor.
+            width: (1.5 + 1.0 * min(1.0, v)) * 1px;
+            height: (1.5 + 1.0 * min(1.0, v)) * 1px;
+            border-radius: (0.75 + 0.5 * min(1.0, v)) * 1px;
+            // 3.0px pitch (mirrors Rust), centred (the stop square now
+            // lives on the separate mini island, not in this pill).
+            x: (parent.width - dot_cols * 3.0px) / 2 + mod(idx, dot_cols) * 3.0px - (0.75 + 0.5 * min(1.0, v)) * 1px;
+            y: (parent.height - dot_rows * 3.0px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 3.0px - (0.75 + 0.5 * min(1.0, v)) * 1px;
+            background: v > 0.75 ? #FBF8F1 : (v > 0.5 ? #F1EBDC : (v > 0.32 ? #E6DEC9 : #DCD3BE));
+            opacity: max(0.055, min(1.0, v * 1.4 + 0.06));
+        }
+    }
+
+    // 2 transcribing — expanded-mini pill: label + bouncing dots centred
+    // (width shrink-wraps the label in Rust; the stop square lives on the
+    // separate mini island beside this pill).
+    if phase == 2 && alert_text == "": Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            spacing: 6px;
+            alignment: center;
+            Text {
+                text: "Transcribing…";
+                color: #FFFFFF;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            Rectangle { width: 5px; height: 5px; y: 14.5px; border-radius: 2.5px; background: (mod(loading_tick, 3) == 0) ? #FFFFFF : #555555; }
+            Rectangle { width: 5px; height: 5px; y: 14.5px; border-radius: 2.5px; background: (mod(loading_tick, 3) == 1) ? #FFFFFF : #555555; }
+            Rectangle { width: 5px; height: 5px; y: 14.5px; border-radius: 2.5px; background: (mod(loading_tick, 3) == 2) ? #FFFFFF : #555555; }
+        }
+    }
+
+    // 3 done — green check + "Done" only (no transcript tail here).
+    if phase == 3 && alert_text == "": HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        spacing: 6px;
+        alignment: center;
+        Path {
+            width: 14px;
+            height: 12px;
+            y: 11px;
+            stroke: #51E088;
+            stroke-width: 2.5px;
+            commands: "M 1 7 L 6 12 L 15 1";
+        }
+        Text {
+            text: "Done";
+            color: #FFFFFF;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    // 4 no model — error hint
+    if phase == 4 && alert_text == "": Text {
+        x: 10px;
+        y: 0px;
+        width: (upper_w - 20) * 1px;
+        height: parent.height;
+        text: live_text;
+        color: #FF8A80;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // Alert override (e.g. nothing heard) — amber, always on top.
+    if alert_text != "": Text {
+        x: 10px;
+        y: 0px;
+        width: (upper_w - 20) * 1px;
+        height: parent.height;
+        text: alert_text;
+        color: #FFD54F;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component PillWidget inherits Window {
+    title: "";
+    // The pill itself is frameless, but Windows still shows this icon in the
+    // taskbar thumbnail / hover preview and in Alt+Tab for the app window.
+    icon: @image-url("../../assets/app_icon.svg");
+    in-out property <length> win_w: 47px;
+    in-out property <length> win_h: 8px;
+    width: win_w;
+    height: win_h;
+    background: transparent;
+    no-frame: true;
+    /// Full-scene repaint lever: Slint's software renderer loses the whole
+    /// window's damaged region after a native resize (blank buffer ⇒ the
+    /// pill renders as a see-through outline), so this property is nudged by
+    /// a single LSB on every set_footprint call — forcing slint to
+    /// repaint every pixel of the scene after each resize.
+    in-out property <color> root-bg: #01000000;
+
+    // ── state (driven from Rust) ──
+    in property <bool> expanded: false;
+    in property <bool> vertical: false;
+    // True on the LEFT dock: the side pair mirrors so the mic pill sits on
+    // the screen-edge side (left) — the mic always faces the edge.
+    in property <bool> mirror: false;
+    // 0 idle, 1 recording, 2 transcribing, 3 done, 4 no-model
+    in property <int> phase: 0;
+    // Session-only line for the pill (idle shows the fixed hint; recording
+    // shows nothing — bars only; transcribing/done show fixed labels).
+    // Transcript text never renders in the pill (TextBoard only).
+    in property <string> live_text: "";
+    in property <string> alert_text: "";
+    in property <[float]> levels: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    in property <[float]> dot_field: [];
+    in property <int> dot_cols: 40;
+    in property <int> dot_rows: 7;
+    in property <int> loading_tick: 0;
+    in property <length> pill_radius: 16px;
+    in property <float> pill_opacity: 1.0;
+    in property <int> upper_w: 160;
+    // Expand choreography (driven per-tick from Rust, in lockstep with the
+    // window morph — no Slint animate here, exact eased values every tick):
+    // mic_grow morphs the mini bar into the mic capsule (0 = mini size at
+    // the capsule centre/edge, 1 = full capsule); upper_op/slide_px fade +
+    // drift the status pill in/out separately.
+    in-out property <float> upper_op: 1.0;
+    in-out property <int> slide_px: 0;
+    in-out property <float> mic_grow: 1.0;
+    // Vertical rise of the dictate pill while it fades in (px, 6 -> 0 across
+    // the dictate phase): the status floats up into place, never pops.
+    in-out property <int> rise_px: 0;
+
+    // ── events (handled in Rust) ──
+    callback mic_clicked();
+    // Mic press-down (left): marks the gesture as mic-owned (no tap menu on
+    // release) and joins the shared drag cycle, so press-drag starting on
+    // the mic moves the pill exactly like dragging the text pill.
+    callback mic_pressed();
+    callback right_clicked();
+    // Quick left tap (no drag): opens the SAME black menu as right-click.
+    callback left_tapped();
+    in-out property <bool> dbg_hover: drag_touch.has-hover;
+    in-out property <bool> dbg_pressed: drag_touch.pressed;
+    callback open_dashboard();
+    callback stop_recording();   // DotScope stop button (recording phase)
+    callback drag_start();
+    callback drag_moved();
+    callback drag_end();
+    callback cycle_corner();   // double-click -> snap next dock
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: root.root-bg;
+    }
+    drag_touch := TouchArea {
+        // Bound to the VISIBLE content rect, not the window: the native
+        // window stays at the fixed expanded footprint (no per-tick resizes
+        // — resizes flash white frames), so the invisible margins must not
+        // capture clicks (transparent pixels pass through natively).
+        x: !expanded ? (vertical ? (mirror ? 2px : win_w - 11px) : (win_w - 36px) / 2) : 0px;
+        y: !expanded ? (vertical ? (win_h - 41px) / 2 : win_h - 8px) : 0px;
+        width: !expanded ? (vertical ? 9px : 36px) : win_w;
+        height: !expanded ? (vertical ? 41px : 8px) : win_h;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                drag_start();
+            }
+            if e.kind == PointerEventKind.up {
+                if e.button == PointerEventButton.left {
+                    drag_end();
+                } else if e.button == PointerEventButton.right {
+                    right_clicked();
+                }
+            }
+        }
+        moved => { drag_moved(); }
+        double-clicked => {
+            cycle_corner();
+        }
+        // Default arrow: no 4-way move cursor on press/drag.
+        mouse-cursor: default;
+    }
+
+    // ── collapsed bottom: thin 36x8 bar, bottom-centred in the fixed window ──
+    // Two-layer outline for a smooth edge at 1x scaling (multiple AA steps
+    // instead of one stark 1px border): an outer soft-gray capsule whose
+    // edge antialiases gently against the desktop, then the black core
+    // with its own 1px border antialiasing against that gray — two soft
+    // transitions instead of one harsh one. Positions are snapped to whole
+    // pixels (a .5px offset made the curve coverage uneven — the jaggies).
+    // Radius stays exactly half the height so the capsule is a true
+    // semicircle. Mini-only: the expanded mic capsule is borderless.
+    if !expanded && !vertical: Rectangle {
+        x: Math.round((win_w - 36px) / 2 / 1px) * 1px;
+        y: Math.round((win_h - 8px) / 1px) * 1px;
+        width: 36px;
+        height: 8px;
+        border-radius: 4px;
+        background: #3E4450;
+        opacity: pill_opacity;
+        border-width: 0px;
+        border-color: transparent;
+    }
+    if !expanded && !vertical: Rectangle {
+        x: Math.round((win_w - 36px) / 2 / 1px) * 1px + 1px;
+        y: Math.round((win_h - 8px) / 1px) * 1px + 1px;
+        width: 34px;
+        height: 6px;
+        border-radius: 3px;
+        background: #000000;
+        opacity: pill_opacity;
+        border-width: 1px;
+        border-color: #6E7684;
+    }
+
+    // ── collapsed side: thin 9x41 bar, edge-pinned + centred in window ──
+    // Same two-layer snapped treatment; radius is exactly half the width
+    // (4.5px) for a true-capsule curve.
+    if !expanded && vertical: Rectangle {
+        x: mirror ? 2px : Math.round((win_w - 11px) / 1px) * 1px;
+        y: Math.round((win_h - 41px) / 2 / 1px) * 1px;
+        width: 9px;
+        height: 41px;
+        border-radius: 4.5px;
+        background: #3E4450;
+        opacity: pill_opacity;
+        border-width: 0px;
+        border-color: transparent;
+    }
+    if !expanded && vertical: Rectangle {
+        x: (mirror ? 2px : Math.round((win_w - 11px) / 1px) * 1px) + 1px;
+        y: Math.round((win_h - 41px) / 2 / 1px) * 1px + 1px;
+        width: 7px;
+        height: 39px;
+        border-radius: 3.5px;
+        background: #000000;
+        opacity: pill_opacity;
+        border-width: 1px;
+        border-color: #6E7684;
+    }
+
+    // ── expanded bottom pair (240x82): status pill moved closer to the bottom
+    // mic capsule (gap = 3px, y: 13px, height: 34px, mic top at 50px).
+    if expanded && !vertical: Rectangle {
+        x: (win_w - 240px) / 2 + slide_px * 1px;
+        // Two-piece expanded pair in every phase: status pill here (top
+        // slot), mini island below at the dock edge — mic icon when idle,
+        // square stop while recording/transcribing (alpha.89).
+        y: (13 + rise_px) * 1px;
+        width: 240px;
+        height: 34px;
+        opacity: upper_op;
+
+        UpperPill {
+            x: (240 - upper_w) * 1px / 2;
+            y: 0px;
+            phase: phase;
+            live_text: live_text;
+            alert_text: alert_text;
+            levels: levels;
+            dot_field: dot_field;
+            dot_cols: dot_cols;
+            dot_rows: dot_rows;
+            stop_recording => { root.stop_recording(); }
+            loading_tick: loading_tick;
+            upper_w: upper_w;
+            pill_opacity: pill_opacity;
+        }
+    }
+    if expanded && !vertical: Rectangle {
+        // Morphs from 36x8 mini bar into 43x32 oval (slim mic pill, radius 16px).
+        // Separate mini island: mic icon when idle, square stop button
+        // (turn transcription off) while recording/transcribing.
+        // island always visible: mic icon idle, square stop while recording
+        x: Math.round((win_w / 1px - (36 + 7 * mic_grow)) / 2) * 1px;
+        y: win_h - Math.round(8 + 24 * mic_grow) * 1px;
+        width: Math.round(36 + 7 * mic_grow) * 1px;
+        height: Math.round(8 + 24 * mic_grow) * 1px;
+        border-radius: Math.round((8 + 24 * mic_grow) / 2) * 1px;
+        // Active (phase 1) is now PITCH BLACK — the red moves to the mic
+        // icon instead of the pill body. Idle is black too; the icon colour
+        // is the active cue.
+        background: phase == 1 ? #000000 : phase == 4 ? #3A1414 : #000000;
+        opacity: pill_opacity;
+        // Borderless when expanded (per request): the mini-only outline
+        // would ring the capsule next to the status pill.
+        border-width: 0px;
+        border-color: transparent;
+        animate background { duration: 120ms; }
+
+        Image {
+            // Slim mic icon: 22px
+            width: Math.round(22 * mic_grow) * 1px;
+            height: Math.round(22 * mic_grow) * 1px;
+            x: Math.round(((36 + 7 * mic_grow) - 22 * mic_grow) / 2) * 1px;
+            y: Math.round(((8 + 24 * mic_grow) - 22 * mic_grow) / 2) * 1px;
+            visible: !(phase == 1 || phase == 2);
+            // Active (phase 1): red mic on the black pill. No-model (4)
+            // keeps the crossed-out mic; idle keeps the plain white mic.
+            source: phase == 1 ? @image-url("../../assets/mic_inactive_red.svg")
+                 : phase == 4 ? @image-url("../../assets/mic_inactive.svg")
+                 : @image-url("../../assets/mic_active.svg");
+            image-fit: contain;
+        }
+
+        // Square stop in the mic icon's slot while recording/transcribing:
+        // tap turns transcription off (island tap; see clicked handler).
+        if phase == 1 || phase == 2: Rectangle {
+            x: Math.round(((36 + 7 * mic_grow) - 12) / 2) * 1px;
+            y: Math.round(((8 + 24 * mic_grow) - 12) / 2) * 1px;
+            width: 12px;
+            height: 12px;
+            border-radius: 2px;
+            background: #FFFFFF;
+        }
+
+        mic_touch := TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    mic_pressed();
+                    drag_start();
+                }
+                if e.kind == PointerEventKind.up {
+                    if e.button == PointerEventButton.left {
+                        drag_end();
+                    } else if e.button == PointerEventButton.right {
+                        right_clicked();
+                    }
+                }
+            }
+            moved => { drag_moved(); }
+            clicked => { if (phase == 1 || phase == 2) { stop_recording(); } else { mic_clicked(); } }
+            mouse-cursor: pointer;
+        }
+    }
+
+    // ── expanded side pair: mic capsule (32px wide, 47px high, 22px mic icon).
+    if expanded && vertical && !mirror && upper_op > 0.01: UpperPill {
+        x: win_w - (38 + upper_w) * 1px;
+        y: (14 + rise_px) * 1px;
+        phase: phase;
+        live_text: live_text;
+        alert_text: alert_text;
+        levels: levels;
+        dot_field: dot_field;
+        dot_cols: dot_cols;
+        dot_rows: dot_rows;
+        stop_recording => { root.stop_recording(); }
+        loading_tick: loading_tick;
+        upper_w: upper_w;
+        pill_opacity: pill_opacity * upper_op;
+    }
+    if expanded && vertical && !mirror: Rectangle {
+        // Morphs from the 9x41 mini bar into the slender 32x47 vertical capsule.
+        // Mini island: mic icon idle, square stop while recording.
+        // island always visible: mic icon idle, square stop while recording
+        x: win_w - Math.round(9 + 23 * mic_grow) * 1px - 2px;
+        y: Math.round((win_h / 1px - (41 + 6 * mic_grow)) / 2) * 1px;
+        width: Math.round(9 + 23 * mic_grow) * 1px;
+        height: Math.round(41 + 6 * mic_grow) * 1px;
+        border-radius: Math.round((9 + 23 * mic_grow) / 2) * 1px;
+        // Active (phase 1) is now PITCH BLACK — the red moves to the mic
+        // icon instead of the pill body. Idle is black too; the icon colour
+        // is the active cue.
+        background: phase == 1 ? #000000 : phase == 4 ? #3A1414 : #000000;
+        opacity: pill_opacity;
+        border-width: 0px;
+        border-color: transparent;
+        animate background { duration: 120ms; }
+
+        Image {
+            // Slim mic icon: 22px
+            width: Math.round(22 * mic_grow) * 1px;
+            height: Math.round(22 * mic_grow) * 1px;
+            x: Math.round(((9 + 23 * mic_grow) - 22 * mic_grow) / 2) * 1px;
+            y: Math.round(((41 + 6 * mic_grow) - 22 * mic_grow) / 2) * 1px;
+            visible: !(phase == 1 || phase == 2);
+            // Active (phase 1): red mic on the black pill. No-model (4)
+            // keeps the crossed-out mic; idle keeps the plain white mic.
+            source: phase == 1 ? @image-url("../../assets/mic_inactive_red.svg")
+                 : phase == 4 ? @image-url("../../assets/mic_inactive.svg")
+                 : @image-url("../../assets/mic_active.svg");
+            image-fit: contain;
+        }
+
+        if phase == 1 || phase == 2: Rectangle {
+            x: Math.round(((9 + 23 * mic_grow) - 12) / 2) * 1px;
+            y: Math.round(((41 + 6 * mic_grow) - 12) / 2) * 1px;
+            width: 12px;
+            height: 12px;
+            border-radius: 2px;
+            background: #FFFFFF;
+        }
+
+        mic_touch_v := TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    mic_pressed();
+                    drag_start();
+                }
+                if e.kind == PointerEventKind.up {
+                    if e.button == PointerEventButton.left {
+                        drag_end();
+                    } else if e.button == PointerEventButton.right {
+                        right_clicked();
+                    }
+                }
+            }
+            moved => { drag_moved(); }
+            clicked => { if (phase == 1 || phase == 2) { stop_recording(); } else { mic_clicked(); } }
+            mouse-cursor: pointer;
+        }
+    }
+    if expanded && vertical && mirror: Rectangle {
+        // Mirrored morph: left (screen-edge) side pinned, slender 32x47 vertical capsule.
+        // Mini island: mic icon idle, square stop while recording.
+        // island always visible: mic icon idle, square stop while recording
+        x: 2px;
+        y: Math.round((win_h / 1px - (41 + 6 * mic_grow)) / 2) * 1px;
+        width: Math.round(9 + 23 * mic_grow) * 1px;
+        height: Math.round(41 + 6 * mic_grow) * 1px;
+        border-radius: Math.round((9 + 23 * mic_grow) / 2) * 1px;
+        // Active (phase 1) is now PITCH BLACK — the red moves to the mic
+        // icon instead of the pill body. Idle is black too; the icon colour
+        // is the active cue.
+        background: phase == 1 ? #000000 : phase == 4 ? #3A1414 : #000000;
+        opacity: pill_opacity;
+        border-width: 0px;
+        border-color: transparent;
+        animate background { duration: 120ms; }
+
+        Image {
+            // Slim mic icon: 22px
+            width: Math.round(22 * mic_grow) * 1px;
+            height: Math.round(22 * mic_grow) * 1px;
+            x: Math.round(((9 + 23 * mic_grow) - 22 * mic_grow) / 2) * 1px;
+            y: Math.round(((41 + 6 * mic_grow) - 22 * mic_grow) / 2) * 1px;
+            visible: !(phase == 1 || phase == 2);
+            // Active (phase 1): red mic on the black pill. No-model (4)
+            // keeps the crossed-out mic; idle keeps the plain white mic.
+            source: phase == 1 ? @image-url("../../assets/mic_inactive_red.svg")
+                 : phase == 4 ? @image-url("../../assets/mic_inactive.svg")
+                 : @image-url("../../assets/mic_active.svg");
+            image-fit: contain;
+        }
+
+        if phase == 1 || phase == 2: Rectangle {
+            x: Math.round(((9 + 23 * mic_grow) - 12) / 2) * 1px;
+            y: Math.round(((41 + 6 * mic_grow) - 12) / 2) * 1px;
+            width: 12px;
+            height: 12px;
+            border-radius: 2px;
+            background: #FFFFFF;
+        }
+
+        mic_touch_v_m := TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    mic_pressed();
+                    drag_start();
+                }
+                if e.kind == PointerEventKind.up {
+                    if e.button == PointerEventButton.left {
+                        drag_end();
+                    } else if e.button == PointerEventButton.right {
+                        right_clicked();
+                    }
+                }
+            }
+            moved => { drag_moved(); }
+            clicked => { if (phase == 1 || phase == 2) { stop_recording(); } else { mic_clicked(); } }
+            mouse-cursor: pointer;
+        }
+    }
+    if expanded && vertical && mirror && upper_op > 0.01: UpperPill {
+        x: 38px;
+        y: (14 + rise_px) * 1px;
+        phase: phase;
+        live_text: live_text;
+        alert_text: alert_text;
+        levels: levels;
+        dot_field: dot_field;
+        dot_cols: dot_cols;
+        dot_rows: dot_rows;
+        stop_recording => { root.stop_recording(); }
+        loading_tick: loading_tick;
+        upper_w: upper_w;
+        pill_opacity: pill_opacity * upper_op;
+    }
+}
+
+// ── Menus: black native-style popups. Rows: Settings / Show Widget /
+// Hide Widget / Show the intro tour / Quit App. One shared window serves tray
+// right-click AND pill clicks (left-tap and right-click all open this same
+// menu). No separate "Hide" row: Show/Hide covers both directions.
+export component TrayMenu inherits Window {
+    title: "";
+    width: 220px;
+    height: 180px;
+    background: transparent;
+    no-frame: true;
+
+    callback row_clicked(int);
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 10px;
+        background: #111418;
+        border-width: 0px;
+        border-color: transparent;
+    }
+
+    VerticalLayout {
+        x: 6px;
+        y: 6px;
+        width: 208px;
+        height: 168px;
+        spacing: 0px;
+
+        // Row 0: Dashboard
+        Rectangle {
+            height: 36px;
+            border-radius: 6px;
+            background: t0.has-hover ? #21262D : transparent;
+            t0 := TouchArea {
+                clicked => { row_clicked(0); }
+                mouse-cursor: pointer;
+            }
+            Text {
+                x: 10px;
+                height: 36px;
+                text: "Settings";
+                color: #F0F6FC;
+                font-size: 15px;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+        }
+
+        // Row 1: Show Widget
+        Rectangle {
+            height: 36px;
+            border-radius: 6px;
+            background: t1.has-hover ? #21262D : transparent;
+            t1 := TouchArea {
+                clicked => { row_clicked(1); }
+                mouse-cursor: pointer;
+            }
+            Text {
+                x: 10px;
+                height: 36px;
+                text: "Show Widget";
+                color: #F0F6FC;
+                font-size: 15px;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+        }
+
+        // Row 2: Hide Widget
+        Rectangle {
+            height: 36px;
+            border-radius: 6px;
+            background: t2.has-hover ? #21262D : transparent;
+            t2 := TouchArea {
+                clicked => { row_clicked(2); }
+                mouse-cursor: pointer;
+            }
+            Text {
+                x: 10px;
+                height: 36px;
+                text: "Hide Widget";
+                color: #F0F6FC;
+                font-size: 15px;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+        }
+
+        // Row: Show the intro tour again (the onboarding is always re-runnable)
+        Rectangle {
+            height: 36px;
+            border-radius: 6px;
+            background: t5.has-hover ? #21262D : transparent;
+            t5 := TouchArea {
+                clicked => { row_clicked(5); }
+                mouse-cursor: pointer;
+            }
+            Text {
+                x: 10px;
+                height: 36px;
+                text: "Show the intro tour";
+                color: #F0F6FC;
+                font-size: 15px;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+        }
+
+        // Separator
+        Rectangle {
+            height: 6px;
+            Rectangle {
+                x: 6px;
+                y: 2.5px;
+                width: 196px;
+                height: 1px;
+                background: #30363D;
+            }
+        }
+
+        // Row 3: Quit App
+        Rectangle {
+            height: 36px;
+            border-radius: 6px;
+            background: t3.has-hover ? #21262D : transparent;
+            t3 := TouchArea {
+                clicked => { row_clicked(4); }
+                mouse-cursor: pointer;
+            }
+            Text {
+                x: 10px;
+                height: 36px;
+                text: "Quit App";
+                color: #F0F6FC;
+                font-size: 15px;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

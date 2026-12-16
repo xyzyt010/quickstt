@@ -1,0 +1,176 @@
+// AgentChat — larger interactive chat window for agentic/assistant turns.
+// Shows "You said" + the agent's (filtered) reply, a thinking state, a
+// speaker mute toggle (line-through speaker while muted), a big-enough
+// top-right close button, a reply box for follow-ups and a Cancel
+// button for the in-flight query. Rust feeds `messages` from
+// AppState.assistant_chat and drives show/hide + pill-follow parking.
+
+import { FastScroller, IconSym } from "common.slint";
+import { Button, LineEdit } from "std-widgets.slint";
+
+export struct ChatMsg {
+    kind: int, // 0 = user, 1 = agent, 2 = system
+    text: string,
+}
+
+export component AgentChat inherits Window {
+    title: "";
+    icon: @image-url("../../assets/app_icon.svg");
+    width: 560px;
+    height: 430px;
+    background: transparent;
+    no-frame: true;
+
+    in property <[ChatMsg]> messages: [];
+    in property <bool> busy: false;
+    in property <bool> muted: false;
+    in property <int> thinking-tick: 0;
+    in-out property <string> reply-text: "";
+
+    callback send-reply(string);
+    callback cancel-query();
+    callback toggle-mute();
+    callback close-chat();
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 12px;
+        background: #0A0A0A;
+        border-width: 1px;
+        border-color: #262626;
+    }
+
+    // Header: title · speaker toggle · close
+    Text {
+        x: 16px;
+        y: 0px;
+        width: 300px;
+        height: 44px;
+        text: "Agent";
+        color: #FFFFFF;
+        font-size: 16px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        x: parent.width - 88px;
+        y: 6px;
+        width: 36px;
+        height: 32px;
+        border-radius: 8px;
+        background: spk-touch.has-hover ? #262626 : transparent;
+        animate background { duration: 120ms; easing: ease-out; }
+        IconSym {
+            glyph: "\u{E050}";
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            size: 20px;
+            tint: #E8E8E8;
+            opacity: root.muted ? 0.0 : 1.0;
+            animate opacity { duration: 130ms; easing: ease-out; }
+        }
+        IconSym {
+            glyph: "\u{E04F}";
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            size: 20px;
+            tint: #FF7A6B;
+            opacity: root.muted ? 1.0 : 0.0;
+            animate opacity { duration: 130ms; easing: ease-out; }
+        }
+        spk-touch := TouchArea {
+            clicked => { root.toggle-mute(); }
+            mouse-cursor: pointer;
+        }
+    }
+    Rectangle {
+        x: parent.width - 44px;
+        y: 6px;
+        width: 32px;
+        height: 32px;
+        border-radius: 8px;
+        background: close-touch.has-hover ? #3A1A1A : transparent;
+        animate background { duration: 120ms; easing: ease-out; }
+        IconSym {
+            glyph: "\u{E5CD}";
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            size: 19px;
+            tint: close-touch.has-hover ? #FFFFFF : #B9B9B9;
+        }
+        close-touch := TouchArea {
+            clicked => { root.close-chat(); }
+            mouse-cursor: pointer;
+        }
+    }
+
+    // Messages (transcript, auto-following via FastScroller content)
+    FastScroller {
+        x: 16px;
+        y: 54px;
+        width: parent.width - 32px;
+        height: parent.height - 122px;
+        // Follow the newest message: each new entry changes the value so
+        // FastScroller animates to the (clamped) bottom; the oversized
+        // multiplier keeps it clamped at bottom for wrapped replies too.
+        scroll-to-y: -(root.messages.length * 1000px) - (root.busy ? 100000px : 0px);
+        VerticalLayout {
+            alignment: start;
+            width: parent.width;
+            spacing: 12px;
+            for m in root.messages : VerticalLayout {
+                spacing: 2px;
+                if m.kind != 2 : Text {
+                    text: m.kind == 0 ? "You" : "Agent";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: m.kind == 0 ? #8EC5FF : #4ADE80;
+                }
+                Text {
+                    text: m.text;
+                    font-size: 15px;
+                    color: m.kind == 2 ? #9A9A9A : #EDEDED;
+                    wrap: word-wrap;
+                }
+            }
+            if root.busy : HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Agent is working";
+                    font-size: 13px;
+                    color: #9A9A9A;
+                    vertical-alignment: center;
+                }
+                Rectangle { width: 6px; height: 6px; border-radius: 3px; background: (mod(root.thinking-tick, 3) == 0) ? #FFFFFF : #555555; }
+                Rectangle { width: 6px; height: 6px; border-radius: 3px; background: (mod(root.thinking-tick, 3) == 1) ? #FFFFFF : #555555; }
+                Rectangle { width: 6px; height: 6px; border-radius: 3px; background: (mod(root.thinking-tick, 3) == 2) ? #FFFFFF : #555555; }
+            }
+        }
+    }
+
+    // Reply row: type a follow-up, Send it, or Cancel the running query.
+    HorizontalLayout {
+        x: 16px;
+        y: parent.height - 56px;
+        width: parent.width - 32px;
+        height: 40px;
+        spacing: 8px;
+        LineEdit {
+            height: 40px;
+            text <=> root.reply-text;
+            placeholder-text: "Reply to the agent…";
+            accepted(t) => { root.send-reply(t); }
+        }
+        Button {
+            text: "Send";
+            clicked => { root.send-reply(root.reply-text); }
+        }
+        if root.busy : Button {
+            text: "Cancel";
+            clicked => { root.cancel-query(); }
+        }
+    }
+}

@@ -1,0 +1,295 @@
+// Shared building blocks used by every screen.
+
+// Material Symbols glyph rendered as text — the font is registered at app
+// startup from the vendored MaterialSymbolsOutlined.ttf (see main.rs), so
+// the PUA codepoint characters below resolve to the icon, not a box.
+// Drawn icons would be pixel-identical everywhere, but maintaining ~40
+// hand-drawn glyphs per OS is what made the UI look dated; Google's icon
+// font is the consistent baseline the user asked for.
+export component IconSym inherits Rectangle {
+    in property <string> glyph;
+    in property <color> tint: #9A9A9A;
+    in property <length> size: 22px;
+    in property <int> weight: 400;
+
+    width: root.size;
+    height: root.size;
+    clip: false;
+
+    Text {
+        text: root.glyph;
+        // The literal codepoint characters are stored in the string, so no
+        // escape handling is required here.
+        font-family: "Material Symbols Outlined";
+        font-size: root.size;
+        font-weight: root.weight;
+        color: root.tint;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// FastScroller — Flickable with a real scrollbar, for every scrollable
+// surface (settings page, history transcripts, dropdown lists, text board).
+//
+// Why not the std-widgets ScrollView / a bare Flickable: the built-in
+// scrollbar is a thin hover-only decoration with no hit area. Here:
+//  * bar   — always visible: 3px track, thumb sized by the visible
+//    fraction (min 24px so it stays grabbable on huge pages), widening and
+//    brightening on hover/drag (auto-compressing), draggable 1:1 with
+//    track-click jump-and-drag, and wheel-scrolling over the strip;
+//  * wheel — native Flickable wheel scrolling (Slint intercepts wheel
+//    events inside a Flickable before any child, so an app-side wheel
+//    multiplier is not possible in Slint 1.17).
+// `scroll-to-y` is a one-way input for programmatic positions (tab switch
+// resets to 0) applied without ever binding Flickable.viewport-y, which
+// Flickable itself rebinds during native flicks.
+export component FastScroller inherits Rectangle {
+    in property <length> scroll-to-y: 0px;
+    out property <length> scroll-y: flick.viewport-y;
+
+    property <length> max-scroll: max(flick.viewport-height - flick.height, 0px);
+    property <length> thumb-h: max-scroll <= 0px ? flick.height : max(24px, flick.height * (flick.height / flick.viewport-height));
+    property <length> thumb-travel: max(flick.height - thumb-h, 0px);
+    property <float> frac: max-scroll <= 0px ? 0.0 : clamp(-flick.viewport-y / max-scroll, 0.0, 1.0);
+    property <bool> bar-hot: bar-touch.has-hover || bar-touch.pressed;
+    property <length> bar-grab: 0px;
+
+    function clamp-y(y: length) -> length {
+        return max(-root.max-scroll, min(0px, y));
+    }
+
+    function scroll-to-thumb-top(top: length) {
+        if (root.max-scroll <= 0px || root.thumb-travel <= 0px) {
+            return;
+        }
+        let t = max(0px, min(root.thumb-travel, top));
+        flick.viewport-y = -(t / root.thumb-travel) * root.max-scroll;
+    }
+
+    // Programmatic position (DASHSCROLL hook / tab switch): apply clamped.
+    changed scroll-to-y => {
+        flick.viewport-y = root.clamp-y(self.scroll-to-y);
+    }
+
+    flick := Flickable {
+        width: 100%;
+        height: 100%;
+        // MUST be false. A Flickable with `interactive: true` intercepts
+        // pointer events before any child (Slint 1.17 builtins docs, "Pointer
+        // Event Interaction"), so a LineEdit/TextEdit inside it never gets
+        // the click, never takes keyboard focus and cannot be typed into —
+        // TouchArea-based widgets still work, which is why only text fields
+        // broke. Slint's own ScrollView hardcodes `interactive: false` for
+        // exactly this reason. Wheel scrolling still works with it false
+        // ("regardless of the interactive property"), and the scrollbar
+        // below stays draggable.
+        interactive: false;
+        // Smooth inertial scrolling: every viewport-y change (native
+        // wheel notch, strip wheel, programmatic scroll-to-y) tweens
+        // over 170ms instead of teleporting in discrete steps — the
+        // rigid staircase feel. Disabled while the scrollbar thumb is
+        // being dragged so the content tracks the pointer 1:1.
+        animate viewport-y { duration: bar-touch.pressed ? 0ms : 170ms; easing: ease-out; }
+        @children
+    }
+
+    // Real scrollbar: drawn ONLY when the content actually scrolls
+    // (hidden entirely for fully-visible content). Thin and discreet at
+    // rest; widens and brightens on hover/drag.
+    Rectangle {
+        x: parent.width - 10px;
+        width: 10px;
+        height: 100%;
+        background: transparent;
+        visible: root.max-scroll > 0px;
+
+        Rectangle {
+            x: (parent.width - 2px) / 2;
+            width: 2px;
+            height: 100%;
+            border-radius: 1px;
+            background: root.bar-hot ? #3C3C43 : #232328;
+            animate background { duration: 110ms; }
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: root.thumb-travel * root.frac;
+            width: root.bar-hot ? 6px : 3px;
+            height: root.thumb-h;
+            border-radius: 3px;
+            background: root.bar-hot ? #E8E8EA : #7A7A82;
+            opacity: root.bar-hot ? 1.0 : 0.7;
+            animate width, background, opacity { duration: 110ms; easing: ease-out; }
+        }
+        bar-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: root.max-scroll > 0px;
+            mouse-cursor: pointer;
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.left
+                    && event.kind == PointerEventKind.down) {
+                    let py = self.pressed-y;
+                    let ty = root.thumb-travel * root.frac;
+                    if (py >= ty && py <= ty + root.thumb-h) {
+                        root.bar-grab = py - ty;
+                    } else {
+                        root.bar-grab = root.thumb-h / 2;
+                        root.scroll-to-thumb-top(py - root.bar-grab);
+                    }
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.scroll-to-thumb-top(self.mouse-y - root.bar-grab);
+                }
+            }
+            scroll-event(event) => {
+                if (event.delta-y == 0) {
+                    return reject;
+                }
+                flick.viewport-y = root.clamp-y(flick.viewport-y + event.delta-y * 2.5);
+                return accept;
+            }
+        }
+    }
+}
+
+// Dropdown with a rotating chevron: collapsed = chevron points down,
+// expanded = chevron points up, 160ms smooth rotation between states.
+// Inline expansion (no OS popup) so it never clips inside ScrollViews.
+export component ChevronDropdown inherits Rectangle {
+    in property <[string]> model: [];
+    in-out property <int> current-index: 0;
+    in property <bool> enabled: true;
+    in-out property <bool> expanded: false;
+    callback selected(string);
+
+    // Long catalogs (e.g. 27 Pocket TTS voices) scroll inside the dropdown
+    // instead of growing the card by a thousand pixels.
+    property <int> max-rows: 8;
+    property <int> shown-rows: root.model.length <= root.max-rows ? root.model.length : root.max-rows;
+    property <length> list-height: (root.model.length <= root.max-rows ? root.model.length : root.max-rows) * 38px;
+    height: root.expanded && root.enabled ? (42px + root.list-height + 6px) : 40px;
+    animate height { duration: 160ms; easing: ease-out; }
+    border-radius: 8px;
+    background: #141414;
+    border-width: 1px;
+    border-color: root.expanded ? #404040 : #262626;
+    animate border-color { duration: 160ms; easing: ease-out; }
+    opacity: root.enabled ? 1.0 : 0.45;
+    clip: true;
+
+    // Header row (always visible)
+    Rectangle {
+        x: 0px; y: 0px;
+        width: parent.width;
+        height: 40px;
+        background: transparent;
+        Text {
+            x: 12px;
+            width: parent.width - 48px;
+            height: parent.height;
+            text: root.model.length > 0 ? root.model[clamp(root.current-index, 0, root.model.length - 1)] : "";
+            font-size: 14.5px;
+            color: #FFFFFF;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        IconSym {
+            glyph: "\u{E313}";
+            size: 22px;
+            tint: #B9B9B9;
+            x: parent.width - self.width - 10px;
+            y: (parent.height - self.height) / 2;
+            transform-rotation: root.expanded ? 180deg : 0deg;
+            animate transform-rotation { duration: 160ms; easing: ease-out; }
+        }
+        header_touch := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.expanded = !root.expanded; }
+            mouse-cursor: pointer;
+        }
+    }
+
+    // Options list (only when expanded). FastScroller so long lists scroll
+    // fast with a real scrollbar (content height is automatic now).
+    if root.expanded : FastScroller {
+        x: 4px;
+        y: 44px;
+        width: parent.width - 8px;
+        height: root.list-height;
+        VerticalLayout {
+        spacing: 2px;
+        for opt[i] in root.model : Rectangle {
+            height: 36px;
+            border-radius: 6px;
+            background: i == root.current-index ? #262626 : (opt_touch.has-hover ? #1A1A1A : transparent);
+            animate background { duration: 110ms; easing: ease-out; }
+            Text {
+                x: 8px;
+                width: parent.width - 16px;
+                height: parent.height;
+                text: opt;
+                font-size: 14.5px;
+                font-weight: i == root.current-index ? 700 : 400;
+                color: i == root.current-index ? #FFFFFF : #D8D8D8;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            opt_touch := TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.current-index = i;
+                    root.expanded = false;
+                    root.selected(opt);
+                }
+                mouse-cursor: pointer;
+            }
+        }
+        }
+    }
+}
+
+// One-tap segmented toggle: leading icon + label, hairline plate, filled
+// when armed. Replaces std-widgets CheckBox in the history toolbar (the
+// stock checkbox was visually from 2012).
+export component ToggleRow inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label: "";
+    in property <bool> on: false;
+    callback toggled(bool);
+
+    height: 40px;
+    border-radius: 8px;
+    background: root.on ? #1A1A1A : (hit.has-hover ? #131313 : transparent);
+    border-width: 1px;
+    border-color: root.on ? #FFFFFF : (hit.has-hover ? #2A2A2A : transparent);
+    animate background { duration: 130ms; easing: ease-out; }
+    animate border-color { duration: 130ms; easing: ease-out; }
+
+    IconSym {
+        glyph: root.glyph;
+        size: 18px;
+        tint: root.on ? #FFFFFF : #8E8E8E;
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+    }
+    Text {
+        text: root.label;
+        x: 36px;
+        width: parent.width - 46px;
+        height: parent.height;
+        font-size: 14px;
+        font-weight: root.on ? 600 : 500;
+        color: root.on ? #FFFFFF : #B9B9B9;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    hit := TouchArea {
+        clicked => { root.toggled(!root.on); }
+        mouse-cursor: pointer;
+    }
+}

@@ -1,0 +1,445 @@
+// PillMenu — dark left-click menu (Hide / Settings / Microphone / Model /
+// History / Paste), plus MenuFlyout for the Microphone + Model submenus.
+// Dark theme: #1B1D22 card, hover #262932, selected #233246 + check.
+// Rust drives submenu data/selection/placement and all actions; hover
+// highlight animates per-row.
+
+export component PillMenu inherits Window {
+    title: "";
+    width: 248px;
+    height: 264px;
+    background: transparent;
+    no-frame: true;
+
+    in-out property <float> menu_op: 1.0;
+    animate menu_op { duration: 130ms; easing: ease-out; }
+
+    callback hide_row();
+    callback settings_row();
+    callback mic_row();
+    callback model_row();
+    /// Pure-hover open (no pin): the TouchArea `entered` signal. This is
+    /// the reliable hover path on Linux, where the physical band hit-test
+    /// can miss by a scale/sample.
+    callback mic_hovered();
+    callback model_hovered();
+    callback history_row();
+    callback paste_row();
+    /// Escape anywhere inside the menu closes it (same dismissal path as
+    /// tapping outside, which Windows handles in its poll and Linux lacks).
+    callback close_menu();
+
+    focus_guard := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        // Menu opens under the cursor via a pointer press; pulling keyboard
+        // focus grabs Esc from wherever it was (the whole point of a menu).
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close_menu();
+                return accept;
+            }
+            reject;
+        }
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: #01000000;
+        }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 248px;
+        height: 264px;
+        border-radius: 14px;
+        background: #1B1B1C;
+        opacity: menu_op;
+        border-width: 0px;
+        border-color: transparent;
+
+        VerticalLayout {
+            x: 6px;
+            y: 6px;
+            width: 236px;
+            height: 252px;
+            spacing: 0px;
+
+            Rectangle {
+                height: 40px;
+                border-radius: 8px;
+                background: h_hide.has-hover ? #2A2A2C : transparent;
+                animate background { duration: 100ms; }
+                h_hide := TouchArea {
+                    clicked => { hide_row(); }
+                    mouse-cursor: pointer;
+                }
+                Text {
+                    x: 10px;
+                    height: 40px;
+                    text: "Hide";
+                    color: #FFFFFF;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 40px;
+                border-radius: 8px;
+                background: h_set.has-hover ? #2A2A2C : transparent;
+                animate background { duration: 100ms; }
+                h_set := TouchArea {
+                    clicked => { settings_row(); }
+                    mouse-cursor: pointer;
+                }
+                Text {
+                    x: 10px;
+                    height: 40px;
+                    text: "Settings";
+                    color: #FFFFFF;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 9px;
+                Rectangle { x: 10px; y: 4px; width: 216px; height: 1px; background: #2A2A2C; }
+            }
+            Rectangle {
+                height: 40px;
+                border-radius: 8px;
+                background: h_mic.has-hover ? #2A2A2C : transparent;
+                animate background { duration: 100ms; }
+                h_mic := TouchArea {
+                    clicked => { mic_row(); }
+                    changed has-hover => {
+                        if (self.has-hover) { mic_hovered(); }
+                    }
+                    mouse-cursor: pointer;
+                }
+                Text {
+                    x: 10px;
+                    height: 40px;
+                    text: "Microphone";
+                    color: #FFFFFF;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    x: 204px;
+                    width: 22px;
+                    height: 40px;
+                    text: "›";
+                    color: #A0A0A0;
+                    font-size: 18px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 40px;
+                border-radius: 8px;
+                background: h_mod.has-hover ? #2A2A2C : transparent;
+                animate background { duration: 100ms; }
+                h_mod := TouchArea {
+                    clicked => { model_row(); }
+                    changed has-hover => {
+                        if (self.has-hover) { model_hovered(); }
+                    }
+                    mouse-cursor: pointer;
+                }
+                Text {
+                    x: 10px;
+                    height: 40px;
+                    text: "Model";
+                    color: #FFFFFF;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    x: 204px;
+                    width: 22px;
+                    height: 40px;
+                    text: "›";
+                    color: #A0A0A0;
+                    font-size: 18px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 9px;
+                Rectangle { x: 10px; y: 4px; width: 216px; height: 1px; background: #2A2A2C; }
+            }
+            Rectangle {
+                height: 40px;
+                border-radius: 8px;
+                background: h_hist.has-hover ? #2A2A2C : transparent;
+                animate background { duration: 100ms; }
+                h_hist := TouchArea {
+                    clicked => { history_row(); }
+                    mouse-cursor: pointer;
+                }
+                Text {
+                    x: 10px;
+                    height: 40px;
+                    text: "Transcript history";
+                    color: #FFFFFF;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 40px;
+                border-radius: 8px;
+                background: h_paste.has-hover ? #2A2A2C : transparent;
+                animate background { duration: 100ms; }
+                h_paste := TouchArea {
+                    clicked => { paste_row(); }
+                    mouse-cursor: pointer;
+                }
+                Text {
+                    x: 10px;
+                    height: 40px;
+                    text: "Paste last transcript";
+                    color: #FFFFFF;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+    }
+}
+
+// MenuFlyout — submenu panel shared by Microphone + Model. Rust sets the
+// header, items, selection, size and screen position on every open.
+//
+// Long lists (30 microphones, 40 models) never grow past ~1.3x the
+// right-click menu height: the panel is capped at `visible_count` rows and
+// the rest scrolls. The scrollbar is a real one: its thumb is derived
+// directly from the Flickable's content offset (no polling, no lag), it
+// can be dragged, the track jumps to the clicked position, and the wheel
+// works anywhere over the strip. Rust bumps `reveal_seq` on every open so
+// the active microphone/model is already in view.
+export component MenuFlyout inherits Window {
+    title: "";
+    width: 264px;
+    height: 300px;
+    background: transparent;
+    no-frame: true;
+
+    in-out property <float> fly_op: 1.0;
+    animate fly_op { duration: 130ms; easing: ease-out; }
+    in property <string> head_text: "";
+    in property <[string]> items: [];
+    in property <int> item_count: 0;
+    in property <int> selected_idx: -1;
+    /// Rows that fit before scrolling (Rust caps this at 9 = ~1.3x menu).
+    in property <int> visible_count: 9;
+    /// Scroll-to-selection request. Rust stores the active row and bumps
+    /// `reveal_seq` on every open (a counter, so re-opening the same
+    /// selection still re-applies the position).
+    in property <int> reveal_row: -1;
+    in property <int> reveal_seq: 0;
+    /// True while the scrollbar thumb is held; Rust must not dismiss the
+    /// flyout when a drag overshoots the panel edge.
+    out property <bool> bar_dragging: bar_touch.pressed;
+
+    callback item_clicked(int);
+
+    property <int> vc: visible_count <= 0 ? 1 : visible_count;
+    property <length> row_h: 32px;
+    property <length> track_h: vc * row_h;
+    property <length> content_h: max(item_count * row_h, track_h);
+    property <length> max_scroll: max(content_h - track_h, 0px);
+    // Page/track ratio, like a native scrollbar. 28px keeps the thumb
+    // grabbable even when a 40-row list is compressed into 9 rows.
+    property <length> thumb_h: max_scroll <= 0px ? track_h : max(28px, track_h * (track_h / content_h));
+    property <length> thumb_travel: max(track_h - thumb_h, 0px);
+    // Exact position from the Flickable itself: viewport-y is 0 at the top
+    // and negative while scrolled down (Slint 1.17 semantics).
+    property <float> scroll_frac: max_scroll <= 0px ? 0.0 : clamp(-flick.viewport-y / max_scroll, 0.0, 1.0);
+    property <length> thumb_y: thumb_travel * scroll_frac;
+    property <bool> bar_hot: bar_touch.has-hover || bar_touch.pressed;
+    property <length> bar_grab: 0px;
+
+    /// Map a desired thumb top (0..thumb_travel) to the Flickable offset.
+    function scroll_to_thumb_top(top: length) {
+        if (max_scroll <= 0px || thumb_travel <= 0px) {
+            return;
+        }
+        let t = max(0px, min(thumb_travel, top));
+        flick.viewport-y = -(t / thumb_travel) * max_scroll;
+    }
+
+    /// Centre the selected row in the capped viewport when possible, and
+    /// clamp to the ends otherwise (so the last row is fully visible).
+    function reveal_selected() {
+        if (reveal_row < 0 || max_scroll <= 0px) {
+            flick.viewport-y = 0px;
+            return;
+        }
+        let target = reveal_row * row_h + row_h / 2 - track_h / 2;
+        let clamped = max(0px, min(max_scroll, target));
+        flick.viewport-y = -clamped;
+    }
+
+    changed reveal_seq => {
+        self.reveal_selected();
+    }
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #01000000;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 264px;
+        height: 44px + root.track_h;
+        border-radius: 12px;
+        background: #1B1B1C;
+        opacity: fly_op;
+        border-width: 0px;
+        border-color: transparent;
+
+        Text {
+            x: 12px;
+            y: 0px;
+            width: 240px;
+            height: 32px;
+            text: head_text;
+            color: #A0A0A0;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle { x: 12px; y: 31px; width: 240px; height: 1px; background: #2A2A2C; }
+
+        // Scrollable rows (wheel + drag); the panel itself stays capped.
+        flick := Flickable {
+            x: 6px;
+            y: 38px;
+            width: 248px;
+            height: root.track_h;
+            viewport-height: root.content_h;
+            interactive: item_count > vc;
+
+            VerticalLayout {
+                spacing: 0px;
+                for i in item_count: Rectangle {
+                    height: 32px;
+                    border-radius: 7px;
+                    background: fi.has-hover ? #3A3A3E : (i == selected_idx ? #454545 : transparent);
+                    animate background { duration: 100ms; }
+                    fi := TouchArea {
+                        clicked => { item_clicked(i); }
+                        mouse-cursor: pointer;
+                    }
+                    Text {
+                        x: 10px;
+                        width: 186px;
+                        height: 32px;
+                        text: items[i];
+                        color: #FFFFFF;
+                        font-size: 14px;
+                        font-weight: i == selected_idx ? 700 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if i == selected_idx: Text {
+                        x: 194px;
+                        width: 52px;
+                        height: 32px;
+                        text: "Active";
+                        color: #8A8A8A;
+                        font-size: 11px;
+                        font-weight: 500;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Real vertical scrollbar: a faint 3px track that is always drawn,
+        // and a solid thumb at the exact live position. The 10px-wide hit
+        // area covers the strip without covering any row (rows end at 254,
+        // strip starts at 254). Dragging follows the pointer 1:1 in thumb
+        // travel; pressing the track jumps there and keeps dragging.
+        Rectangle {
+            x: 254px;
+            y: 38px;
+            width: 10px;
+            height: root.track_h;
+            background: transparent;
+
+            Rectangle {
+                x: (parent.width - 3px) / 2;
+                width: 3px;
+                height: parent.height;
+                border-radius: 2px;
+                background: root.bar_hot ? #3C3C43 : #2A2A2F;
+                animate background { duration: 110ms; }
+            }
+
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: root.thumb_y;
+                width: root.bar_hot ? 6px : 4px;
+                height: root.thumb_h;
+                border-radius: 3px;
+                background: root.bar_hot ? #E8E8EA : #8E8E96;
+                animate width, background { duration: 110ms; easing: ease-out; }
+            }
+
+            bar_touch := TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                mouse-cursor: pointer;
+
+                pointer-event(event) => {
+                    // PointerEvent has no position in Slint 1.17; the
+                    // TouchArea's pressed-y is the press location.
+                    if (event.button == PointerEventButton.left
+                        && event.kind == PointerEventKind.down) {
+                        let py = self.pressed-y;
+                        if (py >= root.thumb_y && py <= root.thumb_y + root.thumb_h) {
+                            // Preserve the grab point inside the thumb.
+                            root.bar_grab = py - root.thumb_y;
+                        } else {
+                            // Track click: centre the thumb on the cursor.
+                            root.bar_grab = root.thumb_h / 2;
+                            root.scroll_to_thumb_top(py - root.bar_grab);
+                        }
+                    }
+                }
+
+                moved => {
+                    if (self.pressed) {
+                        root.scroll_to_thumb_top(self.mouse-y - root.bar_grab);
+                    }
+                }
+
+                scroll-event(event) => {
+                    if (event.delta-y == 0) {
+                        return reject;
+                    }
+                    flick.viewport-y = max(-root.max_scroll, min(0px, flick.viewport-y + event.delta-y * 2.5));
+                    return accept;
+                }
+            }
+        }
+    }
+}

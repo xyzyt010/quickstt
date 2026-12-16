@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The manifest of QuickSTT for Android.
+
+  cargo-apk generates a manifest of its own, and that one can only describe
+  an activity — it has no way to declare a service. QuickSTT needs a
+  foreground service (it has to keep running in the background and own the
+  floating bubble above the other apps), so the APK is finished by hand:
+  this file is compiled with `aapt2 link` and the resulting manifest is
+  put into the APK by `build-apk.ps1` (and by the CI).
+
+  The structure follows the reference app (tide-music): the permissions
+  that are asked for, a foreground service with its own type, the battery
+  optimisation exemption, and `extractNativeLibs` so the speech engines can
+  be started.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    package="ai.quickstt.app">
+
+    <!-- The microphone: the speech-to-text input. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- The models are downloaded from HuggingFace. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- The floating bubble above the other apps. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- The foreground service: QuickSTT keeps running while the user works
+         in another app, and the bubble stays on the screen. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- The notification of that service (API 33+ asks for it). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Keep the recording alive while the screen is off. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Do not let the system put QuickSTT to sleep when it is in the
+         background. The app asks for this when the user switches the
+         bubble on. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <uses-feature android:name="android.hardware.microphone" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <application
+        android:label="QuickSTT"
+        android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+        android:hasCode="true"
+        android:allowBackup="true"
+        android:supportsRtl="true"
+        android:windowSoftInputMode="adjustResize"
+        android:hardwareAccelerated="true"
+        android:extractNativeLibs="true">
+
+        <!-- The activity is the framework's NativeActivity: it loads
+             libquickstt_android.so, which starts Slint and the app. -->
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="quickstt_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Keeps QuickSTT alive in the background and owns the floating
+             bubble. `microphone` because the service exists for the
+             microphone; `specialUse` is the fallback for the case where the
+             microphone permission was refused (Android 14 and newer demand a
+             type for every foreground service). -->
+        <service
+            android:name="ai.quickstt.app.SpeechService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the microphone bubble of QuickSTT available in the background." />
+        </service>
+
+        <!-- Optional keyboard companion (sideload builds; NOT a Play Store
+             target). Only runs when the user explicitly enables it in
+             Accessibility settings: it shows the mic pill while any keyboard
+             + editable field are present and inserts dictated text into the
+             focused field. Password fields are refused. -->
+        <service
+            android:name="ai.quickstt.app.QuickSttAccessibilityService"
+            android:label="@string/accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/quickstt_accessibility" />
+        </service>
+
+        <!-- Voice Input Method (IME) for automatic and real-time live typing into
+             any focused text box across apps without Play Protect sideload blocks. -->
+        <service
+            android:name="ai.quickstt.app.QuickSttInputMethodService"
+            android:label="@string/ime_label"
+            android:permission="android.permission.BIND_INPUT_METHOD"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/quickstt_method" />
+        </service>
+    </application>
+</manifest>

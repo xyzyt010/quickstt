@@ -1,0 +1,89 @@
+[package]
+name = "quickstt-slint"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "QuickSTT — floating offline voice typing mini pill (Slint) for Linux and Windows"
+
+[dependencies]
+slint = { version = "1.9", features = ["raw-window-handle-06"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tray-icon = "0.17"
+muda = "0.14"
+global-hotkey = "0.6"
+anyhow = "1"
+dirs = "5"
+# Dashboard history playback: decode recorded turn wavs (hound) and stream
+# them to the default output device (cpal). Both are already in the workspace
+# lockfile via quickstt-core, so this adds no new compile cost.
+hound = "3.5"
+cpal = "0.15"
+quickstt-core = { path = "../quickstt-core", features = ["audio-capture", "wakeword"] }
+raw-window-handle = "0.6"
+# Lean decoders for the tray icon PNG/ICO only (no SVG stack, no extra codecs).
+image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_LibraryLoader", "Win32_System_IO", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading"] }
+
+# Linux/X11 queries (cursor, screens, work area, DPI): pure-Rust X11 client,
+# no extra system libraries beyond the X server itself.
+# SNI tray (StatusNotifierItem over D-Bus): visible in XFCE4 systray,
+# Cinnamon and Wayland SNI hosts — libappindicator (tray-icon's Linux
+# backend) needs a panel Indicator Plugin most Mint XFCE panels lack.
+[target.'cfg(unix)'.dependencies]
+x11rb = "0.13"
+[target.'cfg(target_os = "linux")'.dependencies]
+# Blocking SNI API (self-driving, no executor for us to manage). Union with
+# Slint's own ksni edge (async-io + blocking) is conflict-free; tokio must
+# NOT be enabled (ksni hard-errors on tokio+async-io, and Slint pulls the
+# latter via its system-tray feature).
+ksni = { version = "0.3", default-features = false, features = ["blocking"] }
+
+[build-dependencies]
+slint-build = "1.9"
+winresource = "0.1"
+
+# Debian packaging: the Slint widget is the product GUI (replaces the
+# original egui widget; its code stays in quickstt-gui/ for reference).
+# Installed as /usr/bin/quickstt so the desktop file + actions keep working.
+[package.metadata.deb]
+name = "quickstt"
+maintainer = "QuickSTT Team <support@quickstt.com>"
+copyright = "2024-2026, QuickSTT Team <support@quickstt.com>"
+extended-description = """\
+Floating voice typing widget for Linux — X11 & Wayland, transparent always-on-top.
+ Includes integrated STT backends: Vosk small EN, Parakeet TDT 0.6B, Nemotron 3.5 streaming."""
+section = "utils"
+priority = "optional"
+depends = "librsvg2-2, libasound2t64 | libasound2, libpulse0, libportaudio2, libopenblas0, libx11-6, libxi6, libxtst6, xdotool, xclip, libglib2.0-0"
+recommends = "wtype, wl-clipboard, ydotool"
+assets = [
+  ["../target/release/quickstt-slint", "usr/bin/quickstt", "755"],
+  ["../assets/Inter-VariableFont.ttf", "usr/lib/quickstt/Inter-VariableFont.ttf", "644"],
+  ["../assets/MaterialSymbolsOutlined.ttf", "usr/lib/quickstt/MaterialSymbolsOutlined.ttf", "644"],
+  ["../assets/Inter-VariableFont.ttf.license", "usr/lib/quickstt/Inter-VariableFont.ttf.license", "644"],
+  ["../assets/quickstt.desktop", "usr/share/applications/quickstt.desktop", "644"],
+  ["../assets/icon_app.png", "usr/share/pixmaps/quickstt.png", "644"],
+  ["../assets/icon_app.png", "usr/share/icons/hicolor/256x256/apps/quickstt.png", "644"],
+  ["../../Source/mic_active.svg", "usr/lib/quickstt/mic_active.svg", "644"],
+  ["../../Source/mic_inactive.svg", "usr/lib/quickstt/mic_inactive.svg", "644"],
+  ["../assets/delete_red.svg", "usr/lib/quickstt/delete_red.svg", "644"],
+  ["../assets/delete_white.svg", "usr/lib/quickstt/delete_white.svg", "644"],
+  ["../../Source/Untitled-1.svg", "usr/lib/quickstt/Untitled-1.svg", "644"],
+  ["../assets/icon_app.png", "usr/lib/quickstt/icon_app.png", "644"],
+  ["../target/release/tools/parakeet/quickstt-parakeet-engine", "usr/lib/quickstt/tools/parakeet/quickstt-parakeet-engine", "755"],
+  ["../target/release/tools/nemotron/transcribe-cli", "usr/lib/quickstt/tools/nemotron/transcribe-cli", "755"],
+  ["../target/release/tools/qvac_parakeet/quickstt-qvac-parakeet", "usr/lib/quickstt/tools/qvac_parakeet/quickstt-qvac-parakeet", "755"],
+  ["../target/release/tools/qvac_parakeet/libggml*.so*", "usr/lib/quickstt/tools/qvac_parakeet/", "644"],
+  ["../tools/photon/photon_worker.py", "usr/lib/quickstt/tools/photon/photon_worker.py", "644"],
+  ["../tools/canary/canary_worker.py", "usr/lib/quickstt/tools/canary/canary_worker.py", "644"],
+  ["../tools/disfluency/disfluency_worker.py", "usr/lib/quickstt/tools/disfluency/disfluency_worker.py", "644"],
+  ["../target/release/tools/whisper_cpp/whisper-cli", "usr/lib/quickstt/tools/whisper_cpp/whisper-cli", "755"],
+  ["../target/release/tools/lfm3_audio/llama-cli", "usr/lib/quickstt/tools/lfm3_audio/llama-cli", "755"],
+  ["../../wakeword_models/hey_jarvis_v0.1.onnx", "usr/lib/quickstt/wakeword_models/hey_jarvis_v0.1.onnx", "644"],
+  ["../../wakeword_models/alexa_v0.1.onnx", "usr/lib/quickstt/wakeword_models/alexa_v0.1.onnx", "644"],
+]
