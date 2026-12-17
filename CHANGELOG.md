@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0-alpha.93] — 2026-12-17
+
+### Desktop — Changed
+- **Waveform colouring now matches OpenCode's dictation scope exactly.** The dots were painted with a crude four-step palette plus a linear opacity; OpenCode computes every dot's colour and alpha in its shader — a continuous pearl→core-pearl mix on `P²·1.1` (×freshness), a power-curve alpha over a faint unlit grid that fades toward the top/bottom rows, and dimmer, cooler afterglow trails. That per-dot maths is now ported verbatim, so the scope's colour, contrast and glow match the Android app instead of banding.
+- **Scope repaints at ~60 fps instead of 20.** OpenCode rasters its scope at ~120 Hz; ours only updated on the 50 ms state poll, which made the motion look steppy beside it. A 16 ms ticker now advances the 240 Hz trace sim and publishes the dot field ~60×/s.
+
 ## [2.0.0-alpha.92] — 2026-12-17
 
 ### Desktop — Fixed

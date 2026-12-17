@@ -50,6 +50,10 @@ component UpperPill inherits Rectangle {
     in property <string> alert_text: "";
     in property <[float]> levels: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     in property <[float]> dot_field: [];
+    // Final per-dot RGBA (alpha included), computed in Rust exactly like
+    // OpenCode's DotScope shader: continuous pearl→core mix + power-curve
+    // alpha + unlit grid + afterglow. Index-aligned with dot_field.
+    in property <[color]> dot_colors: [];
     in property <int> dot_cols: 40;
     in property <int> dot_rows: 7;
     callback stop_recording();
@@ -101,20 +105,21 @@ component UpperPill inherits Rectangle {
         width: parent.width;
         height: parent.height;
         for v[idx] in dot_field: Rectangle {
-            // OpenCode dot sizing: diameter grows with signal
-            // (0.5→0.84× pitch); nudged up ~15% here for a chunkier,
-            // easier-to-read wave, still with a clean gap at 3px pitch
-            // (0.6→0.93× pitch). Colour whitens pearl→core pearl on
-            // speech; unlit dots rest at a faint 0.055 grid floor.
+            // OpenCode dot colouring, computed per-dot in Rust exactly as
+            // its AGSL shader does: a continuous pearl→core mix on P²·1.1
+            // (·freshness), a power-curve alpha over a fainter-unlit grid
+            // with dimmer afterglow trails. `dot_colors[idx]` already
+            // carries the final RGBA (alpha included) — paint it as-is.
+            // Size still grows with signal (0.6→0.93× pitch; OpenCode is
+            // 0.5→0.84×, nudged up ~15% for a chunkier, easier read).
             width: (1.8 + 1.0 * min(1.0, v)) * 1px;
             height: (1.8 + 1.0 * min(1.0, v)) * 1px;
             border-radius: (0.9 + 0.5 * min(1.0, v)) * 1px;
-            // 3.0px pitch (mirrors Rust), centred (the stop square now
-            // lives on the separate mini island, not in this pill).
+            // 3.0px pitch (mirrors Rust), centred (the stop square lives on
+            // the separate mini island, not in this pill).
             x: (parent.width - dot_cols * 3.0px) / 2 + mod(idx, dot_cols) * 3.0px - (0.9 + 0.5 * min(1.0, v)) * 1px;
             y: (parent.height - dot_rows * 3.0px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 3.0px - (0.9 + 0.5 * min(1.0, v)) * 1px;
-            background: v > 0.75 ? #FBF8F1 : (v > 0.5 ? #F1EBDC : (v > 0.32 ? #E6DEC9 : #DCD3BE));
-            opacity: max(0.055, min(1.0, v * 1.4 + 0.06));
+            background: dot_colors[idx];
         }
     }
 
@@ -235,6 +240,10 @@ export component PillWidget inherits Window {
     in property <string> alert_text: "";
     in property <[float]> levels: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     in property <[float]> dot_field: [];
+    // Final per-dot RGBA (alpha included), computed in Rust exactly like
+    // OpenCode's DotScope shader: continuous pearl→core mix + power-curve
+    // alpha + unlit grid + afterglow. Index-aligned with dot_field.
+    in property <[color]> dot_colors: [];
     in property <int> dot_cols: 40;
     in property <int> dot_rows: 7;
     in property <int> loading_tick: 0;
@@ -385,6 +394,7 @@ export component PillWidget inherits Window {
             alert_text: alert_text;
             levels: levels;
             dot_field: dot_field;
+            dot_colors: dot_colors;
             dot_cols: dot_cols;
             dot_rows: dot_rows;
             stop_recording => { root.stop_recording(); }
@@ -469,6 +479,7 @@ export component PillWidget inherits Window {
         alert_text: alert_text;
         levels: levels;
         dot_field: dot_field;
+        dot_colors: dot_colors;
         dot_cols: dot_cols;
         dot_rows: dot_rows;
         stop_recording => { root.stop_recording(); }
@@ -606,6 +617,7 @@ export component PillWidget inherits Window {
         alert_text: alert_text;
         levels: levels;
         dot_field: dot_field;
+        dot_colors: dot_colors;
         dot_cols: dot_cols;
         dot_rows: dot_rows;
         stop_recording => { root.stop_recording(); }

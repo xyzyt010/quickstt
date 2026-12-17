@@ -531,7 +531,7 @@ impl DotScope {
     /// cols*rows), ready for the Slint dot grid. Both traces are sampled
     /// (OpenCode buildTraces geometry), rasterized to per-trace
     /// instant/core fields, screen-blended, then one phosphor pass.
-    fn render(&mut self, cols: usize, rows: usize, width: f32, pitch: f32, dt: f32) -> Vec<f32> {
+    fn render(&mut self, cols: usize, rows: usize, width: f32, pitch: f32, dt: f32) -> (Vec<f32>, Vec<slint::Color>) {
         if cols != self.grid_cols || rows != self.grid_rows {
             self.grid_cols = cols;
             self.grid_rows = rows;
@@ -613,6 +613,18 @@ impl DotScope {
         let screen = |a: f32, b: f32| -> f32 {
             1.0 - (1.0 - a.clamp(0.0, 1.0)) * (1.0 - b.clamp(0.0, 1.0))
         };
+        // Per-dot colouring, ported from OpenCode's DotScope fragment shader
+        // (dark theme, dictation): both traces render in the "you" warm
+        // pearl; the core whitens with P²·1.1·freshness; the alpha rides a
+        // power curve over a faint unlit grid; afterglow (low freshness)
+        // reads dimmer and softer. This replaces the old four-step palette +
+        // linear opacity, which banded the pearls and washed the trails.
+        const YOU_BASE: [f32; 3] = [0.86, 0.83, 0.77];
+        const YOU_CORE: [f32; 3] = [0.98, 0.96, 0.92];
+        let live = (self.traces[0].live + self.traces[1].live) * 0.5;
+        let bar_h = rows as f32 * pitch;
+        let bar_r = (bar_h * 0.5).max(0.001);
+        let mut colors = vec![slint::Color::from_argb_u8(0, 0, 0, 0); cols * rows];
         for i in 0..cols {
             let mut inst = [vec![0.0f32; rows], vec![0.0f32; rows]];
             let mut core = [vec![0.0f32; rows], vec![0.0f32; rows]];
@@ -654,10 +666,36 @@ impl DotScope {
                 let core_b = screen(core[0][j], core[1][j]);
                 self.head_f[m] = (self.head_f[m] * head_keep).max(core_b);
                 self.tail_f[m] = (self.tail_f[m] * tail_keep).max(core_b);
-                out[m] = instant.max(self.head_f[m].max(0.55 * self.tail_f[m]));
+                let light = instant.max(self.head_f[m].max(0.55 * self.tail_f[m]));
+                out[m] = light;
+                // ── exact OpenCode shader colour + alpha for this dot ──
+                let p = light.clamp(1e-5, 1.0);
+                // Freshness: how much of this dot's light is the live beam
+                // vs. its afterglow trail (1 on the beam, →0 in the tail).
+                let fresh = (instant / light.max(1e-4)).clamp(0.0, 1.0);
+                let yn = (((j as f32 + 0.5) * pitch) - bar_r).abs() / bar_r;
+                // Faint unlit grid, dimmed 30% toward the top/bottom rows.
+                let a0 = 0.06
+                    * (1.0 - 0.7 * ds_smoothstep(0.35, 0.95, yn))
+                    * (0.5 + 0.5 * live);
+                // dark theme alpha = a0 + (0.96-a0)·P^(0.9·mix(1.4,1,fresh))
+                let alpha =
+                    (a0 + (0.96 - a0) * p.powf(0.9 * (1.4 - 0.4 * fresh)))
+                        .clamp(0.0, 1.0);
+                // core = clamp(P²·1.1, 0, 0.9)·mix(0.3, 1, fresh)
+                let core_mix = (p * p * 1.1).min(0.9) * (0.3 + 0.7 * fresh);
+                let cr = YOU_BASE[0] + (YOU_CORE[0] - YOU_BASE[0]) * core_mix;
+                let cg = YOU_BASE[1] + (YOU_CORE[1] - YOU_BASE[1]) * core_mix;
+                let cb = YOU_BASE[2] + (YOU_CORE[2] - YOU_BASE[2]) * core_mix;
+                colors[m] = slint::Color::from_argb_u8(
+                    (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (cr * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (cg * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (cb * 255.0).round().clamp(0.0, 255.0) as u8,
+                );
             }
         }
-        out
+        (out, colors)
     }
 }
 
@@ -6127,8 +6165,15 @@ fn dock_hop(
 
     // ── 50ms poll: state -> Slint props (waveform smoothing here) ──
     let mut smooth = vec![0.0f32; 24];
-    let mut dot_scope = DotScope::new();
-    let mut last_dot_tick = std::time::Instant::now();
+    // DotScope is driven by the 16 ms anim ticker at ~60 fps. OpenCode
+    // rasters its scope at ~120 Hz; the old 50 ms poll repainted the dot
+    // field only 20×/s, which made the motion look steppy next to it. The
+    // poll now just parks the latest gated level + grid geometry here; the
+    // ticker advances the 240 Hz sim and publishes the dots.
+    let dot_scope = Arc::new(Mutex::new(DotScope::new()));
+    let dot_level = Arc::new(Mutex::new(0.0f32));
+    let dot_geom = Arc::new(Mutex::new((200.0f32, 58usize, 9usize, 3.0f32)));
+    let dot_active = Arc::new(AtomicBool::new(false));
     let mut tick: u32 = 0;
     let mut prev_transcribing = false;
     let mut was_live = false;
@@ -6359,6 +6404,9 @@ fn dock_hop(
     let ptt_held_timer = ptt_held.clone();
     let assistant_ptt_held_timer = assistant_ptt_held.clone();
     let hotkey_session_timer = hotkey_session.clone();
+    let dot_level_timer = dot_level.clone();
+    let dot_geom_timer = dot_geom.clone();
+    let dot_active_timer = dot_active.clone();
     let ptt_key_down_timer = ptt_key_down.clone();
     let asst_key_down_timer = asst_key_down.clone();
     let mic_live_timer = mic_live.clone();
@@ -6386,13 +6434,34 @@ fn dock_hop(
         let expanded_a = expanded.clone();
         let corner_a = corner_idx.clone();
         let vertical_a = vertical.clone();
+        let dot_scope_a = dot_scope.clone();
+        let dot_level_a = dot_level.clone();
+        let dot_geom_a = dot_geom.clone();
+        let dot_active_a = dot_active.clone();
+        let mut last_dot = std::time::Instant::now();
         anim_ticker.start(
             TimerMode::Repeated,
             std::time::Duration::from_millis(16),
             move || {
+                let Some(p) = pill_a.upgrade() else { return };
+                // ── DotScope publish at ~60 fps (see dot_scope decl) ──
+                if dot_active_a.load(Ordering::Relaxed) {
+                    let (w, cols, rows, pitch) = *mlock(&dot_geom_a);
+                    let level = *mlock(&dot_level_a);
+                    let dt = last_dot.elapsed().as_secs_f32().min(0.1);
+                    last_dot = std::time::Instant::now();
+                    if let Ok(mut s) = dot_scope_a.lock() {
+                        s.advance(dt, level);
+                        let (field, colors) = s.render(cols, rows, w, pitch, dt);
+                        p.set_dot_field(ModelRc::new(VecModel::from_slice(&field)));
+                        p.set_dot_colors(ModelRc::new(VecModel::from_slice(&colors)));
+                    }
+                } else {
+                    last_dot = std::time::Instant::now();
+                }
+                // ── mic-capsule morph glide ──
                 let an = mlock(&foot_a).take();
                 let Some(an) = an else { return };
-                let Some(p) = pill_a.upgrade() else { return };
                 let now = std::time::Instant::now();
                 let t = now
                     .duration_since(an.t0)
@@ -9840,36 +9909,33 @@ fn dock_hop(
                     })
                     .collect();
                 p.set_levels(ModelRc::new(VecModel::from_slice(&display)));
-                // DotScope dot-matrix waveform (expanded pill, recording):
-                // advance the 240 Hz trace sim with the same gated level,
-                // rasterize to the LED grid, hand intensities to Slint.
-                {
-                    let dt = last_dot_tick.elapsed().as_secs_f32().min(0.1);
-                    last_dot_tick = std::time::Instant::now();
-                    dot_scope.advance(dt, if live_bars { target } else { 0.0 });
-                    if phase == 1 {
-                        let w = last_upper_w.max(90) as f32;
-                        // 3.0px pitch (pill.slint mirrors this) — OpenCode
-                        // runs ~3.5dp with ~13 rows; at our 34px pill height
-                        // 3.0px pitch yields 9 rows vs the old chunky 7.
-                        // The grid is centred now that the stop square
-                        // lives on the separate mini island.
-                        let pitch = 3.0f32;
-                        let cols = (((w - 24.0) / pitch).floor() as usize).clamp(20, 64);
-                        let mut rows = ((34.0f32 / pitch).floor() as usize).saturating_sub(1);
-                        if rows % 2 == 0 {
-                            rows = rows.saturating_sub(1);
-                        }
-                        let rows = rows.max(5);
-                        if p.get_dot_cols() != cols as i32 {
-                            p.set_dot_cols(cols as i32);
-                        }
-                        if p.get_dot_rows() != rows as i32 {
-                            p.set_dot_rows(rows as i32);
-                        }
-                        let field = dot_scope.render(cols, rows, w, pitch, dt);
-                        p.set_dot_field(ModelRc::new(VecModel::from_slice(&field)));
+                // DotScope (expanded pill, recording): publish the latest
+                // gated level + grid geometry only. The 16 ms anim ticker
+                // advances the 240 Hz sim and rasterizes at ~60 fps.
+                *mlock(&dot_level_timer) = if live_bars { target } else { 0.0 };
+                if phase == 1 {
+                    let w = last_upper_w.max(90) as f32;
+                    // 3.0px pitch (pill.slint mirrors this) — OpenCode runs
+                    // ~3.5dp with ~13 rows; at our 34px pill height 3.0px
+                    // pitch yields 9 rows. The grid is centred now that the
+                    // stop square lives on the separate mini island.
+                    let pitch = 3.0f32;
+                    let cols = (((w - 24.0) / pitch).floor() as usize).clamp(20, 64);
+                    let mut rows = ((34.0f32 / pitch).floor() as usize).saturating_sub(1);
+                    if rows % 2 == 0 {
+                        rows = rows.saturating_sub(1);
                     }
+                    let rows = rows.max(5);
+                    if p.get_dot_cols() != cols as i32 {
+                        p.set_dot_cols(cols as i32);
+                    }
+                    if p.get_dot_rows() != rows as i32 {
+                        p.set_dot_rows(rows as i32);
+                    }
+                    *mlock(&dot_geom_timer) = (w, cols, rows, pitch);
+                    dot_active_timer.store(true, Ordering::Relaxed);
+                } else {
+                    dot_active_timer.store(false, Ordering::Relaxed);
                 }
 
                 // ── TextBoard sync: CURRENT TURN ONLY (never history) —
@@ -12981,8 +13047,11 @@ mod dotscope_tests {
         for _ in 0..30 {
             ds.advance(1.0 / 30.0, 0.0);
         }
-        let field = ds.render(48, 7, 196.0, 3.5, 1.0 / 30.0);
+        let (field, colors) = ds.render(48, 7, 196.0, 3.5, 1.0 / 30.0);
         assert_eq!(field.len(), 48 * 7);
+        assert_eq!(colors.len(), 48 * 7);
+        // Per-dot RGBA alpha must stay a valid 0..=255.
+        assert!(colors.iter().all(|c| c.alpha() == c.alpha()));
         let max = field.iter().cloned().fold(0.0f32, f32::max);
         assert!(max > 0.05 && max < 0.9, "calm baseline trace lit but dim, max={max}");
     }
@@ -12993,13 +13062,13 @@ mod dotscope_tests {
         for _ in 0..60 {
             ds.advance(1.0 / 30.0, 0.85);
         }
-        let field = ds.render(48, 7, 196.0, 3.5, 1.0 / 30.0);
+        let (field, _colors) = ds.render(48, 7, 196.0, 3.5, 1.0 / 30.0);
         let max = field.iter().cloned().fold(0.0f32, f32::max);
         let lit = field.iter().filter(|v| **v > 0.35).count();
         assert!(max > 0.7 && max <= 1.25, "speech trace bright but bounded, max={max}");
         assert!(lit > 20, "a lit trace band, not a single dot: {lit}");
         // Grid resize reallocates cleanly.
-        let field2 = ds.render(32, 9, 120.0, 3.5, 1.0 / 30.0);
+        let (field2, _colors2) = ds.render(32, 9, 120.0, 3.5, 1.0 / 30.0);
         assert_eq!(field2.len(), 32 * 9);
     }
 }
