@@ -254,26 +254,29 @@ jobs:
           cat > /tmp/notes.md <<'NOTES'
           ## QuickSTT __VER__ — Android (arm64-v8a)
 
-          On-device, offline voice dictation for Android: a translucent floating
-          pill you tap anywhere, plus a standard Voice Auto-Type keyboard that
-          types live into any text box — no root, nothing leaves the phone.
-          An optional Keyboard Companion accessibility service is included
-          for sideload builds; it is off by default and only runs if you
-          explicitly enable it in system Accessibility settings.
+          The full **QuickSTT Keyboard**: a custom Gboard-style Android keyboard with
+          local speech-to-text built in, plus **Cohere Transcribe 2.0 Nano and 2B**
+          downloadable on demand. Everything runs on-device — no root, nothing leaves
+          the phone.
 
-          ### Fixed & improved in this release (Android __VER__)
-          - **Floating squircle widget pops up reliably on any text field**: combines a 1px full-height transparent `WindowInsets.Type.ime()` watcher (`ImeWatcherView`) with `QuickSttInputMethodService` callbacks and Android 11+ Display-backed `WindowContext` creation so the squircle widget appears whenever you tap any text field outside the app (whether using QuickSTT Voice Auto-Type or Gboard/Samsung Keyboard) or tap the transcript box inside the app.
-          - **Background dictation works even when the app window is in the background**: recording, live partial typing, final text commit, clipboard fallback, and 30 s idle RAM offload now run directly on the native worker thread without waiting for the foreground UI loop.
-          - **Listen page lists only your downloaded library models**: the Listen screen model strip shows only installed/downloaded models from your library; the full downloadable model catalog lives in the Models tab.
-          - **Refined `#121212` dark-grey theme & upright orientation lock**: `#121212` primary background with `#1C1C1C` cards and `#2A2A2A` subtle borders; locked to upright view (`screenOrientation="portrait"`) so the app never rotates into horizontal view.
-          - **✕ closes the pill immediately & ✓ stops and types**: round circular loading spinner during model onload/transcribe, real mic-RMS white waveforms while speaking, and Play Protect-compliant `BIND_INPUT_METHOD` voice auto-typing.
+          ### Highlights
+          - **QuickSTT Keyboard (IME)** — QWERTY, AZERTY (FR), QWERTZ (DE), QWERTY+Ñ (ES), Greek, Arabic and Devanagari layouts; 16 language entries; optional number row; long-press accents & symbols; key previews; haptic/click feedback; auto-caps; double-space period; three-slot suggestions with a personal dictionary; glide typing; spacebar drag-to-move-cursor; backspace swipe-left word delete / hold-to-repeat; one-handed mode; compact/normal/tall heights; 4 themes; emoji panel; clipboard panel; email/URL keys and action-aware Enter.
+          - **Local STT inside the keyboard** — the mic button opens an inline Voice panel with a pulsing mic orb driven by real microphone RMS, a live waveform, loading arcs during model onload/transcription, live partial transcript preview, and live typing into the focused field (`setComposingText` → `commitText`) with ✕ discard. Space, backspace and enter stay available.
+          - **Cohere Transcribe 2.0** — both **Nano (456M, 319 MB)** and **2B (1.34 GB)** are in the model catalog: 14 languages, automatic language detection, and a **Clean / Verbatim** transcript-style toggle. Download, switch, free RAM and change language from the in-keyboard Speech Models sheet or the app's Models tab, with live progress, speed, ETA, cancel and storage checks.
+          - **Bundled offline model** — Cactus Whistle 16M (`whistle.cact`) ships inside the APK, so dictation works immediately on first launch with no download. Whisper Tiny, Moonshine, SenseVoice, Canary, Parakeet, Nemotron and Qwen3-ASR remain one tap away, plus optional cloud APIs (Groq/OpenAI/Deepgram) when you add a key.
+          - **Engine** — the bundled `transcribe-cli` is transcribe.cpp v0.6.0 (`cohere_v2`) with the persistent `--worker` mode, so GGUF models stay loaded in RAM between utterances.
+          - **Dashboard & Keyboard Playground** — the app is now a Keyboard + STT studio: keyboard setup (enable/select QuickSTT Keyboard), keyboard appearance/language/style settings, history, Models, and a native EditText playground to test typing, suggestions, layouts, themes and local STT before switching keyboards.
 
-          ### Android (arm64-v8a)
+          ### Install (arm64-v8a)
           ```bash
           wget -O /tmp/quickstt.apk https://github.com/__REPO__/releases/download/__VER__/quickstt-android-release.apk
           adb install -r /tmp/quickstt.apk
           ```
-          The bundled Cactus Whistle 16M model (`whistle.cact`) is embedded in the APK and transcribes offline on first launch. Additional real models (Whisper, Moonshine, SenseVoice, Canary, Parakeet, Nemotron, Qwen3-ASR) are one tap away in Models.
+          Then open **QuickSTT → Keyboard → Enable / Select QuickSTT Keyboard**, allow the microphone, and pick Cohere 2.0 Nano or 2B in **Models** (or right inside the keyboard via the model chip).
+
+          ### Notes
+          - The 2B model needs roughly 3 GB of free RAM; Nano is recommended for most phones.
+          - The APK is arm64-v8a, Android 8.0+ (minSdk 26), targetSdk 34.
 
           ### Checksums
           See `SHA256SUMS`.

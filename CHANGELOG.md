@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.0-alpha.94] — 2026-12-29
+
+### Android — Full Gboard-style keyboard + Cohere Transcribe 2.0
+- **QuickSTT Keyboard (IME)** replaces the compact voice bar: Gboard-style custom keyboard with QWERTY/AZERTY/QWERTZ/QWERTY-Ñ/Greek/Arabic/Devanagari layouts, 16 language entries, number row, long-press accents, glide typing, three-slot suggestions, one-handed mode, spacebar cursor scrub, backspace swipe-delete, emoji/clipboard panels, quick settings menu, 4 themes and 3 heights.
+- **In-keyboard Voice panel**: pulsing mic orb driven by real RMS, live waveform, loading arcs, live partial typing (`setComposingText` → `commitText`), ✕ discard, Clean/Verbatim toggle for Cohere 2.0, language picker and model switcher.
+- **Cohere Transcribe 2.0 Nano (456M, 319 MB) and 2B (1.34 GB)** added to the downloadable catalog (14 languages, auto-detect, Clean/Verbatim), run through the bundled transcribe.cpp v0.6.0 engine with a persistent `--worker` mode; in-keyboard Speech Models sheet downloads with progress, speed, ETA, cancel, free-space check and per-card errors.
+- **New dashboard** (Keyboard setup, Models with Cohere badges, keyboard appearance/language/style settings, History) plus a native **Keyboard Playground** test screen.
+- Build: fixed the PowerShell/CI Java source lists (all `java/ai/quickstt/app/*.java`), added Linux `android/build-apk.sh`, JDK 21/build-tools 35 note.
+
 ## [2.0.0-alpha.93] — 2026-12-17
 
 ### Desktop — Changed
