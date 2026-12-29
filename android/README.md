@@ -481,6 +481,13 @@ It picks the newest installed platform and build-tools, compiles every
 (or `$QS_KEYSTORE`; when neither exists it generates a throwaway key so the
 APK is installable for local testing).
 
+By default `build-apk.sh` (like the CI release workflow and
+`build-apk.ps1 -CoreOnly`) produces the **Core** manifest: the optional
+Keyboard Companion accessibility service is stripped, because Play Protect's
+enhanced fraud protection blocks internet-sideloaded APKs that declare
+`BIND_ACCESSIBILITY_SERVICE`. The QuickSTT Keyboard IME and all local STT
+features are unaffected. Pass `--full` to keep the accessibility service.
+
 The steps are: `javac` → `d8` → `cargo apk build` → add `classes.dex` →
 `zipalign -p 4` → `apksigner sign`.
 

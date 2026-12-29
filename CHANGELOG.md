@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0-alpha.95] — 2026-12-29
+
+### Android — Play Protect friendly release build
+- **Public APK is now the Core variant**: the optional `QuickSttAccessibilityService` (Keyboard Companion) declaration is stripped from the release manifest, just like `build-apk.ps1 -CoreOnly`. Play Protect's enhanced fraud protection auto-blocks internet-sideloaded APKs that declare `BIND_ACCESSIBILITY_SERVICE` ("App blocked to protect your device"), so the previous release could not be installed from GitHub on affected phones. The full Gboard-style keyboard IME, local STT, Cohere 2.0 Nano/2B, floating bubble and cloud APIs are unchanged.
+- APK version 2.0.1 (versionCode 16777217) so it installs over 2.0.0.
+
 ## [2.0.0-alpha.94] — 2026-12-29
 
 ### Android — Full Gboard-style keyboard + Cohere Transcribe 2.0

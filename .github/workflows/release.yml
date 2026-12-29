@@ -143,11 +143,32 @@ jobs:
             java/ai/quickstt/app/*.java
           "$BUILD_TOOLS"/d8 --min-api 26 --output target/dex/dex \
             target/dex/classes/ai/quickstt/app/*.class
-          # Our own manifest: it declares the foreground service, the
-          # Voice Auto-Type input method, and the optional Keyboard
-          # Companion accessibility service (sideload companion only, off
-          # by default until the user explicitly enables it in system
-          # Accessibility settings; not required for normal use).
+          # Our own manifest: it declares the foreground service and the
+          # QuickSTT Keyboard input method. The optional Keyboard Companion
+          # accessibility service is stripped for the public release: Play
+          # Protect's enhanced fraud protection auto-blocks internet-sideloaded
+          # APKs that declare BIND_ACCESSIBILITY_SERVICE in many markets, and
+          # the full keyboard + local STT work without it (same "Core" variant
+          # as `build-apk.ps1 -CoreOnly`).
+          python3 - <<'PY'
+          import re
+          src = open("AndroidManifest.xml", encoding="utf-8").read()
+          replacement = (
+              "<!-- Keyboard Companion (accessibility service) intentionally omitted from the public APK:\n"
+              "             Play Protect's enhanced fraud protection blocks internet-sideloaded APKs that declare\n"
+              "             BIND_ACCESSIBILITY_SERVICE. The keyboard IME and all local STT features still ship. -->"
+          )
+          new, n = re.subn(
+              r"<!-- Optional keyboard companion.*?</service>",
+              replacement,
+              src,
+              flags=re.S,
+          )
+          if n != 1:
+              raise SystemExit("CoreOnly: accessibility service block not found in AndroidManifest.xml")
+          open("target/manifest/AndroidManifest-core.xml", "w", encoding="utf-8").write(new)
+          print("Core manifest: accessibility companion service stripped from the public APK")
+          PY
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           MAJOR="${VERSION%%.*}"; REST="${VERSION#*.}"
           MINOR="${REST%%.*}"; PATCH="${REST#*.}"
@@ -158,7 +179,7 @@ jobs:
           fi
           "$BUILD_TOOLS"/aapt2 compile --dir res -o target/manifest/res.zip
           "$BUILD_TOOLS"/aapt2 link -I "$PLATFORM/android.jar" \
-            --manifest AndroidManifest.xml -R target/manifest/res.zip \
+            --manifest target/manifest/AndroidManifest-core.xml -R target/manifest/res.zip \
             --auto-add-overlay \
             --min-sdk-version 26 --target-sdk-version 34 \
             --version-code "$VERSION_CODE" --version-name "$VERSION" \
@@ -273,6 +294,8 @@ jobs:
           adb install -r /tmp/quickstt.apk
           ```
           Then open **QuickSTT → Keyboard → Enable / Select QuickSTT Keyboard**, allow the microphone, and pick Cohere 2.0 Nano or 2B in **Models** (or right inside the keyboard via the model chip).
+
+          > **Play Protect friendly (Core build):** this public APK does **not** declare the optional Accessibility "Keyboard Companion" service, because Play Protect's enhanced sideload protection blocks APKs that request `BIND_ACCESSIBILITY_SERVICE`. The full Gboard-style keyboard, local STT, Cohere 2.0 models, floating bubble and cloud APIs all work without it. If an older build was previously blocked by Play Protect, uninstall that download and install this one.
 
           ### Notes
           - The 2B model needs roughly 3 GB of free RAM; Nano is recommended for most phones.

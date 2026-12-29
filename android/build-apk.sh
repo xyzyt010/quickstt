@@ -87,9 +87,31 @@ MINOR="${REST%%.*}"; PATCH="${REST#*.}"
 VERSION_CODE=$((0x1000000 + MINOR * 256 + PATCH))
 
 echo "==> compiling the manifest + resources"
+# Public builds are the Core variant: the optional accessibility companion
+# service is stripped so Play Protect's enhanced sideload protection does not
+# block the APK (it blocks BIND_ACCESSIBILITY_SERVICE declarations). Pass
+# --full to keep the accessibility service for ADB/sideload companions.
+MANIFEST="AndroidManifest.xml"
+if [ "${1:-}" != "--full" ]; then
+  python3 - "$MANIFEST" "$WORK/manifest/AndroidManifest-core.xml" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+replacement = (
+    "<!-- Keyboard Companion (accessibility service) intentionally omitted from the public APK:\n"
+    "     Play Protect's enhanced fraud protection blocks internet-sideloaded APKs that declare\n"
+    "     BIND_ACCESSIBILITY_SERVICE. The keyboard IME and all local STT features still ship. -->"
+)
+new, n = re.subn(r"<!-- Optional keyboard companion.*?</service>", replacement, src, flags=re.S)
+if n != 1:
+    raise SystemExit("CoreOnly: accessibility service block not found in AndroidManifest.xml")
+open(sys.argv[2], "w", encoding="utf-8").write(new)
+PY
+  MANIFEST="$WORK/manifest/AndroidManifest-core.xml"
+  echo "    core manifest: accessibility companion service stripped (use --full to keep it)"
+fi
 "$BUILD_TOOLS/aapt2" compile --dir res -o "$WORK/manifest/res.zip"
 "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" \
-  --manifest AndroidManifest.xml -R "$WORK/manifest/res.zip" \
+  --manifest "$MANIFEST" -R "$WORK/manifest/res.zip" \
   --auto-add-overlay --min-sdk-version 26 --target-sdk-version 34 \
   --version-code "$VERSION_CODE" --version-name "$VERSION" \
   -o "$WORK/manifest/manifest.apk"
