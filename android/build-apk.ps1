@@ -58,11 +58,8 @@ Write-Host "==> compiling the Java helpers"
 # dex, but the shared Overlay bridge calls it, so it must always exist.
 # The Core/Full difference is ONLY the manifest declaration of the service
 # (no declaration = the system never binds it = Play Protect sees nothing).
-& javac --release 8 -nowarn -classpath $androidJar -d "$work\classes" `
-    "java\ai\quickstt\app\Bubble.java" "java\ai\quickstt\app\Overlay.java" `
-    "java\ai\quickstt\app\Engine.java" "java\ai\quickstt\app\SpeechService.java" `
-    "java\ai\quickstt\app\ModelDownloader.java" "java\ai\quickstt\app\QuickSttInputMethodService.java" `
-    "java\ai\quickstt\app\ApiClient.java" "java\ai\quickstt\app\QuickSttAccessibilityService.java"
+$javaSources = Get-ChildItem "java\ai\quickstt\app" -Filter "*.java" | ForEach-Object { $_.FullName }
+& javac --release 8 -nowarn -classpath $androidJar -d "$work\classes" @javaSources
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
 Write-Host "==> dexing"

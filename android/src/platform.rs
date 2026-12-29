@@ -291,6 +291,7 @@ pub extern "C" fn Java_ai_quickstt_app_Overlay_nativeInitContext(
         }
     }
     register_all_natives(&mut env, &context);
+    crate::ensure_service_bootstrap();
 }
 
 #[cfg(target_os = "android")]
@@ -325,6 +326,71 @@ fn register_all_natives(env: &mut jni::JNIEnv, context: &JObject) {
             sig: "(JJ)V".into(),
             fn_ptr: Java_ai_quickstt_app_ModelDownloader_nativeProgress as *mut std::ffi::c_void,
         }];
+        let _ = env.register_native_methods(cls, &methods);
+    }
+    if let Some(cls) = app_class(env, context, "ai/quickstt/app/QuickSttInputMethodService") {
+        let methods = [
+            jni::NativeMethod {
+                name: "nativeGetCatalogJson".into(),
+                sig: "()Ljava/lang/String;".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeGetCatalogJson
+                    as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeGetSettingsJson".into(),
+                sig: "()Ljava/lang/String;".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeGetSettingsJson
+                    as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeSelectModel".into(),
+                sig: "(I)V".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeSelectModel
+                    as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeSelectApiModel".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;)V".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeSelectApiModel
+                    as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeSetLanguage".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeSetLanguage
+                    as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeSetStyle".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeSetStyle
+                    as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeDownloadModel".into(),
+                sig: "(I)V".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeDownloadModel
+                    as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeCancelDownload".into(),
+                sig: "()V".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeCancelDownload
+                    as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeUnloadModel".into(),
+                sig: "()V".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeUnloadModel
+                    as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeSaveSetting".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;)V".into(),
+                fn_ptr: crate::Java_ai_quickstt_app_QuickSttInputMethodService_nativeSaveSetting
+                    as *mut std::ffi::c_void,
+            },
+        ];
         let _ = env.register_native_methods(cls, &methods);
     }
 }
@@ -766,6 +832,13 @@ pub fn request_permissions(permissions: &[&str]) {
         // The closure has to outlive this call, so the names are copied.
         let names: Vec<String> = permissions.iter().map(|p| p.to_string()).collect();
         log(&format!("asking for {names:?}"));
+        // `requestPermissions` only works on an Activity. When the keyboard
+        // (IME service) is the only thing alive, bring the main window to
+        // the front — it asks for the microphone again on resume.
+        if app().is_none() {
+            launch_app_ui();
+            return;
+        }
         on_java_thread(move || {
             let result = with_activity(|env, activity| {
                 let string_cls = env.find_class("java/lang/String").ok()?;
@@ -1499,7 +1572,7 @@ pub fn save_onboarding_done() {
     }
 }
 
-/// True when the QuickSTT Voice Auto-Type IME is enabled in system settings.
+/// True when the QuickSTT Keyboard IME is enabled in system settings.
 pub fn ime_enabled() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -1796,6 +1869,169 @@ pub fn set_overlay_expanded(expanded: bool) {
     #[cfg(not(target_os = "android"))]
     {
         let _ = expanded;
+    }
+}
+
+/// Cancel an active HuggingFace model download (partial file kept for resume).
+pub fn cancel_download() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_activity(|env, activity| {
+            call_app_static(
+                env,
+                activity,
+                "ai/quickstt/app/Overlay",
+                "cancelDownload",
+                "()V",
+                &[],
+            )?;
+            Some(())
+        });
+    }
+}
+
+/// Bring the main QuickSTT window to the front.
+pub fn launch_app_ui() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_activity(|env, activity| {
+            call_app_static(
+                env,
+                activity,
+                "ai/quickstt/app/Overlay",
+                "launchMainApp",
+                "(Landroid/content/Context;)V",
+                &[JValue::from(activity)],
+            )?;
+            Some(())
+        });
+    }
+}
+
+/// Open the native EditText Keyboard Playground activity.
+pub fn open_playground() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let outcome = with_activity(|env, activity| {
+            let value = call_app_static(
+                env,
+                activity,
+                "ai/quickstt/app/Overlay",
+                "openPlayground",
+                "(Landroid/content/Context;)Ljava/lang/String;",
+                &[JValue::from(activity)],
+            )?;
+            jni_string(env, value)
+        });
+        match outcome {
+            Some(msg) if msg.is_empty() => Ok(()),
+            Some(msg) => Err(msg),
+            None => Err("playground could not be opened".into()),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    Err("Keyboard playground runs on Android devices".into())
+}
+
+/// Device RAM snapshot: `(total_mb, avail_mb, low_memory)`.
+pub fn device_ram_info() -> Option<(u64, u64, bool)> {
+    #[cfg(target_os = "android")]
+    {
+        let raw = with_activity(|env, activity| {
+            let value = call_app_static(
+                env,
+                activity,
+                "ai/quickstt/app/Overlay",
+                "deviceRamInfo",
+                "(Landroid/content/Context;)Ljava/lang/String;",
+                &[JValue::from(activity)],
+            )?;
+            jni_string(env, value)
+        })?;
+        let mut parts = raw.split(',');
+        let total = parts.next()?.parse::<u64>().ok()?;
+        let avail = parts.next()?.parse::<u64>().ok()?;
+        let low = parts.next().unwrap_or("0") == "1";
+        Some((total, avail, low))
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+/// Notify the visible keyboard IME that model catalog / RAM / download state changed.
+pub fn sync_keyboard_catalog() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_activity(|env, activity| {
+            call_app_static(
+                env,
+                activity,
+                "ai/quickstt/app/Overlay",
+                "syncKeyboardCatalog",
+                "()V",
+                &[],
+            )?;
+            Some(())
+        });
+    }
+}
+
+/// Notify the visible keyboard IME that settings changed from the Slint dashboard.
+pub fn sync_keyboard_settings() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_activity(|env, activity| {
+            call_app_static(
+                env,
+                activity,
+                "ai/quickstt/app/Overlay",
+                "syncKeyboardSettings",
+                "()V",
+                &[],
+            )?;
+            Some(())
+        });
+    }
+}
+
+/// Push rich voice state into the inline keyboard VoicePanelView.
+pub fn sync_keyboard_voice(
+    status: &str,
+    recording: bool,
+    busy: bool,
+    level: f32,
+    partial: Option<&str>,
+    is_error: bool,
+) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_activity(|env, activity| {
+            let j_status = env.new_string(status).ok()?;
+            let j_partial = match partial {
+                Some(p) => env.new_string(p).ok()?.into(),
+                None => JObject::null(),
+            };
+            call_app_static(
+                env,
+                activity,
+                "ai/quickstt/app/Overlay",
+                "syncKeyboardVoice",
+                "(Ljava/lang/String;ZZFLjava/lang/String;Z)V",
+                &[
+                    JValue::from(&j_status),
+                    JValue::from(recording),
+                    JValue::from(busy),
+                    JValue::from(level),
+                    JValue::from(&j_partial),
+                    JValue::from(is_error),
+                ],
+            )?;
+            Some(())
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (status, recording, busy, level, partial, is_error);
     }
 }
 

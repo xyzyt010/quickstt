@@ -257,7 +257,7 @@ public final class Overlay {
         Bubble.setExpanded(expanded);
     }
 
-    /** True when the QuickSTT Voice Auto-Type input method is both enabled and selected. */
+    /** True when the QuickSTT Keyboard input method is both enabled and selected. */
     public static boolean imeReady(Context context) {
         return QuickSttInputMethodService.isReady(context);
     }
@@ -304,7 +304,7 @@ public final class Overlay {
         return QuickSttAccessibilityService.insertText(text);
     }
 
-    /** True when the QuickSTT Voice Auto-Type input method is enabled in system settings. */
+    /** True when the QuickSTT Keyboard input method is enabled in system settings. */
     public static boolean imeEnabled(Context context) {
         return QuickSttInputMethodService.isEnabled(context);
     }
@@ -410,6 +410,68 @@ public final class Overlay {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /** Cancel any active HuggingFace model download (keeps partial file for resume). */
+    public static void cancelDownload() {
+        ModelDownloader.cancel();
+    }
+
+    /** Bring the main QuickSTT window to the front (e.g. to grant microphone permission). */
+    public static void launchMainApp(Context context) {
+        if (context == null) {
+            return;
+        }
+        try {
+            Intent intent = new Intent();
+            intent.setClassName(context.getPackageName(), "android.app.NativeActivity");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            context.startActivity(intent);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Launch the native EditText keyboard playground activity. */
+    public static String openPlayground(Context context) {
+        return KeyboardPlaygroundActivity.launch(context);
+    }
+
+    /**
+     * Device RAM info as "totalMb,availMb,lowRam(0|1)" so the app can warn
+     * before loading the 2B Cohere Transcribe 2.0 model on constrained phones.
+     */
+    public static String deviceRamInfo(Context context) {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    context.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) {
+                return "";
+            }
+            android.app.ActivityManager.MemoryInfo info = new android.app.ActivityManager.MemoryInfo();
+            am.getMemoryInfo(info);
+            long totalMb = info.totalMem / (1024L * 1024L);
+            long availMb = info.availMem / (1024L * 1024L);
+            return totalMb + "," + availMb + "," + (info.lowMemory ? "1" : "0");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** Notify the visible keyboard IME that the model catalog / download state changed. */
+    public static void syncKeyboardCatalog() {
+        QuickSttInputMethodService.refreshCatalogFromNative();
+    }
+
+    /** Notify the visible keyboard IME that settings changed from the app. */
+    public static void syncKeyboardSettings() {
+        QuickSttInputMethodService.refreshSettingsFromNative();
+    }
+
+    /** Notify the visible keyboard IME with rich voice transcription state. */
+    public static void syncKeyboardVoice(
+            String status, boolean recording, boolean busy,
+            float level, String partial, boolean isError) {
+        QuickSttInputMethodService.syncVoiceState(status, recording, busy, level, partial, isError);
     }
 
     private static String describe(Throwable t) {

@@ -31,7 +31,10 @@ build and publish the Linux `.deb`/`.tar.gz` (see `.github/workflows/release-des
 | **Bundled Cactus Whistle 16M** (works offline on first launch, no download) | ✅ implemented (`assets/models/whistle.cact`) |
 | **Automatic onload on start & 30 s idle auto-offload** with round loading spinner | ✅ implemented (persistent `--worker` + pinned buffers) |
 | **Model self-test** ("Test this model" — records 4 s, runs the engine) | ✅ implemented |
-| **Automatic & live real-time typing into focused text boxes** (`QuickSttInputMethodService` voice keyboard — `setComposingText` live, `commitText` on stop; clipboard fallback) | ✅ implemented |
+| **Full Gboard-style keyboard IME** (`QuickSttInputMethodService` + `KeyboardView`: QWERTY/AZERTY/QWERTZ/QWERTY-Ñ/Greek/Arabic/Devanagari + 15 languages, number row, long-press accents, glide typing, suggestions, one-handed mode, spacebar cursor scrub, backspace swipe-delete, emoji & clipboard panels, 3 themes, key previews/haptics) | ✅ implemented |
+| **In-keyboard local STT** (voice panel with pulsing mic orb, live waveform, loading arcs, live partial typing via `setComposingText`, `commitText` on stop, Clean/Verbatim toggle, model switcher + downloader + language picker right inside the keyboard) | ✅ implemented |
+| **Keyboard Playground** (`KeyboardPlaygroundActivity`: native EditText, live IME status, one-tap keyboard enable/picker) | ✅ implemented |
+| **Cohere Transcribe 2.0 Nano (456M) & 2B** in the model catalog, downloadable in-app and from the keyboard, run through the bundled `transcribe-cli --worker` (persistent model, `--style clean\|verbatim`, 14 languages + auto-detect) | ✅ implemented |
 | **Durable history** (versioned JSONL in filesDir, atomic saves, per-turn delete/clear incl. retained audio, history on/off setting, password fields never saved) | ✅ implemented (`src/store.rs`) |
 | **Cloud API transcription** (Groq + OpenAI + Deepgram; AndroidKeyStore-encrypted keys, Java HTTPS, selectable only with a stored key) | ✅ implemented (`ApiClient.java`, `src/api.rs`) |
 | **Persisted settings** (auto-offload + idle seconds, live mode, history, language, selected/API model — `settings.json`, atomic) | ✅ implemented |
@@ -52,7 +55,7 @@ ship **inside the APK**, in the APK's `lib/arm64-v8a/` directory:
 |---|---|---|
 | whisper.cpp | `libwhisper-cli.so` (2.1 MB) | Whisper Tiny EN |
 | Cactus `needle` | `libneedle.so` (1.6 MB) | Cactus Whistle 16M |
-| transcribe.cpp | `libtranscribe-cli.so` (3.0 MB) | the GGUF family |
+| transcribe.cpp v0.6.0 + worker patch | `libtranscribe-cli.so` (3.8 MB) | Cohere Transcribe 2.0 Nano & 2B + the GGUF family |
 
 ### They were run, not assumed
 
@@ -65,9 +68,13 @@ passes**, on a spoken sample (`jfk.wav`):
 | whisper.cpp | `-m ggml-tiny.en-q5_1.bin -f jfk.wav -l en --no-timestamps --suppress-nst -nth 0.85 -t 4` | "And so my fellow Americans ask not what your country can do for you. Ask what you can do for your country." (1.7 s) |
 | Cactus `needle` | `--model whistle.cact --audio jfk.wav --audio-language en` | the same sentence as JSON (4.1 s) |
 | transcribe.cpp | `-m moonshine-base-Q8_0.gguf --language en --threads 4 --backend cpu jfk.wav` | the same sentence (1.2 s) |
+| transcribe.cpp worker | `--worker` + `{"action":"load","model_path":"cohere-transcribe-2.0-nano-Q4_K_M.gguf"}` then `{"action":"transcribe","audio_path":"jfk.wav","language":"auto","style":"clean"}` | "Ask not what your country can do for you. Ask what you can do for your country." (~0.6 s, 318 MiB mapped) |
+| transcribe.cpp worker | the same protocol with `cohere-transcribe-2.0-Q4_K_M.gguf` (2B), `style: "clean"` / `"verbatim"`, `language: "auto"` / `"en"` / `"es"` | same sentence, Clean vs Verbatim punctuation differ as expected (~2.7–3.3 s, ~1.3 GB RSS) |
 
 The transcribe.cpp output is the metadata block the app skips plus the
-`text:` line the app takes — the two match exactly.
+`text:` line the app takes — the two match exactly. The worker results were
+measured on the desktop build of the same patched source (4 CPU threads) with
+the exact model files the app downloads.
 
 Three tests keep it that way (`cargo test`):
 
@@ -103,6 +110,8 @@ the bundled engines can really load on a phone:
 | Model | Engine | File | Size |
 |---|---|---|---|
 | **Cactus Whistle 16M** (bundled in the APK) | Cactus needle | `whistle.cact` | 16.9 MB |
+| **Cohere Transcribe 2.0 Nano** (456M, 14 languages, auto-detect, Clean/Verbatim) | transcribe.cpp `cohere_v2` | `cohere-transcribe-2.0-nano-Q4_K_M.gguf` | 319 MB |
+| **Cohere Transcribe 2.0 (2B)** (14 languages, auto-detect, Clean/Verbatim, best accuracy) | transcribe.cpp `cohere_v2` | `cohere-transcribe-2.0-Q4_K_M.gguf` | 1.34 GB |
 | Whisper Tiny EN | whisper.cpp | `ggml-tiny.en-q5_1.bin` | 32 MB |
 | Moonshine Base EN | transcribe.cpp | `moonshine-base-Q8_0.gguf` | 74 MB |
 | SenseVoice Small | transcribe.cpp | `SenseVoiceSmall-Q4_K_M.gguf` | 139 MB |
@@ -266,14 +275,84 @@ bottom-centre ✕ target appears — drop the pill on it and it goes away
 (until the keyboard cycles). Opening QuickSTT again re-arms it
 automatically (`Bubble.onAppForegrounded`).
 
-While QuickSTT Voice Auto-Type is the active keyboard, a compact 56 dp grey
-Squircle bar with **⌨ Keyboard** (switch back to your previous keyboard in one
-tap), **● START / ■ STOP** and **⌫** replaces the stock keyboard on text
-fields. When QuickSTT is *not* the active keyboard, the floating pill still
-works (tap to dictate) and the finished transcript is copied to the clipboard —
-tap the text field and paste. As a fast on-device spot check, Listen →
+## The QuickSTT Keyboard (Gboard-style IME)
+
+Selecting **QuickSTT Keyboard** as the on-screen keyboard replaces the stock
+keyboard with a full custom keyboard that has local speech-to-text built in.
+
+* **Layout** — QWERTY (EN/ES/IT/PT/NL/PL/VI/ZH/JA/KO), AZERTY (FR), QWERTZ
+  (DE), QWERTY+Ñ (ES), Greek, Arabic (RTL letters), and Devanagari (HI).
+  Dedicated `?123` / `=\<` symbol layers with a second page of symbols, an
+  optional number row, and long-press accent/alternate popups for every key.
+* **Typing** — key preview bubbles, haptic + optional click sound, auto-caps
+  and double-space period, 3-slot next-word suggestions with a learned
+  personal dictionary, glide typing over the letter keys, spacebar
+  drag-to-move-cursor, backspace swipe-left to delete a word and hold-to-repeat.
+* **Gboard details** — one-handed mode (left/right with flip/expand rail),
+  compact / normal / tall heights, four themes (Gboard Dark, Gboard Light,
+  AMOLED Black and Slate Mint), dedicated emoji panel with recents/categories,
+  clipboard panel (pinned + history), email/URL context keys (`@`, `/`,
+  `.com`), action-aware Enter key (search/go/send/next/done).
+* **Local STT in the keyboard** — the mic button in the toolbar (or the mic
+  in the suggestion strip) opens the inline **Voice panel**: a pulsing mic orb
+  driven by the real microphone RMS, a 17-bar live waveform, circular loading
+  arcs while the model onloads/transcribes, live partial transcript preview,
+  and the transcript is typed live into the focused field with
+  `InputConnection.setComposingText()` and committed on stop (or discarded
+  with ✕). Space / backspace / enter stay available without leaving the panel.
+* **Models & languages without leaving the keyboard** — the toolbar's model
+  chip opens the in-keyboard **Speech Models** sheet: Cohere Transcribe 2.0
+  Nano and 2B, Cactus Whistle (built in), Whisper, Moonshine, SenseVoice,
+  Canary, Parakeet, Nemotron, Qwen3-ASR, plus any connected Cloud API.
+  Download (with live progress, speed, ETA and Cancel), switch, see what is in
+  RAM, or Free RAM — all inside the keyboard. The language chip and the voice
+  panel's style pill switch the 16 keyboard/STT languages and the Cohere
+  `Clean` / `Verbatim` transcript style.
+* **Quick menu (⊞)** — theme cycle, number row, one-handed mode, glide,
+  suggestions, haptics, height, switch back to the previous keyboard, open
+  the app.
+* **Settings sync** — every keyboard preference is stored in the same
+  `settings.json` as the rest of the app (atomic writes) and synced live both
+  ways between the Slint dashboard and the keyboard.
+
+While QuickSTT Keyboard is active, the floating pill stays out of the way
+(`Bubble.onImeActive`). When QuickSTT is *not* the active keyboard, the
+floating pill still works (tap to dictate) and the finished transcript is
+copied to the clipboard — tap the text field and paste. **Keyboard Playground**
+(`KeyboardPlaygroundActivity`, opened from the dashboard) is a native EditText
+test screen that shows whether the IME is enabled/selected and lets you start
+typing or dictating immediately. As a fast on-device spot check, Listen →
 **Send test line to the focused text box** types `QuickSTT ✓ — typing works.`
 through the same path.
+
+### The bundled transcribe.cpp engine
+
+`prebuilt/transcribe-cli-arm64-v8a` is transcribe.cpp **v0.6.0** (which adds
+the Cohere Transcribe 2.0 `cohere_v2` architecture) plus one small patch,
+kept in `patches/transcribe-cli-worker.patch`: a persistent `--worker` JSON-line
+mode (stdin/stdout) that keeps the GGUF model and session resident in RAM
+across utterances. The app uses that mode for every `transcribe.cpp` model
+(Cohere 2.0 Nano/2B, Moonshine, SenseVoice, Canary, Parakeet, Nemotron,
+Qwen3-ASR); if the worker ever fails, it falls back to a one-shot invocation
+with the same `--language` / `--style` flags.
+
+Rebuild it with the Android NDK (arm64-v8a):
+
+```bash
+git clone https://github.com/handy-computer/transcribe.cpp
+cd transcribe.cpp && git checkout v0.6.0 && git apply ../android/patches/transcribe-cli-worker.patch
+cmake -S . -B build-android -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_NATIVE=OFF -DTRANSCRIBE_USE_OPENMP=OFF -DTRANSCRIBE_BUILD_TESTS=OFF \
+  -DTRANSCRIBE_BUILD_TOOLS=OFF -DTRANSCRIBE_BUILD_EXAMPLES=ON -DTRANSCRIBE_VULKAN=OFF -DGGML_CURL=OFF
+cmake --build build-android --target transcribe-cli -j
+cp build-android/bin/transcribe-cli android/prebuilt/transcribe-cli-arm64-v8a
+```
+
+Both Cohere 2.0 models were run through this exact worker protocol on the
+spoken JFK sample: Nano returns the sentence in ~0.6 s (5× realtime on 4 CPU
+threads); 2B returns it in ~2.7–3.3 s with ~1.3 GB RSS, and `verbatim` vs
+`clean` produce the expected punctuation differences.
 
 ## Four traps that made every button look dead
 
@@ -389,8 +468,26 @@ cd android
 .\build-apk.ps1 -Debug     # debug build, unsigned
 ```
 
+On Linux (and in CI) the same pipeline is available as a shell script:
+
+```bash
+cd android
+ANDROID_HOME=/path/to/sdk ANDROID_NDK_ROOT=/path/to/ndk ./build-apk.sh
+# -> target/dex-linux/quickstt-android.apk
+```
+
+It picks the newest installed platform and build-tools, compiles every
+`java/ai/quickstt/app/*.java` helper, and signs with `quickstt-release.jks`
+(or `$QS_KEYSTORE`; when neither exists it generates a throwaway key so the
+APK is installable for local testing).
+
 The steps are: `javac` → `d8` → `cargo apk build` → add `classes.dex` →
 `zipalign -p 4` → `apksigner sign`.
+
+> **JDK 21 + build-tools:** Slint's Android backend runs `d8` while building.
+> The `d8` shipped in build-tools 34.0.0 crashes on JDK 21 class files
+> (NullPointerException in R8); install build-tools **35.0.0** (or newer) and
+> the build script picks it automatically. JDK 17 works with 34.0.0.
 
 `ANDROID_HOME` must point at the **SDK root** (not `platform-tools`); the
 script finds the SDK itself and only uses the environment variable when it

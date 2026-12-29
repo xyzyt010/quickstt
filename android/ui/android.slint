@@ -1,5 +1,5 @@
-// QuickSTT — Android
-// #121212 Dark grey + blue accent · squircle · near-typography · portrait-locked.
+// QuickSTT — Android Keyboard + Local STT Studio
+// Material 3 / Gboard Dark aesthetic (#111318 / #1B1E26 / #A8C7FA) · Portrait-locked.
 
 export struct Turn {
     id: string,
@@ -30,23 +30,26 @@ export struct ModelItem {
     loaded: bool,
     ram-status: string,
     engine: string,
+    badge: string,
+    supports-style: bool,
+    ram-hint: string,
 }
 
-// ── Building blocks ─────────────────────────────────────────────────────────
+// ── Design Tokens & Building Blocks ─────────────────────────────────────────
 
 component StatusDot inherits Rectangle {
     in property <bool> active;
     in property <bool> recording: false;
-    width: 8px;
-    height: 8px;
-    border-radius: 4px;
-    background: root.recording ? #EF4444 : (root.active ? #FFFFFF : #4E4E4E);
+    width: 9px;
+    height: 9px;
+    border-radius: 4.5px;
+    background: root.recording ? #F28B82 : (root.active ? #81C995 : #5F6368);
 }
 
 component RoundSpinner inherits Rectangle {
     in property <float> phase: 0.0;
-    in property <color> tint: #F5F5F5;
-    in property <color> track: #2E2E2E;
+    in property <color> tint: #A8C7FA;
+    in property <color> track: #2D313D;
     width: 20px;
     height: 20px;
     background: transparent;
@@ -61,7 +64,7 @@ component RoundSpinner inherits Rectangle {
     }
 
     for seg[idx] in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] : Rectangle {
-        property <angle> ang: (root.phase * 360deg) - (idx * 22deg);
+        property <angle> ang: (root.phase * 360deg) - (idx * 24deg);
         property <length> rad: (parent.width / 2) - 1.5px;
         width: 3px;
         height: 3px;
@@ -69,7 +72,7 @@ component RoundSpinner inherits Rectangle {
         x: (parent.width / 2) + Math.cos(ang) * rad - (self.width / 2);
         y: (parent.height / 2) + Math.sin(ang) * rad - (self.height / 2);
         background: root.tint;
-        opacity: 1.0 - (idx * 0.085);
+        opacity: 1.0 - (idx * 0.09);
     }
 }
 
@@ -80,11 +83,11 @@ component Body inherits Text {
 
 component ProgressBar inherits Rectangle {
     in property <float> progress: 0.0;
-    height: 6px;
-    border-radius: 3px;
-    background: #141414;
+    height: 7px;
+    border-radius: 3.5px;
+    background: #12141A;
     border-width: 1px;
-    border-color: #262626;
+    border-color: #2A2E39;
     clip: true;
 
     Rectangle {
@@ -92,23 +95,22 @@ component ProgressBar inherits Rectangle {
         y: 0px;
         width: parent.width * Math.max(0.0, Math.min(1.0, root.progress));
         height: parent.height;
-        border-radius: 3px;
-        background: @linear-gradient(90deg, #9A9A9A 0%, #FFFFFF 100%);
+        border-radius: 3.5px;
+        background: @linear-gradient(90deg, #7CACF8 0%, #A8C7FA 100%);
     }
 }
 
 component IconWave inherits Rectangle {
-    in property <color> tint: #FFFFFF;
-    in property <float> spread: 1.0;
+    in property <color> tint: #A8C7FA;
     width: 20px;
     height: 20px;
     background: transparent;
 
-    Rectangle { x: 2px;  y: 8px - root.spread * 0px; width: 2.2px; height: 5px; border-radius: 1.1px; background: root.tint; }
-    Rectangle { x: 6px;  y: 5px;  width: 2.2px; height: 11px; border-radius: 1.1px; background: root.tint; }
-    Rectangle { x: 10px; y: 2px;  width: 2.2px; height: 17px; border-radius: 1.1px; background: root.tint; }
-    Rectangle { x: 14px; y: 5px;  width: 2.2px; height: 11px; border-radius: 1.1px; background: root.tint; }
-    Rectangle { x: 18px; y: 8px;  width: 2.2px; height: 5px; border-radius: 1.1px; background: root.tint; }
+    Rectangle { x: 2px;  y: 8px; width: 2.2px; height: 5px;  border-radius: 1.1px; background: root.tint; }
+    Rectangle { x: 6px;  y: 5px; width: 2.2px; height: 11px; border-radius: 1.1px; background: root.tint; }
+    Rectangle { x: 10px; y: 2px; width: 2.2px; height: 17px; border-radius: 1.1px; background: root.tint; }
+    Rectangle { x: 14px; y: 5px; width: 2.2px; height: 11px; border-radius: 1.1px; background: root.tint; }
+    Rectangle { x: 18px; y: 8px; width: 2.2px; height: 5px;  border-radius: 1.1px; background: root.tint; }
 }
 
 component IconList inherits Rectangle {
@@ -146,22 +148,22 @@ component Toggle inherits Rectangle {
     in-out property <bool> on;
     callback toggled();
 
-    width: 46px;
-    height: 26px;
-    border-radius: 9px;
-    background: root.on ? #F5F5F5 : #262626;
+    width: 48px;
+    height: 28px;
+    border-radius: 14px;
+    background: root.on ? #A8C7FA : #262933;
     border-width: 1px;
-    border-color: root.on ? #FFFFFF : #3A3A3A;
+    border-color: root.on ? #A8C7FA : #3B3F4D;
 
     Rectangle {
-        width: 19px;
-        height: 19px;
+        width: 20px;
+        height: 20px;
         y: 3px;
         x: root.on ? 23px : 3px;
-        border-radius: 6px;
-        background: root.on ? #000000 : #FFFFFF;
+        border-radius: 10px;
+        background: root.on ? #062E6F : #C4C7D0;
 
-        animate x { duration: 180ms; easing: ease-out; }
+        animate x { duration: 160ms; easing: ease-out; }
     }
 
     TouchArea {
@@ -176,36 +178,34 @@ component ActionButton inherits Rectangle {
     in property <bool> primary: true;
     in property <bool> enabled: true;
     in property <bool> destructive: false;
-    // Kept for call-site compatibility; the desktop theme has one primary
-    // style (white on black), so this no longer changes the colours.
     in property <bool> blue: false;
     callback clicked();
 
-    min-height: 48px;
-    border-radius: 10px;
+    min-height: 46px;
+    border-radius: 14px;
     border-width: 1px;
     border-color: !root.enabled
-        ? #262626
+        ? #252831
         : (root.destructive
-            ? #522226
-            : (root.primary ? #FFFFFF : #333333));
+            ? #5C2B29
+            : (root.primary ? #A8C7FA : #323642));
     background: !root.enabled
-        ? #141414
+        ? #161820
         : (root.destructive
-            ? #33181B
-            : (root.primary ? #F5F5F5 : #141414));
+            ? #3B1E1D
+            : (root.primary ? #A8C7FA : #20232C));
 
     Text {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        font-size: 12px;
+        font-size: 12.5px;
         font-weight: 700;
         color: !root.enabled
-            ? #525252
+            ? #5C606B
             : (root.destructive
-                ? #FCA5A5
-                : (root.primary ? #000000 : #F5F5F5));
+                ? #F28B82
+                : (root.primary ? #062E6F : #E8EAED));
         horizontal-alignment: center;
         vertical-alignment: center;
         overflow: elide;
@@ -218,35 +218,34 @@ component ActionButton inherits Rectangle {
         clicked => { root.clicked(); }
     }
 
-    opacity: ta.pressed ? 0.82 : 1.0;
-    animate opacity { duration: 120ms; easing: ease-out; }
+    opacity: ta.pressed ? 0.80 : 1.0;
+    animate opacity { duration: 110ms; easing: ease-out; }
 }
 
 component Badge inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
+    in property <bool> accent: false;
 
     height: 20px;
     width: label.preferred-width + 14px;
-    border-radius: 6px;
-    background: root.active ? #1A1A1A : #242424;
+    border-radius: 10px;
+    background: root.accent ? #233859 : (root.active ? #1D3529 : #242731);
     border-width: 1px;
-    border-color: root.active ? #F5F5F5 : #303030;
+    border-color: root.accent ? #669DF6 : (root.active ? #4F9A69 : #323642);
 
     label := Text {
         width: parent.width;
         height: parent.height;
         text: root.text;
-        font-size: 10px;
+        font-size: 9.5px;
         font-weight: 700;
-        color: root.active ? #EDEDED : #A3A3A3;
+        color: root.accent ? #A8C7FA : (root.active ? #81C995 : #A6ABB8);
         horizontal-alignment: center;
         vertical-alignment: center;
     }
 }
 
-// Desktop-style dropdown: closed chevron points down, expanded points up
-// (160ms ease-out rotation). Used for model / language / offload pickers.
 component ChevronDropdown inherits Rectangle {
     in property <[string]> options;
     in property <string> placeholder: "Select";
@@ -254,22 +253,22 @@ component ChevronDropdown inherits Rectangle {
     in-out property <bool> expanded: false;
     callback picked(int);
 
-    min-height: 48px;
-    border-radius: 10px;
-    background: #0E0E0E;
+    min-height: 46px;
+    border-radius: 14px;
+    background: #171920;
     border-width: 1px;
-    border-color: #262626;
+    border-color: root.expanded ? #A8C7FA : #2A2E39;
 
     VerticalLayout {
         width: parent.width;
 
         Rectangle {
-            height: 48px;
+            height: 46px;
             background: transparent;
 
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
+                padding-left: 14px;
+                padding-right: 14px;
                 spacing: 8px;
 
                 Text {
@@ -277,7 +276,7 @@ component ChevronDropdown inherits Rectangle {
                         ? root.options[root.selected-index] : root.placeholder;
                     font-size: 13px;
                     font-weight: 600;
-                    color: #F5F5F5;
+                    color: #F1F3F9;
                     vertical-alignment: center;
                     horizontal-alignment: left;
                     horizontal-stretch: 1;
@@ -287,10 +286,10 @@ component ChevronDropdown inherits Rectangle {
                 Text {
                     text: "⌄";
                     font-size: 16px;
-                    color: #9A9A9A;
+                    color: #A8C7FA;
                     vertical-alignment: center;
                     transform-rotation: root.expanded ? 180deg : 0deg;
-                    animate transform-rotation { duration: 160ms; easing: ease-out; }
+                    animate transform-rotation { duration: 150ms; easing: ease-out; }
                 }
             }
 
@@ -306,16 +305,17 @@ component ChevronDropdown inherits Rectangle {
             padding-bottom: 6px;
 
             for opt[i] in root.options : Rectangle {
-                height: 44px;
-                background: i == root.selected-index ? #141414 : transparent;
+                height: 42px;
+                background: i == root.selected-index ? #233859 : transparent;
 
                 Text {
-                    x: 12px;
-                    width: parent.width - 24px;
+                    x: 14px;
+                    width: parent.width - 28px;
                     height: parent.height;
                     text: opt;
                     font-size: 13px;
-                    color: i == root.selected-index ? #FFFFFF : #C9C9C9;
+                    font-weight: i == root.selected-index ? 700 : 400;
+                    color: i == root.selected-index ? #D3E3FD : #CFD3DC;
                     vertical-alignment: center;
                     horizontal-alignment: left;
                     overflow: elide;
@@ -337,12 +337,12 @@ component ChevronDropdown inherits Rectangle {
 
 component Card inherits Rectangle {
     in property <bool> highlighted: false;
-    border-radius: 10px;
-    background: root.highlighted ? #141414 : #0E0E0E;
+    border-radius: 16px;
+    background: root.highlighted ? #1F2430 : #1A1D24;
     border-width: 1px;
-    border-color: root.highlighted ? #F5F5F5 : #262626;
+    border-color: root.highlighted ? #A8C7FA : #282C36;
 
-    animate border-color { duration: 200ms; }
+    animate border-color { duration: 180ms; }
 }
 
 component NavItem inherits Rectangle {
@@ -361,22 +361,32 @@ component NavItem inherits Rectangle {
         spacing: 3px;
 
         Rectangle {
-            width: 22px;
-            height: 22px;
+            width: 52px;
+            height: 28px;
             x: (parent.width - self.width) / 2;
-            background: transparent;
+            border-radius: 14px;
+            background: root.active ? #233859 : transparent;
+            animate background { duration: 160ms; }
 
-            if root.icon == 0 : IconWave    { tint: root.active ? #FFFFFF : #7A7A7A; }
-            if root.icon == 1 : IconList    { tint: root.active ? #FFFFFF : #7A7A7A; }
-            if root.icon == 2 : IconLayers  { tint: root.active ? #FFFFFF : #7A7A7A; }
-            if root.icon == 3 : IconSliders { tint: root.active ? #FFFFFF : #7A7A7A; }
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                x: 16px;
+                y: 4px;
+                background: transparent;
+
+                if root.icon == 0 : IconWave    { tint: root.active ? #A8C7FA : #8E93A1; }
+                if root.icon == 1 : IconList    { tint: root.active ? #A8C7FA : #8E93A1; }
+                if root.icon == 2 : IconLayers  { tint: root.active ? #A8C7FA : #8E93A1; }
+                if root.icon == 3 : IconSliders { tint: root.active ? #A8C7FA : #8E93A1; }
+            }
         }
 
         Text {
             text: root.label;
-            font-size: 10px;
+            font-size: 10.5px;
             font-weight: root.active ? 700 : 500;
-            color: root.active ? #F5F5F5 : #7A7A7A;
+            color: root.active ? #D3E3FD : #8E93A1;
             horizontal-alignment: center;
         }
     }
@@ -385,17 +395,6 @@ component NavItem inherits Rectangle {
         width: parent.width;
         height: parent.height;
         clicked => { root.picked(); }
-    }
-
-    Rectangle {
-        x: (parent.width - 24px) / 2;
-        y: 2px;
-        width: 24px;
-        height: 2.5px;
-        border-radius: 1.25px;
-        background: root.active ? #FFFFFF : transparent;
-
-        animate background { duration: 160ms; }
     }
 }
 
@@ -407,16 +406,16 @@ component TurnRow inherits Rectangle {
     callback copy-clicked();
     callback delete-clicked();
 
-    min-height: 52px;
+    min-height: 56px;
     background: transparent;
 
     HorizontalLayout {
         width: parent.width;
-        padding-left: 4px;
+        padding-left: 6px;
         padding-right: 4px;
-        padding-top: 5px;
-        padding-bottom: 5px;
-        spacing: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
 
         VerticalLayout {
             horizontal-stretch: 1;
@@ -425,15 +424,16 @@ component TurnRow inherits Rectangle {
 
             Body {
                 text: root.text;
-                font-size: 13px;
-                color: #F5F5F5;
+                font-size: 13.5px;
+                color: #F1F3F9;
             }
 
             Text {
-                text: "\{root.when} · \{root.seconds}s";
+                text: "\{root.when} · \{root.seconds}s" + (root.model != "" ? " · \{root.model}" : "");
                 font-size: 10px;
-                color: #7A7A7A;
+                color: #8E93A1;
                 horizontal-alignment: left;
+                overflow: elide;
             }
         }
 
@@ -441,7 +441,7 @@ component TurnRow inherits Rectangle {
             text: "Copy";
             font-size: 11px;
             font-weight: 700;
-            color: #A3A3A3;
+            color: #A8C7FA;
             vertical-alignment: center;
             min-width: 46px;
 
@@ -456,9 +456,9 @@ component TurnRow inherits Rectangle {
             text: "✕";
             font-size: 12px;
             font-weight: 700;
-            color: #A3A3A3;
+            color: #8E93A1;
             vertical-alignment: center;
-            min-width: 48px;
+            min-width: 40px;
             horizontal-alignment: center;
 
             TouchArea {
@@ -470,187 +470,37 @@ component TurnRow inherits Rectangle {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-//  Onboarding primitives
-// ────────────────────────────────────────────────────────────────────────────
+// ── Onboarding Primitives ───────────────────────────────────────────────────
 
 component Dot inherits Rectangle {
     in property <bool> active;
-    width: root.active ? 18px : 7px;
+    width: root.active ? 22px : 7px;
     height: 7px;
     border-radius: 3.5px;
-    background: root.active ? #FFFFFF : #333333;
+    background: root.active ? #A8C7FA : #323642;
 
-    animate width { duration: 240ms; easing: ease-out; }
-    animate background { duration: 240ms; }
+    animate width { duration: 220ms; easing: ease-out; }
+    animate background { duration: 220ms; }
 }
 
 component HeroGlow inherits Rectangle {
     width: 190px;
     height: 190px;
-    border-radius: 44px;
-    background: @radial-gradient(circle, #242424 0%, #181818 100%);
+    border-radius: 48px;
+    background: @radial-gradient(circle, #233859 0%, #151820 100%);
 
     Rectangle {
         width: 150px;
         height: 150px;
         x: 20px;
         y: 20px;
-        border-radius: 34px;
-        background: @linear-gradient(135deg, #202020 0%, #161616 100%);
+        border-radius: 36px;
+        background: @linear-gradient(135deg, #1E2433 0%, #141720 100%);
         border-width: 1px;
-        border-color: #2E2E2E;
+        border-color: #364561;
     }
 }
 
-// ─── Hero: ambient floating squircle with live wave bars ───────────────────
-component HeroPill inherits Rectangle {
-    in property <float> phase: 0.0;
-    width: 150px;
-    height: 150px;
-    background: transparent;
-
-    // Soft orbit rings
-    Rectangle { width: 118px; height: 118px; x: 16px; y: 16px; border-radius: 59px; border-width: 1px; border-color: #2E2E2E; }
-    Rectangle { width: 82px;  height: 82px;  x: 34px; y: 34px; border-radius: 41px; border-width: 1px; border-color: #363636; }
-
-    // The pill, floating above a window
-    Rectangle {
-        width: 92px;
-        height: 26px;
-        x: 29px;
-        y: 36px;
-        border-radius: 11px;
-        background: #242424;
-
-        for i in [0, 1, 2, 3, 4, 5, 6] : Rectangle {
-            property <angle> t: root.phase * 360deg + i * 33deg;
-            width: 3.2px;
-            height: 7px + Math.sin(t) * 6px + 7px;
-            border-radius: 1.6px;
-            x: 14px + i * 9.6px;
-            y: (parent.height - self.height) / 2;
-            background: #FFFFFF;
-        }
-    }
-
-    // App window beneath
-    Rectangle {
-        width: 104px;
-        height: 52px;
-        x: 23px;
-        y: 74px;
-        border-radius: 12px;
-        background: #1C1C1C;
-        border-width: 1px;
-        border-color: #2E2E2E;
-
-        Rectangle { width: 66px; height: 6px; x: 10px; y: 12px; border-radius: 3px; background: #363636; }
-        Rectangle { width: 84px; height: 6px; x: 10px; y: 26px; border-radius: 3px; background: #2E2E2E; }
-        Rectangle { width: 48px; height: 6px; x: 10px; y: 40px; border-radius: 3px; background: #2E2E2E; }
-    }
-}
-
-// ─── Hero: microphone with ripples ───────────────────────────────────────────
-component HeroMic inherits Rectangle {
-    in property <float> phase: 0.0;
-    width: 150px;
-    height: 150px;
-    background: transparent;
-
-    Rectangle {
-        width: 128px;
-        height: 128px;
-        x: 11px;
-        y: 11px;
-        border-radius: 64px;
-        border-width: 1px;
-        border-color: #2E2E2E;
-    }
-    Rectangle {
-        width: 92px;
-        height: 92px;
-        x: 29px;
-        y: 29px;
-        border-radius: 46px;
-        background: #1E1E1E;
-        border-width: 1px;
-        border-color: #363636;
-    }
-
-    // Mic capsule
-    Rectangle {
-        width: 21px;
-        height: 33px;
-        x: 64px;
-        y: 45px;
-        border-radius: 10.5px;
-        background: #F5F5F5;
-    }
-    // Cradle
-    Rectangle {
-        width: 35px;
-        height: 17px;
-        x: 57px;
-        y: 70px;
-        border-radius: 16px;
-        background: transparent;
-        border-width: 3px;
-        border-color: #A3A3A3;
-    }
-    Rectangle { width: 3px; height: 11px; x: 73px; y: 86px; background: #A3A3A3; }
-    Rectangle { width: 19px; height: 3px; x: 65px; y: 97px; border-radius: 1.5px; background: #A3A3A3; }
-
-    // Live ripple, expanding from the mic and fading
-    Rectangle {
-        width: 46px;
-        height: 46px;
-        x: 52px;
-        y: 37px;
-        border-radius: 23px;
-        border-width: 2px;
-        border-color: #FFFFFF;
-        opacity: 0.25 + 0.35 * Math.sin(root.phase * 360deg);
-    }
-}
-
-// ─── Hero: floating overlay pill above stacked windows ──────────────────────
-component HeroStack inherits Rectangle {
-    in property <float> phase: 0.0;
-    width: 150px;
-    height: 150px;
-    background: transparent;
-
-    Rectangle { width: 96px; height: 54px; x: 30px; y: 84px; border-radius: 13px; background: #1E1E1E; border-width: 1px; border-color: #2E2E2E; }
-    Rectangle { width: 96px; height: 54px; x: 18px; y: 62px; border-radius: 13px; background: #242424; border-width: 1px; border-color: #2E2E2E; }
-    Rectangle { width: 96px; height: 54px; x: 40px; y: 40px; border-radius: 13px; background: #181818; border-width: 1px; border-color: #FFFFFF; }
-
-    // Floating pill with ✓ and ✕ glyphs
-    Rectangle {
-        width: 88px;
-        height: 22px;
-        x: 31px;
-        y: 22px;
-        border-radius: 9px;
-        background: #242424;
-        border-width: 1px;
-        border-color: #FFFFFF;
-
-        Text {
-            width: 50px;
-            height: parent.height;
-            x: 26px;
-            text: "✕   ✓";
-            font-size: 11px;
-            font-weight: 700;
-            color: #FFFFFF;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-    }
-}
-
-// ─── Hero: keyboard with glowing spacebar + cursor ──────────────────────────
 component HeroKeyboard inherits Rectangle {
     in property <float> phase: 0.0;
     width: 150px;
@@ -661,52 +511,71 @@ component HeroKeyboard inherits Rectangle {
         width: 138px;
         height: 84px;
         x: 6px;
-        y: 52px;
-        border-radius: 15px;
-        background: #1E1E1E;
+        y: 44px;
+        border-radius: 16px;
+        background: #1B1D24;
         border-width: 1px;
-        border-color: #2E2E2E;
+        border-color: #3B4457;
 
         for row in [0, 1, 2] : HorizontalLayout {
-            x: 12px;
-            y: 9px + row * 16px;
+            x: 10px;
+            y: 12px + row * 16px;
             height: 11px;
-            spacing: 5px;
+            spacing: 4px;
 
             for key in [0, 1, 2, 3, 4, 5, 6, 7] : Rectangle {
-                width: 11px;
+                width: 11.5px;
                 height: 11px;
                 border-radius: 3px;
-                background: #2E2E2E;
+                background: #2F3441;
             }
         }
 
-        // Spacebar
         Rectangle {
             width: 74px;
             height: 11px;
             x: 32px;
-            y: 58px;
-            border-radius: 3px;
-            background: #F5F5F5;
+            y: 61px;
+            border-radius: 5.5px;
+            background: #A8C7FA;
         }
     }
 
-    // Cursor dot pulsing above the spacebar
     Rectangle {
-        width: 8px;
-        height: 8px;
-        x: 70px;
-        y: 26px;
-        border-radius: 4px;
-        background: #FFFFFF;
-        opacity: 0.5 + 0.5 * Math.sin(root.phase * 360deg * 2);
-
-        animate opacity { duration: 600ms; easing: ease-in-out; }
+        width: 24px;
+        height: 24px;
+        x: 63px;
+        y: 14px;
+        border-radius: 12px;
+        background: #A8C7FA;
+        opacity: 0.45 + 0.55 * Math.sin(root.phase * 360deg * 1.5);
     }
 }
 
-// ─── Hero: chip with lightning-style RAM glyph ───────────────────────────────
+component HeroMic inherits Rectangle {
+    in property <float> phase: 0.0;
+    width: 150px;
+    height: 150px;
+    background: transparent;
+
+    Rectangle { width: 124px; height: 124px; x: 13px; y: 13px; border-radius: 62px; border-width: 1px; border-color: #2D3D59; }
+    Rectangle { width: 90px;  height: 90px;  x: 30px; y: 30px; border-radius: 45px; background: #233859; }
+    Rectangle { width: 20px;  height: 32px;  x: 65px; y: 46px; border-radius: 10px; background: #A8C7FA; }
+    Rectangle { width: 34px;  height: 16px;  x: 58px; y: 72px; border-radius: 15px; background: transparent; border-width: 3px; border-color: #A8C7FA; }
+    Rectangle { width: 3px;   height: 10px;  x: 73.5px; y: 88px; background: #A8C7FA; }
+    Rectangle { width: 18px;  height: 3px;   x: 66px; y: 98px; border-radius: 1.5px; background: #A8C7FA; }
+}
+
+component HeroStack inherits Rectangle {
+    in property <float> phase: 0.0;
+    width: 150px;
+    height: 150px;
+    background: transparent;
+    Rectangle { width: 96px; height: 52px; x: 24px; y: 76px; border-radius: 13px; background: #1D222E; border-width: 1px; border-color: #32394A; }
+    Rectangle { width: 96px; height: 52px; x: 34px; y: 50px; border-radius: 13px; background: #232A3A; border-width: 1px; border-color: #A8C7FA; }
+    IconWave { x: 65px; y: 66px; tint: #A8C7FA; }
+}
+
 component HeroModel inherits Rectangle {
     in property <float> phase: 0.0;
     width: 150px;
@@ -714,36 +583,60 @@ component HeroModel inherits Rectangle {
     background: transparent;
 
     Rectangle {
-        width: 98px;
-        height: 98px;
-        x: 26px;
-        y: 26px;
-        border-radius: 24px;
-        background: #1E1E1E;
-        border-width: 1px;
-        border-color: #FFFFFF;
+        width: 104px;
+        height: 104px;
+        x: 23px;
+        y: 23px;
+        border-radius: 26px;
+        background: #1C2332;
+        border-width: 1.5px;
+        border-color: #A8C7FA;
     }
 
-    IconLayers { x: 62px; y: 42px; tint: #FFFFFF; width: 26px; height: 26px; }
+    IconLayers { x: 62px; y: 46px; tint: #A8C7FA; width: 26px; height: 26px; }
 
     Rectangle {
-        width: 52px;
-        height: 15px;
-        x: 49px;
+        width: 78px;
+        height: 18px;
+        x: 36px;
         y: 84px;
-        border-radius: 7.5px;
-        background: #1A1A1A;
+        border-radius: 9px;
+        background: #233859;
 
         Text {
             width: parent.width;
             height: parent.height;
-            text: "READY";
+            text: "COHERE 2.0";
             font-size: 9px;
             font-weight: 700;
-            color: #EDEDED;
+            color: #A8C7FA;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
+    }
+}
+
+component SettingToggleRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> checked;
+    callback toggled();
+
+    spacing: 12px;
+    min-height: 34px;
+
+    Text {
+        text: root.label;
+        font-size: 13.5px;
+        font-weight: 500;
+        color: #E8EAED;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        overflow: elide;
+    }
+
+    Toggle {
+        on: root.checked;
+        toggled => { root.toggled(); }
     }
 }
 
@@ -752,8 +645,8 @@ component HeroModel inherits Rectangle {
 // ══════════════════════════════════════════════════════════════════════════════
 
 export component AppWindow inherits Window {
-    title: "QuickSTT";
-    background: #000000;
+    title: "QuickSTT Keyboard";
+    background: #111318;
     default-font-size: 14px;
     preferred-width: 412px;
     preferred-height: 760px;
@@ -783,9 +676,6 @@ export component AppWindow inherits Window {
     in-out property <bool> auto-type-ok: false;
     in-out property <bool> ime-enabled: false;
     in-out property <bool> accessibility-ok: false;
-    // Core builds strip the accessibility service from the manifest; the
-    // A Rust-side flag lets the UI show a clear message
-    // instead of an enable button that would open an empty settings list.
     in-out property <bool> companion-in-build: true;
     in-out property <bool> live-mode: true;
     in-out property <bool> busy: false;
@@ -800,7 +690,7 @@ export component AppWindow inherits Window {
     in-out property <bool> battery-ok: false;
     in-out property <bool> show-onboarding: false;
     in-out property <int> onboarding-page: 0;
-    in property <[string]> tabs: ["Listen", "History", "Models", "Settings"];
+    in property <[string]> tabs: ["Keyboard", "History", "Models", "Settings"];
 
     in-out property <[Turn]> turns: [];
     in-out property <[ModelItem]> models: [];
@@ -812,10 +702,26 @@ export component AppWindow inherits Window {
     in-out property <bool> using-api: false;
     in-out property <string> active-api-label: "";
     in-out property <bool> history-enabled: true;
-    in-out property <int> language-index: 0;
+    in-out property <int> language-index: 1;
     in-out property <[string]> language-names: [];
     in-out property <int> offload-index: 1;
     in-out property <[string]> offload-options: [];
+
+    // Keyboard & Cohere 2.0 properties
+    in-out property <[string]> kb-theme-names: [];
+    in-out property <int> kb-theme-index: 0;
+    in-out property <[string]> kb-height-names: [];
+    in-out property <int> kb-height-index: 1;
+    in-out property <[string]> style-names: [];
+    in-out property <int> style-index: 0;
+    in-out property <bool> kb-number-row: true;
+    in-out property <bool> kb-haptics: true;
+    in-out property <bool> kb-sound: false;
+    in-out property <bool> kb-auto-caps: true;
+    in-out property <bool> kb-double-space: true;
+    in-out property <bool> kb-glide: true;
+    in-out property <bool> kb-suggestions: true;
+    in-out property <string> device-ram-label: "";
 
     callback toggle-record();
     callback pick-model(int);
@@ -827,6 +733,7 @@ export component AppWindow inherits Window {
     callback request-battery-exemption();
     callback grant-mic();
     callback download-model();
+    callback cancel-download();
     callback uninstall-model(int);
     callback onload-model(int);
     callback offload-model();
@@ -837,6 +744,7 @@ export component AppWindow inherits Window {
     callback toggle-live-mode();
     callback open-auto-type-settings();
     callback open-accessibility-settings();
+    callback open-playground();
     callback type-into-app();
     callback share-text();
     callback copy-turn(string);
@@ -850,6 +758,16 @@ export component AppWindow inherits Window {
     callback toggle-history();
     callback pick-offload(int);
     callback pick-language(int);
+    callback pick-kb-theme(int);
+    callback pick-kb-height(int);
+    callback pick-style(int);
+    callback toggle-kb-number-row();
+    callback toggle-kb-haptics();
+    callback toggle-kb-sound();
+    callback toggle-kb-auto-caps();
+    callback toggle-kb-double-space();
+    callback toggle-kb-glide();
+    callback toggle-kb-suggestions();
     callback save-api-key(string);
     callback clear-api-key(string);
     callback pick-api-model(string, int);
@@ -857,239 +775,260 @@ export component AppWindow inherits Window {
     callback use-local-models();
 
     Rectangle {
-        background: #000000;
+        background: #111318;
 
         VerticalLayout {
             width: parent.width;
             height: parent.height;
 
-            // ── Content ────────────────────────────────────────────────────
             Rectangle {
                 vertical-stretch: 1;
-                background: #000000;
+                background: #111318;
                 clip: true;
 
-                // ══ TAB 0: LISTEN ═════════════════════════════════════════
-                if root.tab == 0 : VerticalLayout {
+                // ══ TAB 0: KEYBOARD & VOICE STUDIO ════════════════════════
+                if root.tab == 0 : Flickable {
                     width: parent.width;
                     height: parent.height;
-                    alignment: start;
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    padding-top: 14px;
-                    padding-bottom: 10px;
-                    spacing: 12px;
 
-                    // Status strip — one line, silence everywhere else
-                    HorizontalLayout {
-                        height: 24px;
-                        spacing: 8px;
+                    VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 14px;
+                        padding-bottom: 18px;
+                        spacing: 12px;
 
-                        Rectangle {
-                            width: 30px;
-                            height: 48px;
-                            border-radius: 9px;
-                            background: #1C1C1C;
-                            border-width: 1px;
-                            border-color: #2A2A2A;
-                            IconWave { x: 5px; y: 6px; tint: #FFFFFF; }
-                        }
+                        // Header bar
+                        HorizontalLayout {
+                            height: 36px;
+                            spacing: 10px;
 
-                        Text {
-                            text: root.models.length > 0 ? root.models[root.selected-model].name : "QuickSTT";
-                            font-size: 13px;
-                            font-weight: 700;
-                            color: #F5F5F5;
-                            vertical-alignment: center;
-                            horizontal-alignment: left;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
+                            Rectangle {
+                                width: 34px;
+                                height: 34px;
+                                border-radius: 10px;
+                                background: #233859;
+                                border-width: 1px;
+                                border-color: #3D5B8C;
+                                IconWave { x: 7px; y: 7px; tint: #A8C7FA; }
+                            }
 
-                        if (root.model-loading || root.busy) : RoundSpinner {
-                            width: 15px;
-                            height: 15px;
-                            y: 5px;
-                            phase: root.wave-phase;
-                        }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
 
-                        if !(root.model-loading || root.busy) : StatusDot {
-                            y: 8px;
-                            active: root.model-loaded;
-                            recording: root.recording;
-                        }
-                    }
+                                Text {
+                                    text: "QuickSTT Keyboard";
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    color: #F1F3F9;
+                                    horizontal-alignment: left;
+                                }
 
-                    // One-line status (every action reports here; nothing else nags)
-                    Text {
-                        text: root.mic-health != "" ? root.mic-health : root.status-text;
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: root.mic-health != "" ? #FCA5A5 : #9A9A9A;
-                        horizontal-alignment: left;
-                        overflow: elide;
-                        height: 16px;
-                    }
+                                Text {
+                                    text: root.models.length > 0 ? root.models[root.selected-model].name : "On-device STT";
+                                    font-size: 11px;
+                                    color: #9AA0AE;
+                                    horizontal-alignment: left;
+                                    overflow: elide;
+                                }
+                            }
 
-                    // Transcript — the hero (tap to show floating squircle widget & focus)
-                    Card {
-                        highlighted: root.recording || root.busy || root.model-loading;
+                            if (root.model-loading || root.busy) : RoundSpinner {
+                                width: 18px;
+                                height: 18px;
+                                y: 9px;
+                                phase: root.wave-phase;
+                            }
 
-                        probe := TouchArea {
-                            width: parent.width;
-                            height: parent.height;
-                            clicked => {
-                                root.report-tap(probe.mouse-x / 1px, probe.mouse-y / 1px);
-                                root.focus-transcript-box();
+                            if !(root.model-loading || root.busy) : StatusDot {
+                                y: 13px;
+                                active: root.model-loaded;
+                                recording: root.recording;
                             }
                         }
 
-                        VerticalLayout {
-                            width: parent.width;
-                            padding: 16px;
-                            spacing: 12px;
+                        // Hero status / live transcript card (keeps tap probe at y=110)
+                        Card {
+                            highlighted: root.recording || root.busy || root.model-loading;
 
-                            Body {
-                                text: root.live-text == ""
-                                    ? "Tap here or the mic. Speak. Text appears."
-                                    : root.live-text;
-                                font-size: 19px;
-                                font-weight: 500;
-                                color: root.has-text || root.recording ? #F5F5F5 : #7A7A7A;
-                                min-height: 168px;
-                            }
-
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-
-                                ActionButton {
-                                    width: 68px;
-                                    min-height: 48px;
-                                    border-radius: 8px;
-                                    label: "Type";
-                                    primary: true;
-                                    blue: true;
-                                    enabled: root.has-text;
-                                    clicked => { root.type-into-app(); }
-                                }
-
-                                ActionButton {
-                                    width: 68px;
-                                    min-height: 48px;
-                                    border-radius: 8px;
-                                    label: "Copy";
-                                    primary: false;
-                                    enabled: root.has-text;
-                                    clicked => { root.copy-turn(root.live-text); }
-                                }
-
-                                ActionButton {
-                                    width: 68px;
-                                    min-height: 48px;
-                                    border-radius: 8px;
-                                    label: "Share";
-                                    primary: false;
-                                    enabled: root.has-text;
-                                    clicked => { root.share-text(); }
+                            probe := TouchArea {
+                                width: parent.width;
+                                height: parent.height;
+                                clicked => {
+                                    root.report-tap(probe.mouse-x / 1px, probe.mouse-y / 1px);
+                                    root.focus-transcript-box();
                                 }
                             }
+
+                            VerticalLayout {
+                                width: parent.width;
+                                padding: 14px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.mic-health != "" ? root.mic-health : root.status-text;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: root.mic-health != "" ? #F28B82 : #A8C7FA;
+                                        horizontal-alignment: left;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+
+                                    Badge {
+                                        text: root.auto-type-ok ? "IME ACTIVE" : (root.ime-enabled ? "SELECT IME" : "SETUP");
+                                        active: root.auto-type-ok;
+                                        accent: !root.auto-type-ok && root.ime-enabled;
+                                    }
+                                }
+
+                                Body {
+                                    text: root.live-text == ""
+                                        ? "Switch to QuickSTT Keyboard for full Gboard-style typing, glide, emojis, clipboard, 16 languages, and local Cohere 2.0 voice typing."
+                                        : root.live-text;
+                                    font-size: 16px;
+                                    font-weight: 500;
+                                    color: root.has-text || root.recording ? #F1F3F9 : #A0A5B3;
+                                    min-height: 96px;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    ActionButton {
+                                        horizontal-stretch: 1;
+                                        label: root.auto-type-ok
+                                            ? "Switch keyboard"
+                                            : (root.ime-enabled ? "Select QuickSTT Keyboard" : "Enable QuickSTT Keyboard");
+                                        primary: !root.auto-type-ok;
+                                        clicked => { root.open-auto-type-settings(); }
+                                    }
+
+                                    ActionButton {
+                                        width: 114px;
+                                        label: "Try Keyboard";
+                                        primary: root.auto-type-ok;
+                                        clicked => { root.open-playground(); }
+                                    }
+                                }
+                            }
                         }
-                    }
 
-                    // The one big action
-                    ActionButton {
-                        height: 58px;
-                        border-radius: 16px;
-                        label: root.recording
-                            ? "Stop & type"
-                            : (root.model-loading
-                                ? "Loading model…"
-                                : (root.busy ? "Working…" : "Dictate"));
-                        primary: !root.recording;
-                        blue: !root.recording;
-                        destructive: root.recording;
-                        enabled: !root.busy;
-                        clicked => { root.toggle-record(); }
-                    }
-
-                    // Model — name in, RAM out
-                    HorizontalLayout {
-                        spacing: 8px;
-                        height: 36px;
-
-                        if (root.model-loading || root.busy) : RoundSpinner {
-                            width: 14px;
-                            height: 14px;
-                            y: 11px;
-                            phase: root.wave-phase;
-                        }
-
-                        if !(root.model-loading || root.busy) : Rectangle {
-                            width: 14px; height: 14px; y: 11px;
-                            border-radius: 7px;
-                            background: root.model-loaded ? #FFFFFF : #2E2E2E;
-                        }
-
-                        Text {
-                            text: root.model-loading
-                                ? (root.loading-label != "" ? root.loading-label : "Loading…")
-                                : (root.model-loaded ? "In RAM" : "On disk");
-                            font-size: 11px;
-                            font-weight: 600;
-                            color: #A3A3A3;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-
+                        // Voice dictation hero action
                         ActionButton {
-                            width: 86px;
-                            min-height: 48px;
-                            border-radius: 8px;
-                            label: root.model-loaded ? "Offload" : "Onload";
-                            primary: !root.model-loaded;
-                            blue: !root.model-loaded;
-                            enabled: root.model-installed && !root.busy && !root.model-loading;
-                            clicked => {
-                                if root.model-loaded { root.offload-model(); } else { root.onload-model(root.selected-model); }
+                            height: 54px;
+                            border-radius: 18px;
+                            label: root.recording
+                                ? "■  Stop & insert"
+                                : (root.model-loading
+                                    ? "Onloading model…"
+                                    : (root.busy ? "Transcribing…" : "🎙  Dictate now"));
+                            primary: !root.recording;
+                            destructive: root.recording;
+                            enabled: !root.busy;
+                            clicked => { root.toggle-record(); }
+                        }
+
+                        // Quick Copy/Type/Share row when text exists
+                        if root.has-text : HorizontalLayout {
+                            spacing: 8px;
+                            ActionButton { horizontal-stretch: 1; label: "Type"; primary: true; clicked => { root.type-into-app(); } }
+                            ActionButton { horizontal-stretch: 1; label: "Copy"; primary: false; clicked => { root.copy-turn(root.live-text); } }
+                            ActionButton { horizontal-stretch: 1; label: "Share"; primary: false; clicked => { root.share-text(); } }
+                        }
+
+                        // Active Model + RAM control card
+                        Card {
+                            VerticalLayout {
+                                width: parent.width;
+                                padding: 14px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Speech Engine";
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: #F1F3F9;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    Badge {
+                                        text: root.model-loaded ? "IN RAM" : (root.model-loading ? "LOADING" : "ON DISK");
+                                        active: root.model-loaded;
+                                        accent: root.model-loading;
+                                    }
+                                }
+
+                                ChevronDropdown {
+                                    options: root.model-names;
+                                    selected-index: root.model-selected-option;
+                                    placeholder: "Select model";
+                                    picked(idx) => { root.pick-model-option(idx); }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    ActionButton {
+                                        horizontal-stretch: 1;
+                                        label: root.model-loaded ? "Free RAM" : "Warm in RAM";
+                                        primary: false;
+                                        enabled: root.model-installed && !root.busy && !root.model-loading;
+                                        clicked => {
+                                            if root.model-loaded { root.offload-model(); } else { root.onload-model(root.selected-model); }
+                                        }
+                                    }
+
+                                    ActionButton {
+                                        horizontal-stretch: 1;
+                                        label: "Cohere 2.0 & Models →";
+                                        primary: true;
+                                        clicked => { root.nav(2); }
+                                    }
+                                }
                             }
                         }
 
-                        ActionButton {
-                            width: 56px;
-                            min-height: 48px;
-                            border-radius: 8px;
-                            label: "Test";
-                            primary: false;
-                            clicked => { root.test-keyboard(); }
+                        // Quick Language & Style card
+                        Card {
+                            VerticalLayout {
+                                width: parent.width;
+                                padding: 14px;
+                                spacing: 10px;
+
+                                Text {
+                                    text: "Language & Transcript Style";
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: #F1F3F9;
+                                    horizontal-alignment: left;
+                                }
+
+                                ChevronDropdown {
+                                    options: root.language-names;
+                                    selected-index: root.language-index;
+                                    picked(idx) => { root.pick-language(idx); }
+                                }
+
+                                ChevronDropdown {
+                                    options: root.style-names;
+                                    selected-index: root.style-index;
+                                    picked(idx) => { root.pick-style(idx); }
+                                }
+                            }
                         }
-                    }
 
-                    // Model picker — downloaded locals + connected API only (Rust filters)
-                    ChevronDropdown {
-                        options: root.model-names;
-                        selected-index: root.model-selected-option;
-                        placeholder: "Model";
-                        picked(idx) => { root.pick-model-option(idx); }
-                    }
-
-                    // Related destination — Models
-                    Text {
-                        text: "All models & downloads →";
-                        font-size: 12px;
-                        font-weight: 700;
-                        color: #8A8A8A;
-
-                        TouchArea {
-                            width: parent.width;
-                            height: parent.height;
-                            clicked => { root.nav(2); }
-                        }
+                        Rectangle { vertical-stretch: 1; }
                     }
                 }
 
-                // ══ TAB 1: HISTORY ═══════════════════════════════════════
+                // ══ TAB 1: HISTORY ════════════════════════════════════════
                 if root.tab == 1 : Flickable {
                     width: parent.width;
                     height: parent.height;
@@ -1099,25 +1038,22 @@ export component AppWindow inherits Window {
                         alignment: start;
                         padding-left: 16px;
                         padding-right: 16px;
-                        padding-top: 10px;
+                        padding-top: 14px;
                         padding-bottom: 24px;
-                        spacing: 10px;
+                        spacing: 12px;
 
                         HorizontalLayout {
                             spacing: 10px;
-
                             Text {
                                 text: "History";
                                 font-size: 22px;
                                 font-weight: 700;
-                                color: #F5F5F5;
+                                color: #F1F3F9;
                                 horizontal-alignment: left;
                                 horizontal-stretch: 1;
                             }
-
                             if root.turns.length > 0 : ActionButton {
-                                width: 78px;
-                                min-height: 48px;
+                                width: 82px;
                                 label: "Clear";
                                 primary: false;
                                 destructive: true;
@@ -1128,14 +1064,11 @@ export component AppWindow inherits Window {
                         if root.turns.length == 0 : Card {
                             VerticalLayout {
                                 width: parent.width;
-                                padding: 18px;
-                                spacing: 2px;
-
+                                padding: 20px;
                                 Body {
-                                    text: "Nothing yet.";
-                                    font-size: 14px;
-                                    font-weight: 600;
-                                    color: #A3A3A3;
+                                    text: "Dictated turns appear here. Password and incognito fields are never saved.";
+                                    font-size: 13px;
+                                    color: #9AA0AE;
                                 }
                             }
                         }
@@ -1143,7 +1076,7 @@ export component AppWindow inherits Window {
                         if root.turns.length > 0 : Card {
                             VerticalLayout {
                                 width: parent.width;
-                                padding: 6px;
+                                padding: 8px;
                                 spacing: 2px;
 
                                 for t[i] in root.turns : TurnRow {
@@ -1156,10 +1089,12 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+
+                        Rectangle { vertical-stretch: 1; }
                     }
                 }
 
-                // ══ TAB 2: MODELS ════════════════════════════════════════
+                // ══ TAB 2: MODELS (COHERE 2.0 + LOCAL + CLOUD API) ════════
                 if root.tab == 2 : Flickable {
                     width: parent.width;
                     height: parent.height;
@@ -1169,19 +1104,28 @@ export component AppWindow inherits Window {
                         alignment: start;
                         padding-left: 16px;
                         padding-right: 16px;
-                        padding-top: 10px;
+                        padding-top: 14px;
                         padding-bottom: 24px;
                         spacing: 12px;
 
-                        Text {
-                            text: "Models";
-                            font-size: 22px;
-                            font-weight: 700;
-                            color: #F5F5F5;
-                            horizontal-alignment: left;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "Models";
+                                font-size: 22px;
+                                font-weight: 700;
+                                color: #F1F3F9;
+                                horizontal-alignment: left;
+                            }
+                            Text {
+                                text: root.device-ram-label;
+                                font-size: 11px;
+                                color: #8E93A1;
+                                horizontal-alignment: left;
+                            }
                         }
 
-                        // One line: what's resident, and the buttons
+                        // RAM / Engine status bar
                         Card {
                             VerticalLayout {
                                 width: parent.width;
@@ -1190,43 +1134,37 @@ export component AppWindow inherits Window {
 
                                 HorizontalLayout {
                                     spacing: 8px;
-
                                     if (root.model-loading || root.busy) : RoundSpinner {
                                         width: 16px;
                                         height: 16px;
                                         y: 2px;
                                         phase: root.wave-phase;
                                     }
-
                                     Text {
-                                        text: root.model-installed
-                                            ? (root.model-loaded ? "In RAM — ready to dictate" : "On disk — offloaded to save memory")
-                                            : "Not downloaded";
+                                        text: root.model-ram-status != "" ? root.model-ram-status : "Ready";
                                         font-size: 12px;
                                         font-weight: 600;
-                                        color: #CCCCCC;
+                                        color: #CFD3DC;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
+                                        overflow: elide;
                                     }
-
                                     Badge {
                                         text: root.model-loaded ? "RAM" : (root.model-loading ? "LOADING" : "IDLE");
-                                        active: root.model-loaded || root.model-loading;
+                                        active: root.model-loaded;
+                                        accent: root.model-loading;
                                     }
                                 }
 
                                 HorizontalLayout {
                                     spacing: 8px;
-
                                     ActionButton {
                                         horizontal-stretch: 1;
                                         label: "Onload";
                                         primary: true;
-                                        blue: true;
                                         enabled: root.model-installed && !root.busy && !root.model-loading;
                                         clicked => { root.onload-model(root.selected-model); }
                                     }
-
                                     ActionButton {
                                         horizontal-stretch: 1;
                                         label: "Offload";
@@ -1242,17 +1180,16 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 width: parent.width;
                                 padding: 12px;
-                                spacing: 4px;
-
-                                Text {
+                                Body {
                                     text: root.test-result;
                                     font-size: 11px;
-                                    color: #A3A3A3;
+                                    color: #A6ABB8;
                                 }
                             }
                         }
 
                         for m[i] in root.models : Card {
+                            highlighted: (root.selected-model == i && !root.using-api) || m.badge == "COHERE 2.0";
 
                             VerticalLayout {
                                 width: parent.width;
@@ -1260,51 +1197,58 @@ export component AppWindow inherits Window {
                                 spacing: 8px;
 
                                 HorizontalLayout {
-                                    spacing: 8px;
-
+                                    spacing: 6px;
                                     Text {
                                         text: m.name;
-                                        font-size: 14px;
+                                        font-size: 14.5px;
                                         font-weight: 700;
-                                        color: #F5F5F5;
+                                        color: #F1F3F9;
                                         horizontal-stretch: 1;
                                         overflow: elide;
                                     }
 
-                                    Text {
-                                        text: m.installed ? "Downloaded" : "Not downloaded";
-                                        font-size: 10px;
-                                        font-weight: 700;
-                                        color: m.installed ? #EDEDED : #8A8A8A;
-                                        vertical-alignment: center;
+                                    if m.badge != "" : Badge {
+                                        text: m.badge;
+                                        accent: m.badge == "COHERE 2.0" || m.badge == "2B FLAGSHIP";
+                                        active: m.bundled;
                                     }
                                 }
 
                                 Body {
-                                    text: m.detail + " \u{b7} " + m.size;
-                                    font-size: 11px;
-                                    color: #8A8A8A;
+                                    text: m.detail + " · " + m.size + " · " + m.ram-hint;
+                                    font-size: 11.5px;
+                                    color: #9AA0AE;
                                 }
 
                                 if m.ram-status != "" : Text {
                                     text: m.ram-status;
-                                    font-size: 10px;
-                                    color: #8A8A8A;
+                                    font-size: 10.5px;
+                                    color: m.loaded ? #81C995 : #7E8494;
                                     horizontal-alignment: left;
                                     overflow: elide;
                                 }
 
                                 if m.downloading : VerticalLayout {
-                                    spacing: 4px;
+                                    spacing: 6px;
                                     ProgressBar { progress: m.progress; }
 
-                                    Text {
-                                        text: (m.download-info != "" ? m.download-info + "  \u{b7}  " : "") + Math.round(m.progress * 100.0) + "%";
-                                        font-size: 10px;
-                                        font-weight: 700;
-                                        color: #EDEDED;
-                                        horizontal-alignment: right;
-                                        overflow: elide;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: m.download-info;
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            color: #A8C7FA;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        RoundSpinner {
+                                            width: 14px;
+                                            height: 14px;
+                                            y: 2px;
+                                            phase: root.wave-phase;
+                                        }
                                     }
                                 }
 
@@ -1313,34 +1257,34 @@ export component AppWindow inherits Window {
 
                                     if !m.installed && !m.downloading : ActionButton {
                                         horizontal-stretch: 1;
-                                        height: 48px;
+                                        height: 46px;
                                         label: m.bundled ? "Restore" : ("Download · " + m.size);
                                         primary: true;
-                                        blue: true;
                                         enabled: !root.model-downloading;
                                         clicked => { root.pick-model(i); root.download-model(); }
                                     }
 
                                     if m.downloading : ActionButton {
                                         horizontal-stretch: 1;
-                                        height: 48px;
-                                        label: "Working…";
+                                        height: 46px;
+                                        label: "Pause / Cancel";
                                         primary: false;
-                                        enabled: false;
+                                        destructive: true;
+                                        clicked => { root.cancel-download(); }
                                     }
 
                                     if m.installed : ActionButton {
                                         horizontal-stretch: 1;
-                                        height: 48px;
-                                        label: (root.selected-model == i && !root.using-api) ? "Active" : "Use";
+                                        height: 46px;
+                                        label: (root.selected-model == i && !root.using-api) ? "Active ✓" : "Use";
                                         primary: !(root.selected-model == i && !root.using-api);
                                         enabled: !(root.selected-model == i && !root.using-api);
                                         clicked => { root.pick-model(i); }
                                     }
 
                                     if m.installed : ActionButton {
-                                        width: 52px;
-                                        height: 48px;
+                                        width: 56px;
+                                        height: 46px;
                                         label: "Test";
                                         primary: false;
                                         enabled: !root.test-running;
@@ -1348,8 +1292,8 @@ export component AppWindow inherits Window {
                                     }
 
                                     if m.installed && !m.bundled : ActionButton {
-                                        width: 60px;
-                                        height: 48px;
+                                        width: 64px;
+                                        height: 46px;
                                         label: "Delete";
                                         primary: false;
                                         destructive: true;
@@ -1359,12 +1303,12 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        // Cloud API providers — selectable only with a stored key
+                        // Cloud API section
                         Text {
-                            text: "Cloud API";
+                            text: "Cloud API (Optional)";
                             font-size: 16px;
                             font-weight: 700;
-                            color: #F5F5F5;
+                            color: #F1F3F9;
                             horizontal-alignment: left;
                         }
 
@@ -1382,35 +1326,28 @@ export component AppWindow inherits Window {
 
                                 HorizontalLayout {
                                     spacing: 8px;
-
                                     Text {
                                         text: prov.name;
                                         font-size: 14px;
                                         font-weight: 700;
-                                        color: #F5F5F5;
+                                        color: #F1F3F9;
                                         horizontal-stretch: 1;
-                                        overflow: elide;
                                     }
-
-                                    Text {
-                                        text: prov.connected ? "Connected" : "Not connected";
-                                        font-size: 10px;
-                                        font-weight: 700;
-                                        color: prov.connected ? #EDEDED : #8A8A8A;
-                                        vertical-alignment: center;
+                                    Badge {
+                                        text: prov.connected ? "Connected" : "Offline";
+                                        active: prov.connected;
                                     }
                                 }
 
                                 if !prov.connected : HorizontalLayout {
                                     spacing: 8px;
-
                                     Rectangle {
                                         horizontal-stretch: 1;
-                                        height: 48px;
-                                        border-radius: 10px;
-                                        background: #000000;
+                                        height: 46px;
+                                        border-radius: 12px;
+                                        background: #12141A;
                                         border-width: 1px;
-                                        border-color: #262626;
+                                        border-color: #2A2E39;
 
                                         TextInput {
                                             x: 12px;
@@ -1419,23 +1356,23 @@ export component AppWindow inherits Window {
                                             text <=> root.api-key-input;
                                             input-type: password;
                                             font-size: 13px;
-                                            color: #F5F5F5;
+                                            color: #F1F3F9;
                                             vertical-alignment: center;
                                         }
 
                                         if root.api-key-input == "" : Text {
                                             x: 12px;
                                             height: parent.height;
-                                            text: "API key";
+                                            text: "Paste API key";
                                             font-size: 13px;
-                                            color: #7A7A7A;
+                                            color: #6B7080;
                                             vertical-alignment: center;
                                         }
                                     }
 
                                     ActionButton {
-                                        width: 104px;
-                                        height: 48px;
+                                        width: 96px;
+                                        height: 46px;
                                         label: "Connect";
                                         primary: true;
                                         enabled: root.api-key-input != "";
@@ -1450,7 +1387,7 @@ export component AppWindow inherits Window {
                                 }
 
                                 if prov.connected : ActionButton {
-                                    height: 48px;
+                                    height: 44px;
                                     label: "Disconnect " + prov.name;
                                     primary: false;
                                     destructive: true;
@@ -1458,10 +1395,12 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+
+                        Rectangle { vertical-stretch: 1; }
                     }
                 }
 
-                // ══ TAB 3: SETTINGS ══════════════════════════════════════
+                // ══ TAB 3: SETTINGS ═══════════════════════════════════════
                 if root.tab == 3 : Flickable {
                     width: parent.width;
                     height: parent.height;
@@ -1471,87 +1410,76 @@ export component AppWindow inherits Window {
                         alignment: start;
                         padding-left: 16px;
                         padding-right: 16px;
-                        padding-top: 10px;
+                        padding-top: 14px;
                         padding-bottom: 24px;
-                        spacing: 10px;
+                        spacing: 12px;
 
                         Text {
                             text: "Settings";
                             font-size: 22px;
                             font-weight: 700;
-                            color: #F5F5F5;
+                            color: #F1F3F9;
                             horizontal-alignment: left;
                         }
 
+                        // Keyboard Appearance & Layout
                         Card {
                             VerticalLayout {
                                 width: parent.width;
-                                padding-left: 16px;
-                                padding-right: 16px;
-                                padding-top: 12px;
-                                padding-bottom: 12px;
-                                spacing: 12px;
+                                padding: 16px;
+                                spacing: 11px;
 
-                                HorizontalLayout {
-                                    spacing: 12px;
+                                Text { text: "Keyboard Appearance & Layout"; font-size: 14.5px; font-weight: 700; color: #F1F3F9; horizontal-alignment: left; }
 
-                                    Text {
-                                        text: "Pill on text fields";
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        color: #F5F5F5;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-
-                                    Toggle {
-                                        on: root.overlay-enabled;
-                                        toggled => { root.toggle-overlay(); }
-                                    }
+                                Text { text: "Theme"; font-size: 12px; color: #9AA0AE; horizontal-alignment: left; }
+                                ChevronDropdown {
+                                    options: root.kb-theme-names;
+                                    selected-index: root.kb-theme-index;
+                                    picked(idx) => { root.pick-kb-theme(idx); }
                                 }
 
-                                if !root.overlay-ok : ActionButton {
-                                    label: "Allow overlay";
-                                    primary: true;
-                                    blue: true;
-                                    clicked => { root.open-overlay-settings(); }
+                                Text { text: "Keyboard height"; font-size: 12px; color: #9AA0AE; horizontal-alignment: left; }
+                                ChevronDropdown {
+                                    options: root.kb-height-names;
+                                    selected-index: root.kb-height-index;
+                                    picked(idx) => { root.pick-kb-height(idx); }
                                 }
 
-                                HorizontalLayout {
-                                    spacing: 12px;
+                                SettingToggleRow { label: "Number row (1–0)"; checked: root.kb-number-row; toggled => { root.toggle-kb-number-row(); } }
+                                SettingToggleRow { label: "Glide / gesture typing"; checked: root.kb-glide; toggled => { root.toggle-kb-glide(); } }
+                                SettingToggleRow { label: "Smart suggestions & corrections"; checked: root.kb-suggestions; toggled => { root.toggle-kb-suggestions(); } }
+                                SettingToggleRow { label: "Auto-capitalization"; checked: root.kb-auto-caps; toggled => { root.toggle-kb-auto-caps(); } }
+                                SettingToggleRow { label: "Double-space period"; checked: root.kb-double-space; toggled => { root.toggle-kb-double-space(); } }
+                                SettingToggleRow { label: "Haptic keypress vibration"; checked: root.kb-haptics; toggled => { root.toggle-kb-haptics(); } }
+                                SettingToggleRow { label: "Keypress sound"; checked: root.kb-sound; toggled => { root.toggle-kb-sound(); } }
+                            }
+                        }
 
-                                    Text {
-                                        text: "Live typing";
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        color: #F5F5F5;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
+                        // Speech & Memory
+                        Card {
+                            VerticalLayout {
+                                width: parent.width;
+                                padding: 16px;
+                                spacing: 11px;
 
-                                    Toggle {
-                                        on: root.live-mode;
-                                        toggled => { root.toggle-live-mode(); }
-                                    }
+                                Text { text: "Speech-to-Text & Memory"; font-size: 14.5px; font-weight: 700; color: #F1F3F9; horizontal-alignment: left; }
+
+                                Text { text: "Language (Keyboard + STT)"; font-size: 12px; color: #9AA0AE; horizontal-alignment: left; }
+                                ChevronDropdown {
+                                    options: root.language-names;
+                                    selected-index: root.language-index;
+                                    picked(idx) => { root.pick-language(idx); }
                                 }
 
-                                HorizontalLayout {
-                                    spacing: 12px;
-
-                                    Text {
-                                        text: "Free RAM when idle";
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        color: #F5F5F5;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-
-                                    Toggle {
-                                        on: root.auto-offload;
-                                        toggled => { root.toggle-auto-offload(); }
-                                    }
+                                Text { text: "Cohere 2.0 Transcript Style"; font-size: 12px; color: #9AA0AE; horizontal-alignment: left; }
+                                ChevronDropdown {
+                                    options: root.style-names;
+                                    selected-index: root.style-index;
+                                    picked(idx) => { root.pick-style(idx); }
                                 }
+
+                                SettingToggleRow { label: "Live partial typing"; checked: root.live-mode; toggled => { root.toggle-live-mode(); } }
+                                SettingToggleRow { label: "Auto-free RAM when idle"; checked: root.auto-offload; toggled => { root.toggle-auto-offload(); } }
 
                                 if root.auto-offload : ChevronDropdown {
                                     options: root.offload-options;
@@ -1559,36 +1487,13 @@ export component AppWindow inherits Window {
                                     picked(idx) => { root.pick-offload(idx); }
                                 }
 
-                                HorizontalLayout {
-                                    spacing: 12px;
+                                SettingToggleRow { label: "Save dictation history"; checked: root.history-enabled; toggled => { root.toggle-history(); } }
+                                SettingToggleRow { label: "Floating mic pill over apps"; checked: root.overlay-enabled; toggled => { root.toggle-overlay(); } }
 
-                                    Text {
-                                        text: "Save dictation history";
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        color: #F5F5F5;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-
-                                    Toggle {
-                                        on: root.history-enabled;
-                                        toggled => { root.toggle-history(); }
-                                    }
-                                }
-
-                                Text {
-                                    text: "Language";
-                                    font-size: 14px;
-                                    font-weight: 600;
-                                    color: #F5F5F5;
-                                    horizontal-alignment: left;
-                                }
-
-                                ChevronDropdown {
-                                    options: root.language-names;
-                                    selected-index: root.language-index;
-                                    picked(idx) => { root.pick-language(idx); }
+                                if !root.overlay-ok : ActionButton {
+                                    label: "Allow display over apps";
+                                    primary: false;
+                                    clicked => { root.open-overlay-settings(); }
                                 }
 
                                 ActionButton {
@@ -1599,55 +1504,33 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        // System Setup
                         Card {
                             VerticalLayout {
                                 width: parent.width;
-                                padding-left: 16px;
-                                padding-right: 16px;
-                                padding-top: 12px;
-                                padding-bottom: 12px;
+                                padding: 16px;
                                 spacing: 10px;
 
-                                Text {
-                                    text: "Keyboard";
-                                    font-size: 15px;
-                                    font-weight: 700;
-                                    color: #F5F5F5;
-                                }
+                                Text { text: "System Setup"; font-size: 14.5px; font-weight: 700; color: #F1F3F9; horizontal-alignment: left; }
 
                                 ActionButton {
                                     label: root.auto-type-ok
-                                        ? "QuickSTT Voice Auto-Type — active ✓"
-                                        : (root.ime-enabled
-                                            ? "Select QuickSTT Keyboard in picker"
-                                            : "Enable QuickSTT Voice Auto-Type");
+                                        ? "QuickSTT Keyboard active ✓"
+                                        : (root.ime-enabled ? "Select QuickSTT Keyboard in picker" : "Enable QuickSTT Keyboard");
                                     primary: !root.auto-type-ok;
-                                    blue: !root.auto-type-ok;
                                     clicked => { root.open-auto-type-settings(); }
                                 }
 
-                                Text {
-                                    text: "Keyboard Companion (any keyboard)";
-                                    font-size: 14px;
-                                    font-weight: 600;
-                                    color: #F5F5F5;
-                                    horizontal-alignment: left;
+                                ActionButton {
+                                    label: "Open Keyboard Playground";
+                                    primary: false;
+                                    clicked => { root.open-playground(); }
                                 }
 
                                 if root.companion-in-build : ActionButton {
-                                    label: root.accessibility-ok
-                                        ? "Companion on — pill follows Gboard ✓"
-                                        : "Enable Keyboard Companion";
-                                    primary: !root.accessibility-ok;
-                                    blue: !root.accessibility-ok;
+                                    label: root.accessibility-ok ? "Keyboard Companion active ✓" : "Enable Keyboard Companion (optional)";
+                                    primary: false;
                                     clicked => { root.open-accessibility-settings(); }
-                                }
-                                if !root.companion-in-build : Text {
-                                    text: "Keyboard Companion is not in this build. Select QuickSTT Voice Auto-Type above — the voice bar then appears only on text fields.";
-                                    font-size: 11px;
-                                    color: #8A8A8A;
-                                    wrap: word-wrap;
-                                    horizontal-alignment: left;
                                 }
 
                                 if !root.battery-ok : ActionButton {
@@ -1658,129 +1541,70 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        // Diagnostics & About
                         Card {
                             VerticalLayout {
                                 width: parent.width;
-                                padding-left: 16px;
-                                padding-right: 16px;
-                                padding-top: 12px;
-                                padding-bottom: 12px;
+                                padding: 16px;
                                 spacing: 10px;
 
-                                HorizontalLayout {
-                                    spacing: 8px;
+                                Text { text: "Diagnostics & Walkthrough"; font-size: 14.5px; font-weight: 700; color: #F1F3F9; horizontal-alignment: left; }
 
-                                    Text {
-                                        text: "About";
-                                        font-size: 15px;
-                                        font-weight: 700;
-                                        color: #F5F5F5;
-                                        horizontal-stretch: 1;
-                                    }
-                                }
+                                ActionButton { label: "Show walkthrough"; primary: false; clicked => { root.restart-onboarding(); } }
+                                ActionButton { label: "Run self-test"; primary: false; clicked => { root.run-diagnostics(); } }
 
-                                ActionButton {
-                                    label: "Show the walkthrough";
-                                    primary: false;
-                                    clicked => { root.restart-onboarding(); }
-                                }
-
-                                ActionButton {
-                                    label: "Run a check";
-                                    primary: false;
-                                    clicked => { root.run-diagnostics(); }
-                                }
-
-                                if root.diagnostics != "" : Body {
-                                    text: root.diagnostics;
-                                    font-size: 11px;
-                                    color: #8A8A8A;
-                                }
-
-                                if root.diagnostics != "" : ActionButton {
-                                    label: "Copy report";
-                                    primary: false;
-                                    clicked => { root.copy-diagnostics(); }
-                                }
+                                if root.diagnostics != "" : Body { text: root.diagnostics; font-size: 11px; color: #9AA0AE; }
+                                if root.diagnostics != "" : ActionButton { label: "Copy report"; primary: false; clicked => { root.copy-diagnostics(); } }
                             }
                         }
+
+                        Rectangle { vertical-stretch: 1; }
                     }
                 }
             }
 
-            // ── Bottom bar ─────────────────────────────────────────────────
-            Rectangle {
-                height: 1px;
-                background: #242424;
-            }
+            // Bottom Navigation Bar (Material 3 pill indicator)
+            Rectangle { height: 1px; background: #222630; }
 
             Rectangle {
-                height: 62px;
-                background: #161616;
+                height: 66px;
+                background: #161820;
 
                 HorizontalLayout {
                     width: parent.width;
                     height: parent.height;
 
-                    NavItem { width: 25%; icon: 0; label: "Listen";   active: root.tab == 0; picked => { root.nav(0); } }
+                    NavItem { width: 25%; icon: 0; label: "Keyboard"; active: root.tab == 0; picked => { root.nav(0); } }
                     NavItem { width: 25%; icon: 1; label: "History";  active: root.tab == 1; picked => { root.nav(1); } }
                     NavItem { width: 25%; icon: 2; label: "Models";   active: root.tab == 2; picked => { root.nav(2); } }
                     NavItem { width: 25%; icon: 3; label: "Settings"; active: root.tab == 3; picked => { root.nav(3); } }
                 }
             }
 
-            Rectangle {
-                height: 10px;
-                background: #161616;
-            }
+            Rectangle { height: 8px; background: #161820; }
         }
 
-        // ══════════════════════════════════════════════════════════════════
-        //  Onboarding — full-bleed #121212, animated, five pages, zero noise
-        // ══════════════════════════════════════════════════════════════════
+        // ══ Onboarding Overlay ═════════════════════════════════════════════
         if root.show-onboarding : Rectangle {
             width: parent.width;
             height: parent.height;
-            background: @radial-gradient(circle, #141414 0%, #000000 60%);
-
-            // Ambient glow blobs, drifting slowly with wave-phase
-            Rectangle {
-                width: 320px;
-                height: 320px;
-                border-radius: 160px;
-                background: @radial-gradient(circle, #FFFFFF 0%, transparent 70%);
-                opacity: 0.14;
-                x: -80px + Math.sin(root.wave-phase * 360deg) * 14px;
-                y: -60px + Math.cos(root.wave-phase * 360deg * 0.8) * 12px;
-            }
-            Rectangle {
-                width: 280px;
-                height: 280px;
-                border-radius: 140px;
-                background: @radial-gradient(circle, #F5F5F5 0%, transparent 70%);
-                opacity: 0.12;
-                x: parent.width - 180px + Math.cos(root.wave-phase * 360deg * 0.7) * 16px;
-                y: parent.height - 250px + Math.sin(root.wave-phase * 360deg * 0.9) * 14px;
-            }
+            background: @radial-gradient(circle, #182030 0%, #0F1116 68%);
 
             VerticalLayout {
                 width: parent.width;
                 height: parent.height;
 
-                // Skip — minimal, top-right
                 Rectangle {
                     height: 52px;
-
                     Text {
                         text: "Skip";
                         font-size: 13px;
                         font-weight: 600;
-                        color: #A3A3A3;
+                        color: #9AA0AE;
                         x: parent.width - 62px;
                         y: 18px;
                         width: 44px;
                         horizontal-alignment: right;
-
                         TouchArea {
                             width: parent.width;
                             height: parent.height;
@@ -1789,202 +1613,83 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Hero — one per page, cross-fades via opacity
                 HorizontalLayout {
                     alignment: center;
                     height: 210px;
-
                     HeroGlow {
-                        visible: root.onboarding-page >= 0;
-
-                        HeroPill {
-                            visible: root.onboarding-page == 0;
-                            opacity: root.onboarding-page == 0 ? 1.0 : 0.0;
-                            x: 20px; y: 20px;
-                            phase: root.wave-phase;
-                            animate opacity { duration: 320ms; easing: ease-out; }
-                        }
-
-                        HeroMic {
-                            visible: root.onboarding-page == 1;
-                            opacity: root.onboarding-page == 1 ? 1.0 : 0.0;
-                            x: 20px; y: 20px;
-                            phase: root.wave-phase;
-                            animate opacity { duration: 320ms; easing: ease-out; }
-                        }
-
-                        HeroStack {
-                            visible: root.onboarding-page == 2;
-                            opacity: root.onboarding-page == 2 ? 1.0 : 0.0;
-                            x: 20px; y: 20px;
-                            phase: root.wave-phase;
-                            animate opacity { duration: 320ms; easing: ease-out; }
-                        }
-
-                        HeroKeyboard {
-                            visible: root.onboarding-page == 3;
-                            opacity: root.onboarding-page == 3 ? 1.0 : 0.0;
-                            x: 20px; y: 20px;
-                            phase: root.wave-phase;
-                            animate opacity { duration: 320ms; easing: ease-out; }
-                        }
-
-                        HeroModel {
-                            visible: root.onboarding-page == 4;
-                            opacity: root.onboarding-page == 4 ? 1.0 : 0.0;
-                            x: 20px; y: 20px;
-                            phase: root.wave-phase;
-                            animate opacity { duration: 320ms; easing: ease-out; }
-                        }
+                        HeroKeyboard { visible: root.onboarding-page == 0 || root.onboarding-page == 3; x: 20px; y: 20px; phase: root.wave-phase; }
+                        HeroMic      { visible: root.onboarding-page == 1; x: 20px; y: 20px; phase: root.wave-phase; }
+                        HeroStack    { visible: root.onboarding-page == 2; x: 20px; y: 20px; phase: root.wave-phase; }
+                        HeroModel    { visible: root.onboarding-page == 4; x: 20px; y: 20px; phase: root.wave-phase; }
                     }
                 }
 
-                // Title + one line of pill copy
                 VerticalLayout {
                     width: parent.width;
-                    padding-left: 30px;
-                    padding-right: 30px;
-                    padding-top: 6px;
-                    spacing: 8px;
+                    padding-left: 28px;
+                    padding-right: 28px;
+                    padding-top: 8px;
+                    spacing: 10px;
                     alignment: center;
 
                     Text {
-                        text: root.onboarding-page == 0 ? "Your voice is the keyboard."
-                            : root.onboarding-page == 1 ? "Three taps. Then never again."
-                            : root.onboarding-page == 2 ? "Above every app. Gone when you’re done."
-                            : root.onboarding-page == 3 ? "Speaks where your keyboard can reach."
-                            : "It just works.";
-                        font-size: 29px;
+                        text: root.onboarding-page == 0 ? "Your full keyboard, powered by local AI."
+                            : root.onboarding-page == 1 ? "Allow microphone access."
+                            : root.onboarding-page == 2 ? "Optional floating mic pill."
+                            : root.onboarding-page == 3 ? "Switch to QuickSTT Keyboard."
+                            : "Ready with Cohere Transcribe 2.0.";
+                        font-size: 27px;
                         font-weight: 700;
-                        color: #F5F5F5;
+                        color: #F1F3F9;
                         wrap: word-wrap;
                         horizontal-alignment: center;
                     }
 
                     Text {
                         text: root.onboarding-page == 0
-                            ? "On-device dictation. Nothing leaves this phone."
+                            ? "Gboard-style typing, glide, emojis, clipboard, 16 languages, and built-in offline speech recognition."
                             : root.onboarding-page == 1
-                                ? "Allow the microphone — on-device only."
+                                ? "Audio stays 100% on your phone with local engines."
                                 : root.onboarding-page == 2
-                                    ? "The squircle widget floats above your apps whenever a text field is focused."
+                                    ? "Use the floating pill above any other keyboard whenever you tap a text box."
                                     : root.onboarding-page == 3
-                                        ? "Enable and select QuickSTT Voice Auto-Type to type live as you speak."
-                                        : "A 16 MB model ships inside the app. Offline, from the first word.";
+                                        ? "Enable and pick QuickSTT Keyboard for full typing + instant voice dictation inside every app."
+                                        : "Cactus Whistle 16M is built in offline. Download Cohere Transcribe 2.0 Nano or 2B anytime in Models.";
                         font-size: 13px;
-                        color: #A3A3A3;
+                        color: #A0A5B3;
                         wrap: word-wrap;
                         horizontal-alignment: center;
                     }
                 }
 
-                // Permission action — one row, zero paragraphs
-                if root.onboarding-page == 1 : Rectangle {
-                    x: 30px; width: parent.width - 60px;
-                    height: 48px;
-                    border-radius: 14px;
-                    background: root.mic-ok ? #1A1A1A : #1E1E1E;
-                    border-width: 1px;
-                    border-color: root.mic-ok ? #FFFFFF : #2E2E2E;
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: root.mic-ok ? "Microphone ✓" : "Allow microphone";
-                        font-size: 14px;
-                        font-weight: 600;
-                        color: root.mic-ok ? #EDEDED : #F5F5F5;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    TouchArea {
-                        width: parent.width;
-                        height: parent.height;
-                        clicked => { if !root.mic-ok { root.grant-mic(); } }
-                    }
+                if root.onboarding-page == 1 : ActionButton {
+                    x: 30px; width: parent.width - 60px; height: 48px;
+                    label: root.mic-ok ? "Microphone granted ✓" : "Allow microphone";
+                    primary: !root.mic-ok;
+                    clicked => { if !root.mic-ok { root.grant-mic(); } }
                 }
 
-                if root.onboarding-page == 2 : Rectangle {
-                    x: 30px; width: parent.width - 60px;
-                    height: 48px;
-                    border-radius: 14px;
-                    background: root.overlay-ok ? #1A1A1A : #1E1E1E;
-                    border-width: 1px;
-                    border-color: root.overlay-ok ? #FFFFFF : #2E2E2E;
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: root.overlay-ok ? "Overlay ✓" : "Allow display over apps";
-                        font-size: 14px;
-                        font-weight: 600;
-                        color: root.overlay-ok ? #EDEDED : #F5F5F5;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    TouchArea {
-                        width: parent.width;
-                        height: parent.height;
-                        clicked => { if !root.overlay-ok { root.open-overlay-settings(); } }
-                    }
+                if root.onboarding-page == 2 : ActionButton {
+                    x: 30px; width: parent.width - 60px; height: 48px;
+                    label: root.overlay-ok ? "Overlay granted ✓" : "Allow display over apps";
+                    primary: !root.overlay-ok;
+                    clicked => { if !root.overlay-ok { root.open-overlay-settings(); } }
                 }
 
-                if root.onboarding-page == 3 : Rectangle {
-                    x: 30px; width: parent.width - 60px;
-                    height: 48px;
-                    border-radius: 14px;
-                    background: root.auto-type-ok ? #1A1A1A : #1E1E1E;
-                    border-width: 1px;
-                    border-color: root.auto-type-ok ? #FFFFFF : #2E2E2E;
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: root.auto-type-ok
-                            ? "Voice Auto-Type ✓"
-                            : (root.ime-enabled
-                                ? "Select QuickSTT Keyboard"
-                                : "Enable Voice Auto-Type");
-                        font-size: 14px;
-                        font-weight: 600;
-                        color: root.auto-type-ok ? #EDEDED : #F5F5F5;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    TouchArea {
-                        width: parent.width;
-                        height: parent.height;
-                        clicked => { root.open-auto-type-settings(); }
-                    }
-                }
-
-                if root.onboarding-page == 4 : Rectangle {
-                    width: parent.width;
-                    height: 48px;
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "Cactus Whistle 16M · on-device";
-                        font-size: 12px;
-                        font-weight: 600;
-                        color: #8A8A8A;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                if root.onboarding-page == 3 : ActionButton {
+                    x: 30px; width: parent.width - 60px; height: 48px;
+                    label: root.auto-type-ok ? "QuickSTT Keyboard active ✓" : (root.ime-enabled ? "Select QuickSTT Keyboard" : "Enable QuickSTT Keyboard");
+                    primary: !root.auto-type-ok;
+                    clicked => { root.open-auto-type-settings(); }
                 }
 
                 Rectangle { vertical-stretch: 1; }
 
-                // Progress + primary action
                 HorizontalLayout {
                     width: parent.width;
                     height: 84px;
-                    padding-left: 30px;
-                    padding-right: 30px;
+                    padding-left: 28px;
+                    padding-right: 28px;
                     spacing: 12px;
                     alignment: center;
 
@@ -1992,18 +1697,14 @@ export component AppWindow inherits Window {
                         alignment: center;
                         spacing: 7px;
                         horizontal-stretch: 1;
-
-                        for i in [0, 1, 2, 3, 4] : Dot {
-                            active: root.onboarding-page == i;
-                        }
+                        for i in [0, 1, 2, 3, 4] : Dot { active: root.onboarding-page == i; }
                     }
 
                     ActionButton {
                         width: 158px;
                         height: 50px;
-                        label: root.onboarding-page == 4 ? "Start dictating" : (root.onboarding-page == 0 ? "Get started" : "Continue");
+                        label: root.onboarding-page == 4 ? "Get started" : "Continue";
                         primary: true;
-                        blue: true;
                         clicked => {
                             if root.onboarding-page == 4 {
                                 root.onboarding-finish();

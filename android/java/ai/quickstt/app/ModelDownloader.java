@@ -12,6 +12,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -35,7 +36,27 @@ public final class ModelDownloader {
     /** Called on the download thread with the bytes that arrived. */
     private static native void nativeProgress(long done, long total);
 
+    private static final AtomicBoolean CANCELLED = new AtomicBoolean(false);
+    private static volatile HttpURLConnection activeConnection;
+
     private ModelDownloader() {
+    }
+
+    /** Cancel the currently running download (keeps {@code .part} for instant resume). */
+    public static void cancel() {
+        CANCELLED.set(true);
+        final HttpURLConnection conn = activeConnection;
+        if (conn != null) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        conn.disconnect();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }).start();
+        }
     }
 
     /**
@@ -47,6 +68,7 @@ public final class ModelDownloader {
      * @return an empty string on success, otherwise the reason it failed
      */
     public static String download(String url, String dest, long minBytes) {
+        CANCELLED.set(false);
         File target = new File(dest);
         File part = new File(dest + ".part");
 
@@ -67,6 +89,9 @@ public final class ModelDownloader {
             return "";
         }
 
+        if (CANCELLED.get()) {
+            return "cancelled";
+        }
         // If a resumed transfer failed or had a range mismatch, retry cleanly from 0.
         if (initialResume > 0L) {
             Log.w(TAG, "Resumed download failed (" + firstAttempt + "), retrying from scratch");
@@ -81,6 +106,7 @@ public final class ModelDownloader {
         HttpURLConnection connection = null;
         try {
             connection = open(url, already);
+            activeConnection = connection;
             int status = connection.getResponseCode();
 
             if (status == 416) {
@@ -129,6 +155,9 @@ public final class ModelDownloader {
             } finally {
                 close(in);
             }
+            if (CANCELLED.get()) {
+                return "cancelled";
+            }
 
             long written = part.isFile() ? part.length() : 0L;
             if (written < minBytes) {
@@ -150,9 +179,13 @@ public final class ModelDownloader {
             reportProgress(target.length(), target.length());
             return "";
         } catch (Throwable t) {
+            if (CANCELLED.get()) {
+                return "cancelled";
+            }
             Log.e(TAG, "ModelDownloader.download failed for " + url, t);
             return describe(t);
         } finally {
+            activeConnection = null;
             if (connection != null) {
                 connection.disconnect();
             }
@@ -333,6 +366,10 @@ public final class ModelDownloader {
             long done = already;
             int n;
             while ((n = in.read(buffer)) > 0) {
+                if (CANCELLED.get()) {
+                    file.getFD().sync();
+                    return;
+                }
                 file.write(buffer, 0, n);
                 done += n;
                 reportProgress(done, total > done ? total : done);

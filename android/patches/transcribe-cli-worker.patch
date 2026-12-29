@@ -1,0 +1,381 @@
+# Patch for upstream transcribe.cpp (base v0.6.0, commit fcdf11c) adding the persistent JSON-line '--worker' mode used by android/prebuilt/transcribe-cli-arm64-v8a.
+# Apply from the transcribe.cpp repo root: git apply android/patches/transcribe-cli-worker.patch
+diff --git a/examples/cli/CMakeLists.txt b/examples/cli/CMakeLists.txt
+index be35c40..83be197 100644
+--- a/examples/cli/CMakeLists.txt
++++ b/examples/cli/CMakeLists.txt
+@@ -11,6 +11,7 @@ add_executable(transcribe-cli
+     langid.cpp
+     vad.cpp
+     turn.cpp
++    worker.cpp
+ )
+ 
+ target_link_libraries(transcribe-cli
+diff --git a/examples/cli/cli.h b/examples/cli/cli.h
+index f87a559..b34e0db 100644
+--- a/examples/cli/cli.h
++++ b/examples/cli/cli.h
+@@ -29,6 +29,7 @@ struct cli_args {
+     bool                       instruct     = false;  // --task instruct
+     bool                       quiet        = false;
+     bool                       list_devices = false;  // --list-devices: print devices and exit
++    bool                       worker       = false;  // --worker: persistent JSON-line worker mode
+     bool                       batch_jsonl  = false;  // --batch-jsonl: output JSONL
+     std::string                output_path;           // -o/--output: write raw text here
+     int                        repeat       = 1;
+@@ -133,6 +134,9 @@ struct cli_args {
+ // Returns false (after an error message naming `path`) on a write failure.
+ bool write_output_file(std::ofstream * output, const std::string & path, const char * text);
+ 
++// Persistent JSON-line worker loop (worker.cpp): keeps a model resident in RAM.
++int run_worker(const cli_args & args);
++
+ // ASR batch driver (asr.cpp): loads the model, runs every listed file, prints,
+ // and returns the process exit code.
+ int run_asr_batch(const cli_args & args, std::ofstream * output);
+diff --git a/examples/cli/main.cpp b/examples/cli/main.cpp
+index ce7c85b..928e66b 100644
+--- a/examples/cli/main.cpp
++++ b/examples/cli/main.cpp
+@@ -125,6 +125,7 @@ void print_usage(const char * argv0) {
+                  "                        by families without spec support.\n"
+                  "  --list-devices        list registered compute devices (with memory)\n"
+                  "                        and exit; ignores all other options\n"
++                 "  --worker              persistent JSON-line worker mode (stdin/stdout)\n"
+                  "  -h, --help            show this help\n",
+                  argv0, argv0);
+ }
+@@ -185,6 +186,8 @@ bool parse_args(int argc, char ** argv, cli_args & out) {
+             std::exit(0);
+         } else if (a == "--list-devices") {
+             out.list_devices = true;
++        } else if (a == "--worker") {
++            out.worker = true;
+         } else if (a == "-m" || a == "--model") {
+             const char * v = take_value(a.c_str());
+             if (!v) {
+@@ -581,7 +584,7 @@ bool parse_args(int argc, char ** argv, cli_args & out) {
+     }
+     // --list-devices is a standalone query handled before any audio is
+     // needed, so skip the audio-input requirement for it.
+-    if (out.list_devices) {
++    if (out.list_devices || out.worker) {
+         return true;
+     }
+     if (out.wav_path.empty() && out.batch_file.empty()) {
+@@ -729,5 +732,9 @@ int main(int argc, char ** argv) {
+         return transcribe_cli::run_asr_batch(args, output);
+     }
+ 
++    if (args.worker) {
++        return transcribe_cli::run_worker(args);
++    }
++
+     return run_file(args, output);
+ }
+diff --git a/examples/cli/worker.cpp b/examples/cli/worker.cpp
+new file mode 100644
+index 0000000..8774f0c
+--- /dev/null
++++ b/examples/cli/worker.cpp
+@@ -0,0 +1,299 @@
++// worker.cpp - persistent JSON-line worker mode for transcribe-cli.
++//
++// Keeps a loaded GGUF model and session resident in RAM across utterances so
++// Android (and desktop) dictation avoids paying the cold-load penalty on every
++// turn. Protocol (one JSON object per line on stdin -> one JSON line on stdout):
++//
++//   {"action":"load","model_path":"/path/to/model.gguf"}
++//   {"action":"transcribe","audio_path":"/path/to/wav","language":"auto","style":"clean"}
++//   {"action":"unload"}
++//   {"action":"ping"}
++//   {"action":"quit"}
++
++#include "cli.h"
++#include "transcribe.h"
++#include "wav.h"
++
++#include <chrono>
++#include <cctype>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <string>
++#include <vector>
++
++namespace {
++
++std::string json_escape(const char * s) {
++    std::string out;
++    for (const char * p = s ? s : ""; *p; ++p) {
++        const unsigned char c = static_cast<unsigned char>(*p);
++        if (c == '"') {
++            out += "\\\"";
++        } else if (c == '\\') {
++            out += "\\\\";
++        } else if (c == '\n') {
++            out += "\\n";
++        } else if (c == '\r') {
++            out += "\\r";
++        } else if (c == '\t') {
++            out += "\\t";
++        } else if (c < 0x20) {
++            char buf[8];
++            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
++            out += buf;
++        } else {
++            out += static_cast<char>(c);
++        }
++    }
++    return out;
++}
++
++std::string json_extract_string(const std::string & line, const char * field) {
++    const std::string key = std::string("\"") + field + "\"";
++    const size_t kpos = line.find(key);
++    if (kpos == std::string::npos) {
++        return {};
++    }
++    size_t pos = line.find(':', kpos + key.size());
++    if (pos == std::string::npos) {
++        return {};
++    }
++    ++pos;
++    while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) {
++        ++pos;
++    }
++    if (pos >= line.size() || line[pos] != '"') {
++        return {};
++    }
++    ++pos;
++    std::string out;
++    while (pos < line.size()) {
++        const char c = line[pos++];
++        if (c == '"') {
++            return out;
++        }
++        if (c == '\\' && pos < line.size()) {
++            const char e = line[pos++];
++            switch (e) {
++                case 'n': out.push_back('\n'); break;
++                case 'r': out.push_back('\r'); break;
++                case 't': out.push_back('\t'); break;
++                case '"': out.push_back('"'); break;
++                case '\\': out.push_back('\\'); break;
++                case '/': out.push_back('/'); break;
++                default: out.push_back(e); break;
++            }
++        } else {
++            out.push_back(c);
++        }
++    }
++    return {};
++}
++
++int json_extract_int(const std::string & line, const char * field, int fallback) {
++    const std::string key = std::string("\"") + field + "\"";
++    const size_t kpos = line.find(key);
++    if (kpos == std::string::npos) {
++        return fallback;
++    }
++    size_t pos = line.find(':', kpos + key.size());
++    if (pos == std::string::npos) {
++        return fallback;
++    }
++    ++pos;
++    while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) {
++        ++pos;
++    }
++    if (pos >= line.size() || (!std::isdigit(static_cast<unsigned char>(line[pos])) && line[pos] != '-')) {
++        return fallback;
++    }
++    return std::atoi(line.c_str() + pos);
++}
++
++void emit_error(const std::string & msg) {
++    std::printf("{\"status\":\"error\",\"error\":\"%s\"}\n", json_escape(msg.c_str()).c_str());
++    std::fflush(stdout);
++}
++
++bool model_supports_language(const transcribe_capabilities & caps, const std::string & code) {
++    if (code.empty() || code == "auto" || caps.n_languages <= 0 || caps.languages == nullptr) {
++        return true;
++    }
++    for (int i = 0; i < caps.n_languages; ++i) {
++        const char * lang = caps.languages[i];
++        if (lang != nullptr && code == lang) {
++            return true;
++        }
++    }
++    return false;
++}
++
++}  // namespace
++
++namespace transcribe_cli {
++
++int run_worker(const cli_args & args) {
++    transcribe_model *        model   = nullptr;
++    transcribe_session *      session = nullptr;
++    transcribe_capabilities   caps;
++    transcribe_capabilities_init(&caps);
++
++    auto release = [&]() {
++        if (session != nullptr) {
++            transcribe_session_free(session);
++            session = nullptr;
++        }
++        if (model != nullptr) {
++            transcribe_model_free(model);
++            model = nullptr;
++        }
++    };
++
++    std::string line;
++    while (std::getline(std::cin, line)) {
++        if (line.empty()) {
++            continue;
++        }
++        const std::string action = json_extract_string(line, "action");
++        if (action == "ping") {
++            std::printf("{\"status\":\"ok\",\"pong\":true,\"loaded\":%s}\n",
++                        (model != nullptr && session != nullptr) ? "true" : "false");
++            std::fflush(stdout);
++        } else if (action == "quit") {
++            release();
++            std::printf("{\"status\":\"ok\",\"bye\":true}\n");
++            std::fflush(stdout);
++            return EXIT_SUCCESS;
++        } else if (action == "unload") {
++            release();
++            std::printf("{\"status\":\"ok\",\"loaded\":false}\n");
++            std::fflush(stdout);
++        } else if (action == "load") {
++            const std::string model_path = json_extract_string(line, "model_path");
++            if (model_path.empty()) {
++                emit_error("missing model_path");
++                continue;
++            }
++            const int req_threads = json_extract_int(line, "n_threads", args.n_threads);
++            release();
++
++            const auto t0 = std::chrono::steady_clock::now();
++            struct transcribe_model_load_params mp;
++            transcribe_model_load_params_init(&mp);
++            mp.backend = args.backend;
++            mp.device  = args.device_index >= 0 ? transcribe_device_get(args.device_index) : nullptr;
++            mp.no_mmap = args.no_mmap;
++
++            transcribe_status st = transcribe_model_load_file(model_path.c_str(), &mp, &model);
++            if (st != TRANSCRIBE_OK || model == nullptr) {
++                model = nullptr;
++                emit_error(std::string("model load failed: ") + transcribe_status_string(st));
++                continue;
++            }
++
++            struct transcribe_session_params cp;
++            transcribe_session_params_init(&cp);
++            cp.n_threads = req_threads > 0 ? req_threads : 4;
++            cp.n_ctx     = args.n_ctx;
++            cp.kv_type   = args.kv_type;
++            st = transcribe_session_init(model, &cp, &session);
++            if (st != TRANSCRIBE_OK || session == nullptr) {
++                release();
++                emit_error(std::string("session init failed: ") + transcribe_status_string(st));
++                continue;
++            }
++
++            transcribe_capabilities_init(&caps);
++            (void) transcribe_model_get_capabilities(model, &caps);
++            const double load_ms = std::chrono::duration<double, std::milli>(
++                std::chrono::steady_clock::now() - t0).count();
++            const char * backend = transcribe_model_backend(model);
++            const char * arch    = transcribe_model_arch_string(model);
++            const bool has_style = transcribe_model_supports(model, TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE);
++            const bool has_ld    = caps.supports_language_detect;
++            std::printf(
++                "{\"status\":\"ok\",\"loaded\":true,\"load_ms\":%.1f,\"backend\":\"%s\",\"arch\":\"%s\",\"supports_style\":%s,\"supports_lang_detect\":%s}\n",
++                load_ms,
++                json_escape(backend ? backend : "cpu").c_str(),
++                json_escape(arch ? arch : "").c_str(),
++                has_style ? "true" : "false",
++                has_ld ? "true" : "false");
++            std::fflush(stdout);
++        } else if (action == "transcribe") {
++            if (model == nullptr || session == nullptr) {
++                emit_error("no model loaded");
++                continue;
++            }
++            const std::string audio_path = json_extract_string(line, "audio_path");
++            if (audio_path.empty()) {
++                emit_error("missing audio_path");
++                continue;
++            }
++            std::vector<float> pcm;
++            std::string        wav_err;
++            if (!transcribe_cli::load_wav_mono_16k(audio_path, pcm, wav_err)) {
++                emit_error(std::string("wav: ") + wav_err);
++                continue;
++            }
++
++            const std::string req_lang  = json_extract_string(line, "language");
++            const std::string req_style = json_extract_string(line, "style");
++
++            struct transcribe_run_params rp;
++            transcribe_run_params_init(&rp);
++            rp.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
++
++            if (!req_lang.empty() && req_lang != "auto") {
++                // Only pass the explicit language if the model supports it (else leave unset for auto-detect).
++                if (model_supports_language(caps, req_lang)) {
++                    rp.language = req_lang.c_str();
++                } else {
++                    rp.language = nullptr;
++                }
++            } else {
++                // Leave rp.language unset (nullptr) so cohere_v2 / qwen3_asr auto-detect the language.
++                rp.language = nullptr;
++            }
++
++            if (transcribe_model_supports(model, TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE)) {
++                if (req_style == "clean") {
++                    rp.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
++                } else if (req_style == "verbatim") {
++                    rp.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM;
++                } else {
++                    rp.transcript_style = args.transcript_style;
++                }
++            }
++
++            const auto t0 = std::chrono::steady_clock::now();
++            const transcribe_status st =
++                transcribe_run(session, pcm.data(), static_cast<int>(pcm.size()), &rp);
++            const double run_ms = std::chrono::duration<double, std::milli>(
++                std::chrono::steady_clock::now() - t0).count();
++
++            if (st != TRANSCRIBE_OK &&
++                st != TRANSCRIBE_ERR_OUTPUT_TRUNCATED &&
++                st != TRANSCRIBE_ERR_OUTPUT_REPETITION) {
++                emit_error(std::string("transcribe failed: ") + transcribe_status_string(st));
++                continue;
++            }
++            const char * text = transcribe_full_text(session);
++            const char * lang = transcribe_detected_language(session);
++            std::printf(
++                "{\"status\":\"ok\",\"text\":\"%s\",\"detected_language\":\"%s\",\"ms\":%.1f}\n",
++                json_escape(text ? text : "").c_str(),
++                json_escape(lang ? lang : "").c_str(),
++                run_ms);
++            std::fflush(stdout);
++        } else {
++            emit_error("unknown action");
++        }
++    }
++
++    release();
++    return EXIT_SUCCESS;
++}
++
++}  // namespace transcribe_cli

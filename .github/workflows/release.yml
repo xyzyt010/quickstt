@@ -140,12 +140,7 @@ jobs:
           mkdir -p target/dex/classes target/dex/dex target/manifest
           javac --release 8 -nowarn -classpath "$PLATFORM/android.jar" \
             -d target/dex/classes \
-            java/ai/quickstt/app/Bubble.java java/ai/quickstt/app/Overlay.java \
-            java/ai/quickstt/app/Engine.java java/ai/quickstt/app/SpeechService.java \
-            java/ai/quickstt/app/ModelDownloader.java \
-            java/ai/quickstt/app/ApiClient.java \
-            java/ai/quickstt/app/QuickSttInputMethodService.java \
-            java/ai/quickstt/app/QuickSttAccessibilityService.java
+            java/ai/quickstt/app/*.java
           "$BUILD_TOOLS"/d8 --min-api 26 --output target/dex/dex \
             target/dex/classes/ai/quickstt/app/*.class
           # Our own manifest: it declares the foreground service, the

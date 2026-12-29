@@ -1,8 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">QuickSTT</string>
-    <string name="ime_label">QuickSTT Voice Auto-Type</string>
-    <string name="ime_subtype_label">English (Voice Dictation)</string>
+    <string name="ime_label">QuickSTT Keyboard</string>
+    <string name="ime_subtype_en">English (QWERTY + Voice)</string>
+    <string name="ime_subtype_es">Español (QWERTY + Voice)</string>
+    <string name="ime_subtype_fr">Français (AZERTY + Voice)</string>
+    <string name="ime_subtype_de">Deutsch (QWERTZ + Voice)</string>
+    <string name="ime_subtype_it">Italiano (QWERTY + Voice)</string>
+    <string name="ime_subtype_pt">Português (QWERTY + Voice)</string>
+    <string name="ime_subtype_nl">Nederlands (QWERTY + Voice)</string>
+    <string name="ime_subtype_pl">Polski (QWERTY + Voice)</string>
+    <string name="ime_subtype_el">Ελληνικά (Greek + Voice)</string>
+    <string name="ime_subtype_vi">Tiếng Việt (Voice)</string>
+    <string name="ime_subtype_ar">العربية (Arabic + Voice)</string>
+    <string name="ime_subtype_zh">中文 (Voice / Pinyin)</string>
+    <string name="ime_subtype_ja">日本語 (Voice / Romaji)</string>
+    <string name="ime_subtype_ko">한국어 (Voice / Latin)</string>
+    <string name="ime_subtype_hi">हिन्दी (Devanagari + Voice)</string>
     <string name="accessibility_label">QuickSTT Keyboard Companion</string>
     <string name="accessibility_description">Shows the QuickSTT mic pill only while a keyboard and text field are on screen, and inserts dictated text into the focused field. Password fields are never read or filled.</string>
 </resources>

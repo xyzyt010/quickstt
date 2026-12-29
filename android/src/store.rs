@@ -1,12 +1,8 @@
-//! Durable on-disk state: dictation history + user settings.
+//! Durable on-disk state: dictation history + user settings (including full
+//! Gboard-style keyboard preferences and Cohere 2.0 transcript style).
 //!
-//! Why hand-rolled JSON: the Android crate deliberately has no serde
-//! dependency (the APK stays lean and the host tests stay offline). The
-//! format written here is therefore small, fixed and fully owned by this
-//! module — one JSON object per line (JSONL) for history, one JSON object
-//! for settings, both escaped/parsed by the helpers below and round-trip
-//! tested. Every write is atomic: write `<file>.tmp`, fsync, rename over
-//! the target, so a force-stop mid-write can never leave a torn file.
+//! Hand-rolled atomic JSONL/JSON (zero serde dependency) with full backward
+//! compatibility when older `settings.json` files lack newly added keys.
 
 use std::path::{Path, PathBuf};
 
@@ -19,13 +15,11 @@ pub const MAX_OFFLOAD_IDLE_SECS: u64 = 3600;
 /// One dictated turn, as persisted in history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryRecord {
-    /// Stable id (epoch millis at creation; unique enough per device).
     pub id: u64,
     pub text: String,
     pub ts_ms: u64,
     pub seconds: i32,
     pub model: String,
-    /// Retained WAV for this turn (relative file name), if kept.
     pub audio: Option<String>,
 }
 
@@ -83,12 +77,11 @@ impl HistoryStore {
         Self { path, records }
     }
 
+    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Insert a turn at the front. Returns audio file names evicted by the
-    /// cap so the caller can delete them from disk.
     pub fn add(&mut self, rec: HistoryRecord) -> Vec<String> {
         self.records.insert(0, rec);
         let mut evicted = Vec::new();
@@ -102,16 +95,13 @@ impl HistoryStore {
         evicted
     }
 
-    /// Remove one record by id. Returns its audio file name, if any.
     pub fn delete(&mut self, id: u64) -> Option<String> {
         let pos = self.records.iter().position(|r| r.id == id)?;
         self.records.remove(pos).audio
     }
 
-    /// Remove everything. Returns all retained audio file names.
     pub fn clear(&mut self) -> Vec<String> {
-        let audio = self.records.drain(..).filter_map(|r| r.audio).collect();
-        audio
+        self.records.drain(..).filter_map(|r| r.audio).collect()
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -125,7 +115,7 @@ impl HistoryStore {
 }
 
 /// Every persisted user setting. Loaded on start, saved on every change,
-/// reapplied to the live atomics by the caller.
+/// synchronized live between the Slint app and the Android keyboard IME.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub auto_offload: bool,
@@ -136,11 +126,24 @@ pub struct Settings {
     pub haptics: bool,
     pub selected_model: usize,
     pub language: String,
+    /// Cohere Transcribe 2.0 transcript style: `"clean"` or `"verbatim"`.
+    pub transcript_style: String,
     /// Selected API provider id ("" = on-device model).
     pub api_provider: String,
     /// Selected API model id ("" = on-device model).
     pub api_model: String,
     pub onboarding_done: bool,
+    // ── Full Gboard-like Keyboard Settings ──
+    pub kb_theme: String,
+    pub kb_height: String,
+    pub kb_number_row: bool,
+    pub kb_haptics: bool,
+    pub kb_sound: bool,
+    pub kb_auto_caps: bool,
+    pub kb_double_space_period: bool,
+    pub kb_glide_typing: bool,
+    pub kb_suggestions: bool,
+    pub kb_one_handed: String,
 }
 
 impl Default for Settings {
@@ -154,9 +157,20 @@ impl Default for Settings {
             haptics: true,
             selected_model: 0,
             language: "en".to_string(),
+            transcript_style: "clean".to_string(),
             api_provider: String::new(),
             api_model: String::new(),
             onboarding_done: false,
+            kb_theme: "gboard_dark".to_string(),
+            kb_height: "normal".to_string(),
+            kb_number_row: true,
+            kb_haptics: true,
+            kb_sound: false,
+            kb_auto_caps: true,
+            kb_double_space_period: true,
+            kb_glide_typing: true,
+            kb_suggestions: true,
+            kb_one_handed: "off".to_string(),
         }
     }
 }
@@ -194,6 +208,11 @@ impl Settings {
                 s.language = v;
             }
         }
+        if let Some(v) = json_string(&body, "transcript_style") {
+            if v == "clean" || v == "verbatim" {
+                s.transcript_style = v;
+            }
+        }
         if let Some(v) = json_string(&body, "api_provider") {
             s.api_provider = v;
         }
@@ -203,25 +222,105 @@ impl Settings {
         if let Some(v) = json_bool(&body, "onboarding_done") {
             s.onboarding_done = v;
         }
+        if let Some(v) = json_string(&body, "kb_theme") {
+            if !v.is_empty() {
+                s.kb_theme = v;
+            }
+        }
+        if let Some(v) = json_string(&body, "kb_height") {
+            if v == "compact" || v == "normal" || v == "tall" {
+                s.kb_height = v;
+            }
+        }
+        if let Some(v) = json_bool(&body, "kb_number_row") {
+            s.kb_number_row = v;
+        }
+        if let Some(v) = json_bool(&body, "kb_haptics") {
+            s.kb_haptics = v;
+        }
+        if let Some(v) = json_bool(&body, "kb_sound") {
+            s.kb_sound = v;
+        }
+        if let Some(v) = json_bool(&body, "kb_auto_caps") {
+            s.kb_auto_caps = v;
+        }
+        if let Some(v) = json_bool(&body, "kb_double_space_period") {
+            s.kb_double_space_period = v;
+        }
+        if let Some(v) = json_bool(&body, "kb_glide_typing") {
+            s.kb_glide_typing = v;
+        }
+        if let Some(v) = json_bool(&body, "kb_suggestions") {
+            s.kb_suggestions = v;
+        }
+        if let Some(v) = json_string(&body, "kb_one_handed") {
+            if v == "off" || v == "left" || v == "right" {
+                s.kb_one_handed = v;
+            }
+        }
         s
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         let body = format!(
-            "{{\"v\":1,\"auto_offload\":{},\"offload_idle_secs\":{},\"live_mode\":{},\"history_enabled\":{},\"pill_on_focus\":{},\"haptics\":{},\"selected_model\":{},\"language\":\"{}\",\"api_provider\":\"{}\",\"api_model\":\"{}\",\"onboarding_done\":{}}}",
+            concat!(
+                "{{\"v\":2,\"auto_offload\":{},\"offload_idle_secs\":{},\"live_mode\":{},",
+                "\"history_enabled\":{},\"pill_on_focus\":{},\"haptics\":{},\"selected_model\":{},",
+                "\"language\":\"{}\",\"transcript_style\":\"{}\",\"api_provider\":\"{}\",\"api_model\":\"{}\",",
+                "\"onboarding_done\":{},\"kb_theme\":\"{}\",\"kb_height\":\"{}\",",
+                "\"kb_number_row\":{},\"kb_haptics\":{},\"kb_sound\":{},\"kb_auto_caps\":{},",
+                "\"kb_double_space_period\":{},\"kb_glide_typing\":{},\"kb_suggestions\":{},",
+                "\"kb_one_handed\":\"{}\"}}"
+            ),
             self.auto_offload,
-            self.offload_idle_secs.clamp(MIN_OFFLOAD_IDLE_SECS, MAX_OFFLOAD_IDLE_SECS),
+            self.offload_idle_secs
+                .clamp(MIN_OFFLOAD_IDLE_SECS, MAX_OFFLOAD_IDLE_SECS),
             self.live_mode,
             self.history_enabled,
             self.pill_on_focus,
             self.haptics,
             self.selected_model,
             escape(&self.language),
+            escape(&self.transcript_style),
             escape(&self.api_provider),
             escape(&self.api_model),
-            self.onboarding_done
+            self.onboarding_done,
+            escape(&self.kb_theme),
+            escape(&self.kb_height),
+            self.kb_number_row,
+            self.kb_haptics,
+            self.kb_sound,
+            self.kb_auto_caps,
+            self.kb_double_space_period,
+            self.kb_glide_typing,
+            self.kb_suggestions,
+            escape(&self.kb_one_handed),
         );
         atomic_write(&dir.join("settings.json"), body.as_bytes())
+    }
+
+    /// Serialize keyboard-relevant subset for the Java IME.
+    pub fn to_keyboard_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"kb_theme\":\"{}\",\"kb_height\":\"{}\",\"kb_number_row\":{},",
+                "\"kb_haptics\":{},\"kb_sound\":{},\"kb_auto_caps\":{},",
+                "\"kb_double_space_period\":{},\"kb_glide_typing\":{},\"kb_suggestions\":{},",
+                "\"kb_one_handed\":\"{}\",\"language\":\"{}\",\"transcript_style\":\"{}\"}}"
+            ),
+            escape(&self.kb_theme),
+            escape(&self.kb_height),
+            self.kb_number_row,
+            self.kb_haptics,
+            self.kb_sound,
+            self.kb_auto_caps,
+            self.kb_double_space_period,
+            self.kb_glide_typing,
+            self.kb_suggestions,
+            escape(&self.kb_one_handed),
+            escape(&self.language),
+            escape(&self.transcript_style),
+        )
     }
 
     /// True when dictation should go to a cloud API instead of a local model.
@@ -261,7 +360,6 @@ pub fn escape(s: &str) -> String {
     out
 }
 
-/// Extract a string field from our flat JSON objects. Handles escapes.
 pub fn json_string(body: &str, field: &str) -> Option<String> {
     let key = format!("\"{field}\"");
     let at = body.find(&key)? + key.len();
@@ -318,7 +416,6 @@ pub fn json_bool(body: &str, field: &str) -> Option<bool> {
     }
 }
 
-/// Human "when" label for a history row (relative, no clock dependency in UI).
 pub fn when_label(ts_ms: u64, now_ms: u64) -> String {
     let age = now_ms.saturating_sub(ts_ms);
     if age < 60_000 {
@@ -349,7 +446,7 @@ mod tests {
             text: text.to_string(),
             ts_ms: id,
             seconds: 3,
-            model: "Cactus Whistle 16M".to_string(),
+            model: "Cohere Transcribe 2.0 Nano".to_string(),
             audio: Some(format!("turn-{id}.wav")),
         }
     }
@@ -397,23 +494,43 @@ mod tests {
     }
 
     #[test]
-    fn settings_roundtrip_and_clamp() {
+    fn settings_roundtrip_keyboard_and_legacy_compat() {
         let dir = std::env::temp_dir().join(format!("qstt-set-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut s = Settings {
+        let s = Settings {
             offload_idle_secs: 999_999,
             api_provider: "groq".into(),
             api_model: "whisper-large-v3-turbo".into(),
+            transcript_style: "verbatim".into(),
+            kb_theme: "amoled".into(),
+            kb_height: "tall".into(),
+            kb_number_row: false,
+            kb_one_handed: "left".into(),
             ..Settings::default()
         };
         s.save(&dir).unwrap();
         let back = Settings::load(&dir);
         assert_eq!(back.offload_idle_secs, MAX_OFFLOAD_IDLE_SECS);
+        assert_eq!(back.transcript_style, "verbatim");
+        assert_eq!(back.kb_theme, "amoled");
+        assert_eq!(back.kb_height, "tall");
+        assert!(!back.kb_number_row);
+        assert_eq!(back.kb_one_handed, "left");
         assert!(back.using_api());
-        assert!(back.history_enabled);
-        s.api_model.clear();
-        assert!(!s.using_api());
+
+        // Legacy v1 JSON lacking keyboard keys still loads with defaults
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"v":1,"auto_offload":false,"language":"fr","selected_model":1}"#,
+        )
+        .unwrap();
+        let leg = Settings::load(&dir);
+        assert!(!leg.auto_offload);
+        assert_eq!(leg.language, "fr");
+        assert_eq!(leg.selected_model, 1);
+        assert_eq!(leg.kb_theme, "gboard_dark");
+        assert_eq!(leg.transcript_style, "clean");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

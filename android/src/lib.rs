@@ -174,7 +174,7 @@ fn refresh_api_ui(ui: &AppWindow) {
 }
 
 /// Global recording & transcription state so the floating squircle widget and
-/// Voice Input Method work even when `NativeActivity` is in the background.
+/// full Gboard-like Keyboard IME work even when `NativeActivity` is in the background.
 static BG_RECORDING: AtomicBool = AtomicBool::new(false);
 static BG_STOP: AtomicBool = AtomicBool::new(false);
 static BG_BUSY: AtomicBool = AtomicBool::new(false);
@@ -183,6 +183,511 @@ static AUTO_OFFLOAD: AtomicBool = AtomicBool::new(true);
 static OFFLOAD_IDLE_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(store::DEFAULT_OFFLOAD_IDLE_SECS);
 static HISTORY_ENABLED: AtomicBool = AtomicBool::new(true);
+static BOOTSTRAPPED: std::sync::Once = std::sync::Once::new();
+static ANY_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+static LAST_KB_SYNC_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Initialize durable state & bundled offline model even if `QuickSttInputMethodService`
+/// is launched directly by Android before the main Activity is ever opened.
+pub fn ensure_service_bootstrap() {
+    BOOTSTRAPPED.call_once(|| {
+        stt::ensure_bundled_models();
+        if let Some(dir) = stt::work_dir() {
+            let settings = store::Settings::load(&dir);
+            let hist = store::HistoryStore::load(&dir);
+            AUTO_OFFLOAD.store(settings.auto_offload, Ordering::SeqCst);
+            OFFLOAD_IDLE_SECS.store(settings.offload_idle_secs, Ordering::SeqCst);
+            LIVE_MODE.store(settings.live_mode, Ordering::SeqCst);
+            HISTORY_ENABLED.store(settings.history_enabled, Ordering::SeqCst);
+            if let Ok(mut slot) = SETTINGS.lock() {
+                *slot = Some(settings);
+            }
+            if let Ok(mut slot) = HISTORY.lock() {
+                *slot = Some(hist);
+            }
+        }
+    });
+}
+
+/// Build JSON catalog consumed by the in-keyboard `ModelSheetView`.
+fn build_catalog_json() -> String {
+    let settings = settings_snapshot();
+    let active_idx = stt::selected();
+    let active_spec = stt::model(active_idx);
+    let loaded = stt::loaded_model_status();
+    let model_loaded = loaded.is_some();
+    let loaded_short = loaded
+        .map(|(i, _, _, _)| stt::model(i).short_name)
+        .unwrap_or("");
+    let using_api = settings.using_api() && platform::api_has_key(&settings.api_provider);
+    let active_name = if using_api {
+        settings.api_model.clone()
+    } else {
+        active_spec.name.to_string()
+    };
+    let active_short = if using_api {
+        api::provider(&settings.api_provider)
+            .map(|p| p.name.to_string())
+            .unwrap_or_else(|| "API".into())
+    } else {
+        active_spec.short_name.to_string()
+    };
+    let any_downloading = ANY_DOWNLOADING.load(Ordering::SeqCst);
+
+    let mut models_json = String::from("[");
+    for (idx, spec) in stt::MODELS.iter().enumerate() {
+        if idx > 0 {
+            models_json.push(',');
+        }
+        let installed = stt::model_installed(idx);
+        let (downloading, progress, dl_info) = download_state(idx);
+        let is_loaded = loaded.map(|(li, _, _, _)| li == idx).unwrap_or(false);
+        let dl_error = download_error(idx);
+        models_json.push_str(&format!(
+            "{{\"index\":{idx},\"name\":\"{}\",\"short\":\"{}\",\"size\":\"{}\",\"badge\":\"{}\",\"installed\":{installed},\"bundled\":{},\"downloading\":{downloading},\"progress\":{progress:.3},\"download_info\":\"{}\",\"error\":\"{}\",\"loaded\":{is_loaded},\"supports_style\":{},\"supports_auto_lang\":{},\"ram_hint_mb\":{}}}",
+            store::escape(spec.name),
+            store::escape(spec.short_name),
+            store::escape(spec.size),
+            store::escape(spec.badge),
+            spec.bundled,
+            store::escape(&dl_info),
+            store::escape(&dl_error),
+            spec.supports_style,
+            spec.supports_auto_lang,
+            spec.ram_hint_mb,
+        ));
+    }
+    models_json.push(']');
+
+    let mut apis_json = String::from("[");
+    let mut first = true;
+    for prov in api::PROVIDERS {
+        if platform::api_has_key(prov.id) {
+            for m in prov.models {
+                if !first {
+                    apis_json.push(',');
+                }
+                first = false;
+                apis_json.push_str(&format!(
+                    "{{\"provider\":\"{}\",\"provider_name\":\"{}\",\"model\":\"{}\"}}",
+                    store::escape(prov.id),
+                    store::escape(prov.name),
+                    store::escape(m),
+                ));
+            }
+        }
+    }
+    apis_json.push(']');
+
+    format!(
+        "{{\"selected_model\":{active_idx},\"using_api\":{using_api},\"api_provider\":\"{}\",\"api_model\":\"{}\",\"active_name\":\"{}\",\"active_short\":\"{}\",\"active_supports_style\":{},\"model_loaded\":{model_loaded},\"loaded_short\":\"{}\",\"language\":\"{}\",\"transcript_style\":\"{}\",\"any_downloading\":{any_downloading},\"models\":{models_json},\"apis\":{apis_json}}}",
+        store::escape(&settings.api_provider),
+        store::escape(&settings.api_model),
+        store::escape(&active_name),
+        store::escape(&active_short),
+        !using_api && active_spec.supports_style,
+        store::escape(loaded_short),
+        store::escape(&settings.language),
+        store::escape(&settings.transcript_style),
+    )
+}
+
+fn throttled_sync_keyboard_catalog(force: bool) {
+    let now = store::now_ms();
+    let last = LAST_KB_SYNC_MS.load(Ordering::Relaxed);
+    if force || now.saturating_sub(last) >= 220 {
+        LAST_KB_SYNC_MS.store(now, Ordering::Relaxed);
+        platform::sync_keyboard_catalog();
+    }
+}
+
+/// Shared background downloader used by BOTH the Slint Models tab AND the in-keyboard ModelSheet.
+fn start_model_download(index: usize) {
+    if ANY_DOWNLOADING.swap(true, Ordering::SeqCst) {
+        set_download_error(index, "Another download is already running — wait for it or cancel it first.");
+        throttled_sync_keyboard_catalog(true);
+        if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+            on_ui(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_status_text("A model download is already in progress.".into());
+                }
+            });
+        }
+        return;
+    }
+    set_download_error(index, "");
+
+    let spec = stt::model(index);
+    if stt::model_installed(index) {
+        ANY_DOWNLOADING.store(false, Ordering::SeqCst);
+        let _ = stt::onload_model(index);
+        throttled_sync_keyboard_catalog(true);
+        return;
+    }
+
+    if let Some(dir) = stt::model_path(index).and_then(|p| p.parent().map(|x| x.to_path_buf())) {
+        let free = platform::free_space_bytes(&dir);
+        let needed = spec.size_bytes + 48 * 1024 * 1024;
+        if free >= 0 && (free as u64) < needed {
+            ANY_DOWNLOADING.store(false, Ordering::SeqCst);
+            let msg = format!(
+                "Not enough free space for {} ({} free, need {})",
+                spec.name,
+                stt::human_size(free as u64),
+                stt::human_size(needed)
+            );
+            set_download_error(index, &msg);
+            throttled_sync_keyboard_catalog(true);
+            if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+                let msg_ui = msg.clone();
+                on_ui(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_status_text(msg_ui.into());
+                    }
+                });
+            }
+            return;
+        }
+    }
+
+    let start_info = format!("Connecting to HuggingFace · 0% of {}", spec.size);
+    set_download_state(index, true, 0.0, start_info.clone());
+    throttled_sync_keyboard_catalog(true);
+
+    if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+        let info_ui = start_info.clone();
+        on_ui(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_selected_model(index as i32);
+                ui.set_model_downloading(true);
+                ui.set_model_progress(0.0);
+                ui.set_model_download_info(info_ui.into());
+                ui.set_status_text(format!("Downloading {} ({})…", spec.name, spec.size).into());
+                update_ui_model_lists(&ui);
+            }
+        });
+    }
+
+    std::thread::spawn(move || {
+        let started_at = std::time::Instant::now();
+        let mut last_update = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let name = spec.name;
+        let fallback_total = spec.size_bytes;
+        let result = stt::download_model(index, move |done, total| {
+            let eff_total = if total > 0 { total } else { fallback_total };
+            let is_complete = eff_total > 0 && done >= eff_total;
+            if !is_complete && last_update.elapsed() < std::time::Duration::from_millis(90) {
+                return;
+            }
+            last_update = std::time::Instant::now();
+            let frac = if eff_total > 0 {
+                (done as f32 / eff_total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let done_mb = done as f64 / 1_048_576.0;
+            let total_mb = eff_total as f64 / 1_048_576.0;
+            let elapsed_s = started_at.elapsed().as_secs_f64().max(0.1);
+            let speed_mb = done_mb / elapsed_s;
+            let eta_s = if speed_mb > 0.05 && total_mb > done_mb {
+                ((total_mb - done_mb) / speed_mb).round() as u64
+            } else {
+                0
+            };
+            let pct = (frac * 100.0).round() as i32;
+            let info = if eta_s > 0 {
+                format!("{done_mb:.1} / {total_mb:.1} MB · {speed_mb:.1} MB/s · {pct}% · ~{eta_s}s left")
+            } else {
+                format!("{done_mb:.1} / {total_mb:.1} MB · {speed_mb:.1} MB/s · {pct}%")
+            };
+            set_download_state(index, true, frac, info.clone());
+            throttled_sync_keyboard_catalog(is_complete);
+            if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+                on_ui(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_model_progress(frac);
+                        ui.set_model_downloading(true);
+                        ui.set_model_download_info(info.clone().into());
+                        ui.set_status_text(
+                            format!("Downloading {name}… {pct}% ({done_mb:.1} MB)").into(),
+                        );
+                        update_ui_model_lists(&ui);
+                    }
+                });
+            }
+        });
+
+        ANY_DOWNLOADING.store(false, Ordering::SeqCst);
+        let ok = result.is_ok();
+        set_download_state(index, false, if ok { 1.0 } else { 0.0 }, String::new());
+        match &result {
+            Ok(()) => set_download_error(index, ""),
+            Err(e) if e == "cancelled" => set_download_error(index, ""),
+            Err(e) => set_download_error(index, &format!("Download failed: {e}")),
+        }
+
+        let onload_outcome = if ok {
+            stt::save_selected(index);
+            update_settings(|st| {
+                st.selected_model = index;
+                st.api_provider.clear();
+                st.api_model.clear();
+            });
+            Some(stt::onload_model(index))
+        } else {
+            None
+        };
+        throttled_sync_keyboard_catalog(true);
+
+        let error = result.err();
+        if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+            on_ui(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_model_downloading(false);
+                    ui.set_model_download_info("".into());
+                    match error {
+                        None => {
+                            ui.set_selected_model(index as i32);
+                            ui.set_model_progress(1.0);
+                            sync_model_ui(&ui);
+                            let status_msg = match onload_outcome {
+                                Some(Ok(msg)) => format!("{name} ready · {msg}"),
+                                _ => format!("{name} installed and selected"),
+                            };
+                            ui.set_status_text(status_msg.into());
+                        }
+                        Some(e) => {
+                            ui.set_model_progress(0.0);
+                            sync_model_ui(&ui);
+                            let msg = if e == "cancelled" {
+                                format!("{name} download paused — tap Download to resume")
+                            } else {
+                                format!("Download failed: {e}")
+                            };
+                            ui.set_status_text(msg.into());
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+// ── JNI callbacks invoked directly by `QuickSttInputMethodService` ─────────
+
+#[cfg(target_os = "android")]
+fn jni_out_string<'a>(env: jni::JNIEnv<'a>, s: &str) -> jni::sys::jstring {
+    env.new_string(s)
+        .map(|j| j.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeGetCatalogJson(
+    env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) -> jni::sys::jstring {
+    ensure_service_bootstrap();
+    let json = build_catalog_json();
+    jni_out_string(env, &json)
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeGetSettingsJson(
+    env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) -> jni::sys::jstring {
+    ensure_service_bootstrap();
+    let json = settings_snapshot().to_keyboard_json();
+    jni_out_string(env, &json)
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeSelectModel(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    index: i32,
+) {
+    ensure_service_bootstrap();
+    let idx = index.max(0) as usize;
+    if idx >= stt::MODELS.len() || !stt::model_installed(idx) {
+        return;
+    }
+    stt::save_selected(idx);
+    update_settings(|st| {
+        st.selected_model = idx;
+        st.api_provider.clear();
+        st.api_model.clear();
+    });
+    std::thread::spawn(move || {
+        let name = stt::model(idx).name;
+        platform::sync_keyboard_voice(&format!("Onloading {name}…"), false, true, 0.0, None, false);
+        let res = stt::onload_model(idx);
+        throttled_sync_keyboard_catalog(true);
+        match res {
+            Ok(_) => platform::sync_keyboard_voice("Ready", false, false, 0.0, Some(""), false),
+            Err(e) => platform::sync_keyboard_voice("Load failed", false, false, 0.0, Some(&e), true),
+        }
+        if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+            on_ui(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_selected_model(idx as i32);
+                    refresh_api_ui(&ui);
+                    sync_model_ui(&ui);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeSelectApiModel(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    provider: jni::objects::JString,
+    model_id: jni::objects::JString,
+) {
+    ensure_service_bootstrap();
+    let prov: String = env.get_string(&provider).map(|s| s.into()).unwrap_or_default();
+    let mid: String = env.get_string(&model_id).map(|s| s.into()).unwrap_or_default();
+    if platform::api_has_key(&prov) && api::api_selectable(&prov, &mid, true) {
+        update_settings(|st| {
+            st.api_provider = prov;
+            st.api_model = mid;
+        });
+        throttled_sync_keyboard_catalog(true);
+        if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+            on_ui(move || {
+                if let Some(ui) = weak.upgrade() {
+                    refresh_api_ui(&ui);
+                    sync_model_ui(&ui);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeSetLanguage(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    code: jni::objects::JString,
+) {
+    ensure_service_bootstrap();
+    let lang: String = env.get_string(&code).map(|s| s.into()).unwrap_or_default();
+    if !lang.is_empty() {
+        update_settings(|st| st.language = lang.clone());
+        if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+            on_ui(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_language_index(api::language_index(&lang) as i32);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeSetStyle(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    style: jni::objects::JString,
+) {
+    ensure_service_bootstrap();
+    let st_val: String = env.get_string(&style).map(|s| s.into()).unwrap_or_default();
+    if st_val == "clean" || st_val == "verbatim" {
+        update_settings(|st| st.transcript_style = st_val.clone());
+        if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+            on_ui(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_style_index(api::transcript_style_index(&st_val) as i32);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeDownloadModel(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    index: i32,
+) {
+    ensure_service_bootstrap();
+    let idx = index.max(0) as usize;
+    if idx < stt::MODELS.len() {
+        start_model_download(idx);
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeCancelDownload(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    platform::cancel_download();
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeUnloadModel(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    std::thread::spawn(|| {
+        let _ = stt::offload_model();
+        throttled_sync_keyboard_catalog(true);
+        if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+            on_ui(move || {
+                if let Some(ui) = weak.upgrade() {
+                    sync_model_ui(&ui);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_ai_quickstt_app_QuickSttInputMethodService_nativeSaveSetting(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    key: jni::objects::JString,
+    value: jni::objects::JString,
+) {
+    ensure_service_bootstrap();
+    let k: String = env.get_string(&key).map(|s| s.into()).unwrap_or_default();
+    let v: String = env.get_string(&value).map(|s| s.into()).unwrap_or_default();
+    let as_bool = v == "1" || v.eq_ignore_ascii_case("true");
+    update_settings(|st| match k.as_str() {
+        "kb_theme" => st.kb_theme = v.clone(),
+        "kb_height" if v == "compact" || v == "normal" || v == "tall" => st.kb_height = v.clone(),
+        "kb_number_row" => st.kb_number_row = as_bool,
+        "kb_haptics" => st.kb_haptics = as_bool,
+        "kb_sound" => st.kb_sound = as_bool,
+        "kb_auto_caps" => st.kb_auto_caps = as_bool,
+        "kb_double_space_period" => st.kb_double_space_period = as_bool,
+        "kb_glide_typing" => st.kb_glide_typing = as_bool,
+        "kb_suggestions" => st.kb_suggestions = as_bool,
+        "kb_one_handed" if v == "off" || v == "left" || v == "right" => st.kb_one_handed = v.clone(),
+        _ => {}
+    });
+    if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
+        on_ui(move || {
+            if let Some(ui) = weak.upgrade() {
+                sync_keyboard_settings_ui(&ui);
+            }
+        });
+    }
+}
 
 /// Persisted settings + history, initialised in `build_ui` from filesDir.
 static SETTINGS: Mutex<Option<store::Settings>> = Mutex::new(None);
@@ -344,6 +849,7 @@ fn trigger_record_toggle() {
     if BG_RECORDING.load(Ordering::SeqCst) {
         BG_STOP.store(true, Ordering::SeqCst);
         platform::update_overlay_level(0.0, false, true);
+        platform::sync_keyboard_voice("Transcribing…", false, true, 0.0, None, false);
         if platform::pill_on_focus() {
             let _ = platform::show_overlay("Transcribing…", "");
         }
@@ -365,6 +871,14 @@ fn trigger_record_toggle() {
     }
 
     if !platform::has_mic_permission() {
+        platform::sync_keyboard_voice(
+            "Microphone permission needed",
+            false,
+            false,
+            0.0,
+            Some("Allow the microphone in QuickSTT, then tap the mic again"),
+            true,
+        );
         platform::request_mic_permission();
         if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
             on_ui(move || {
@@ -386,6 +900,14 @@ fn trigger_record_toggle() {
                 model_index = 0;
                 stt::save_selected(0);
             } else {
+                platform::sync_keyboard_voice(
+                    "No speech model installed",
+                    false,
+                    false,
+                    0.0,
+                    Some("Tap the model chip in the toolbar to download one"),
+                    true,
+                );
                 if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
                     on_ui(move || {
                         if let Some(ui) = weak.upgrade() {
@@ -426,6 +948,14 @@ fn trigger_record_toggle() {
 
     platform::set_overlay_expanded(true);
     platform::update_overlay_level(0.15, false, true);
+    platform::sync_keyboard_voice(
+        if needs_onload { "Onloading model…" } else { "Listening…" },
+        true,
+        needs_onload,
+        0.05,
+        Some(""),
+        false,
+    );
     if platform::pill_on_focus() {
         let _ = platform::show_overlay("Onloading…", "");
     }
@@ -460,8 +990,12 @@ fn trigger_record_toggle() {
                 std::thread::sleep(std::time::Duration::from_millis(260) - elapsed);
             }
             onload_done.store(false, Ordering::SeqCst);
-            if BG_RECORDING.load(Ordering::SeqCst) && platform::pill_on_focus() {
-                let _ = platform::show_overlay("Listening…", "");
+            throttled_sync_keyboard_catalog(true);
+            if BG_RECORDING.load(Ordering::SeqCst) {
+                platform::sync_keyboard_voice("Listening…", true, false, 0.05, None, false);
+                if platform::pill_on_focus() {
+                    let _ = platform::show_overlay("Listening…", "");
+                }
             }
             if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
                 on_ui(move || {
@@ -511,6 +1045,14 @@ fn trigger_record_toggle() {
             if session.started.elapsed() >= std::time::Duration::from_millis(260) {
                 let loading = onload_pending.load(Ordering::SeqCst);
                 platform::update_overlay_level(visual_level, true, loading);
+                platform::sync_keyboard_voice(
+                    if loading { "Onloading model…" } else { "Listening…" },
+                    true,
+                    loading,
+                    visual_level,
+                    None,
+                    false,
+                );
             }
 
             // Live real-time partial transcription & typing into focused text box
@@ -524,16 +1066,19 @@ fn trigger_record_toggle() {
                 let snap = session.samples.clone();
                 let flag = live_in_flight.clone();
                 let seen_flag = live_partial_seen.clone();
+                let cur_lang = settings_snapshot().language;
+                let cur_style = settings_snapshot().transcript_style;
                 std::thread::spawn(move || {
                     let wav = stt::wav_path("quickstt-live.wav");
                     if audio::write_wav(&wav, &snap, audio::SAMPLE_RATE as u32).is_ok() {
-                        if let Ok(partial) = stt::transcribe(&wav, model_index) {
+                        if let Ok(partial) = stt::transcribe_with_opts(&wav, model_index, &cur_lang, &cur_style) {
                             let trimmed = partial.trim().to_string();
                             if !trimmed.is_empty() && !BG_STOP.load(Ordering::SeqCst) {
                                 seen_flag.store(true, Ordering::SeqCst);
                                 if platform::has_focused_text_box() {
                                     let _ = platform::type_live_partial(&trimmed);
                                 }
+                                platform::sync_keyboard_voice("Listening…", true, false, 0.25, Some(&trimmed), false);
                                 if let Some(weak) = BUBBLE_UI.lock().ok().and_then(|g| g.clone()) {
                                     on_ui(move || {
                                         if let Some(ui) = weak.upgrade() {
@@ -631,6 +1176,7 @@ fn trigger_record_toggle() {
 
         BG_BUSY.store(true, Ordering::SeqCst);
         platform::update_overlay_level(0.0, false, true);
+        platform::sync_keyboard_voice("Transcribing…", false, true, 0.0, None, false);
         if platform::pill_on_focus() {
             let _ = platform::show_overlay("Transcribing…", "");
         }
@@ -708,8 +1254,20 @@ fn trigger_record_toggle() {
             }
         }
 
+        if !turn.ok {
+            // Only a live partial can still be in the text box (as composing
+            // text) when the turn produced nothing — remove it so stale words
+            // are never left behind.
+            let _ = platform::cancel_typing_turn();
+        }
+
         platform::update_overlay_level(0.0, false, false);
         platform::set_overlay_expanded(false);
+        if turn.ok {
+            platform::sync_keyboard_voice("Inserted ✓", false, false, 0.0, Some(&turn.text), false);
+        } else {
+            platform::sync_keyboard_voice("Tap mic to retry", false, false, 0.0, Some(&turn.status), true);
+        }
         if platform::pill_on_focus() {
             let _ = platform::show_overlay("Ready", &turn.text);
         }
@@ -777,6 +1335,28 @@ fn download_state(index: usize) -> (bool, f32, String) {
         .unwrap_or((false, 0.0, String::new()))
 }
 
+/// Last download error for a model, shown on its card in the keyboard's
+/// Model sheet (free-space refusal, HTTP failure, ...). Empty = no error.
+static DOWNLOAD_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn set_download_error(index: usize, message: &str) {
+    let Ok(mut list) = DOWNLOAD_ERRORS.lock() else { return };
+    if list.len() < stt::MODELS.len() {
+        list.resize(stt::MODELS.len(), String::new());
+    }
+    if let Some(slot) = list.get_mut(index) {
+        *slot = message.to_string();
+    }
+}
+
+fn download_error(index: usize) -> String {
+    DOWNLOAD_ERRORS
+        .lock()
+        .ok()
+        .and_then(|list| list.get(index).cloned())
+        .unwrap_or_default()
+}
+
 /// Build the Slint model catalog with live installation, download, and RAM onload states.
 fn model_catalog() -> Vec<ModelItem> {
     let loaded_info = stt::loaded_model_status();
@@ -834,6 +1414,13 @@ fn model_catalog() -> Vec<ModelItem> {
                 loaded: is_loaded,
                 ram_status: ram_status.into(),
                 engine: stt::engine_name(spec.engine).into(),
+                badge: spec.badge.into(),
+                supports_style: spec.supports_style,
+                ram_hint: if spec.ram_hint_mb >= 1000 {
+                    format!("~{:.1} GB RAM", spec.ram_hint_mb as f32 / 1000.0).into()
+                } else {
+                    format!("~{} MB RAM", spec.ram_hint_mb).into()
+                },
             }
         })
         .collect()
@@ -1005,9 +1592,17 @@ fn run_model_test(index: usize, weak: slint::Weak<AppWindow>, log: Arc<Mutex<Vec
         lines.push(format!("Recorded: {seconds} s (16 kHz mono PCM)"));
 
         let wav = stt::wav_path("quickstt-test.wav");
+        let cur_settings = settings_snapshot();
         let result = audio::write_wav(&wav, &samples, audio::SAMPLE_RATE as u32)
             .map_err(|e| format!("failed to write WAV ({}): {e}", wav.display()))
-            .and_then(|_| stt::transcribe_timed(&wav, index));
+            .and_then(|_| {
+                stt::transcribe_timed(
+                    &wav,
+                    index,
+                    &cur_settings.language,
+                    &cur_settings.transcript_style,
+                )
+            });
         platform::update_overlay_level(0.0, false, false);
         match result {
             Ok((text, took)) => {
@@ -1089,7 +1684,7 @@ fn diagnostics_report(index: usize) -> String {
             if platform::has_accessibility_service() {
                 if platform::accessibility_enabled() { "enabled" } else { "installed, off" }
             } else {
-                "not in this build (Core) — use QuickSTT Voice Auto-Type"
+                "not in this build (Core) — use QuickSTT Keyboard instead"
             }
         ),
         format!(
@@ -1132,12 +1727,28 @@ fn diagnostics_report(index: usize) -> String {
     lines.join("\n")
 }
 
+fn sync_keyboard_settings_ui(ui: &AppWindow) {
+    let s = settings_snapshot();
+    ui.set_language_index(api::language_index(&s.language) as i32);
+    ui.set_style_index(api::transcript_style_index(&s.transcript_style) as i32);
+    ui.set_kb_theme_index(api::kb_theme_index(&s.kb_theme) as i32);
+    ui.set_kb_height_index(api::kb_height_index(&s.kb_height) as i32);
+    ui.set_kb_number_row(s.kb_number_row);
+    ui.set_kb_haptics(s.kb_haptics);
+    ui.set_kb_sound(s.kb_sound);
+    ui.set_kb_auto_caps(s.kb_auto_caps);
+    ui.set_kb_double_space(s.kb_double_space_period);
+    ui.set_kb_glide(s.kb_glide_typing);
+    ui.set_kb_suggestions(s.kb_suggestions);
+}
+
 /// Build the window and wire every callback.
 pub fn build_ui() -> AppWindow {
     let ui = AppWindow::new().expect("could not create the QuickSTT window");
 
-    // 1. Extract the inbuilt Cactus Whistle 16M (`whistle.cact`) model FIRST
-    //    before building the model catalog so the UI immediately sees it installed!
+    // 1. Extract the inbuilt Cactus Whistle 16M (`whistle.cact`) model & load
+    //    persisted settings/history once (shared with the IME service!).
+    ensure_service_bootstrap();
     stt::ensure_bundled_models();
 
     #[cfg(not(target_os = "android"))]
@@ -1151,29 +1762,46 @@ pub fn build_ui() -> AppWindow {
         }
     }
 
-    // Durable state first: settings + history survive force-stop.
-    let saved = if let Some(dir) = stt::work_dir() {
-        let settings = store::Settings::load(&dir);
-        let hist = store::HistoryStore::load(&dir);
-        if let Ok(mut slot) = SETTINGS.lock() {
-            *slot = Some(settings.clone());
-        }
-        if let Ok(mut slot) = HISTORY.lock() {
-            *slot = Some(hist);
-        }
-        AUTO_OFFLOAD.store(settings.auto_offload, Ordering::SeqCst);
-        OFFLOAD_IDLE_SECS.store(settings.offload_idle_secs, Ordering::SeqCst);
-        LIVE_MODE.store(settings.live_mode, Ordering::SeqCst);
-        HISTORY_ENABLED.store(settings.history_enabled, Ordering::SeqCst);
-        Some(settings)
-    } else {
-        None
+    let saved = {
+        let g = SETTINGS.lock().ok();
+        g.and_then(|s| s.clone())
     };
     if let Some(settings) = &saved {
         ui.set_auto_offload(settings.auto_offload);
         ui.set_live_mode(settings.live_mode);
         ui.set_history_enabled(settings.history_enabled);
-        ui.set_language_index(api::language_index(&settings.language) as i32);
+        sync_keyboard_settings_ui(&ui);
+    }
+    ui.set_kb_theme_names(
+        Rc::new(slint::VecModel::from(
+            api::KB_THEMES.iter().map(|(_, n)| slint::SharedString::from(*n)).collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    ui.set_kb_height_names(
+        Rc::new(slint::VecModel::from(
+            api::KB_HEIGHTS.iter().map(|(_, n)| slint::SharedString::from(*n)).collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    ui.set_style_names(
+        Rc::new(slint::VecModel::from(
+            api::TRANSCRIPT_STYLES.iter().map(|(_, n)| slint::SharedString::from(*n)).collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    if let Some((total_mb, avail_mb, low)) = platform::device_ram_info() {
+        ui.set_device_ram_label(
+            format!(
+                "Device RAM: {:.1} GB free / {:.1} GB total{}",
+                avail_mb as f32 / 1024.0,
+                total_mb as f32 / 1024.0,
+                if low { " (low memory)" } else { "" }
+            )
+            .into(),
+        );
+    } else {
+        ui.set_device_ram_label("On-device ARM64 NEON · Cohere 2.0 ready".into());
     }
     ui.set_language_names(
         Rc::new(slint::VecModel::from(
@@ -1233,130 +1861,145 @@ pub fn build_ui() -> AppWindow {
         ui.on_download_model(move || {
             let Some(ui) = weak.upgrade() else { return };
             let index = ui.get_selected_model().max(0) as usize;
-            if ui.get_model_downloading() {
-                note(&weak, &log, "A model download is already in progress.");
-                return;
-            }
+            let spec = stt::model(index);
             if stt::model_installed(index) {
                 sync_model_ui(&ui);
                 note(&weak, &log, "Model is already installed — onloading to RAM.");
                 ui.invoke_onload_model(index as i32);
                 return;
             }
-            let spec = stt::model(index);
-            if let Some(dir) = stt::model_path(index).and_then(|p| p.parent().map(|x| x.to_path_buf())) {
-                let free = platform::free_space_bytes(&dir);
-                let needed = spec.min_bytes + 32 * 1024 * 1024;
-                if free >= 0 && (free as u64) < needed {
-                    ui.set_status_text(
-                        format!(
-                            "Not enough free space for {} ({} free)",
-                            spec.name,
-                            stt::human_size(free as u64)
-                        )
-                        .into(),
-                    );
-                    return;
+            note(&weak, &log, &format!("Downloading {} ({})…", spec.name, spec.size));
+            start_model_download(index);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let log = log.clone();
+        ui.on_cancel_download(move || {
+            platform::cancel_download();
+            note(&weak, &log, "Pausing model download (resumable)…");
+            if let Some(ui) = weak.upgrade() {
+                ui.set_status_text("Pausing download — tap Download anytime to resume".into());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let log = log.clone();
+        ui.on_open_playground(move || {
+            match platform::open_playground() {
+                Ok(()) => note(&weak, &log, "Opened keyboard test playground."),
+                Err(e) => {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_status_text(e.clone().into());
+                    }
+                    note(&weak, &log, &e);
                 }
             }
-            let start_info = format!("Connecting to HuggingFace · 0% of {}", spec.size);
-            ui.set_model_downloading(true);
-            ui.set_model_progress(0.0);
-            ui.set_model_download_info(start_info.clone().into());
-            ui.set_status_text(format!("Downloading {} ({})…", spec.name, spec.size).into());
-            set_download_state(index, true, 0.0, start_info);
-            update_ui_model_lists(&ui);
-            note(&weak, &log, &format!("Downloading {} ({})…", spec.name, spec.size));
-
-            let weak = weak.clone();
-            let log = log.clone();
-            std::thread::spawn(move || {
-                let started_at = std::time::Instant::now();
-                let mut last_update =
-                    std::time::Instant::now() - std::time::Duration::from_secs(1);
-                let progress_weak = weak.clone();
-                let name = spec.name;
-                let fallback_total = spec.min_bytes;
-                let result = stt::download_model(index, move |done, total| {
-                    let eff_total = if total > 0 { total } else { fallback_total };
-                    let is_complete = eff_total > 0 && done >= eff_total;
-                    if !is_complete
-                        && last_update.elapsed() < std::time::Duration::from_millis(80)
-                    {
-                        return;
-                    }
-                    last_update = std::time::Instant::now();
-                    let frac = if eff_total > 0 {
-                        (done as f32 / eff_total as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let done_mb = done as f64 / 1_048_576.0;
-                    let total_mb = eff_total as f64 / 1_048_576.0;
-                    let elapsed_s = started_at.elapsed().as_secs_f64().max(0.1);
-                    let speed_mb = done_mb / elapsed_s;
-                    let pct = (frac * 100.0).round() as i32;
-                    let info = format!(
-                        "{done_mb:.1} / {total_mb:.1} MB · {speed_mb:.1} MB/s · {pct}%"
-                    );
-                    set_download_state(index, true, frac, info.clone());
-                    let progress_weak = progress_weak.clone();
-                    on_ui(move || {
-                        if let Some(ui) = progress_weak.upgrade() {
-                            ui.set_model_progress(frac);
-                            ui.set_model_downloading(true);
-                            ui.set_model_download_info(info.clone().into());
-                            ui.set_status_text(
-                                format!("Downloading {name}… {pct}% ({done_mb:.1} MB)").into(),
-                            );
-                            update_ui_model_lists(&ui);
-                        }
-                    });
-                });
-
-                set_download_state(
-                    index,
-                    false,
-                    if result.is_ok() { 1.0 } else { 0.0 },
-                    String::new(),
-                );
-
-                // Automatically onload the newly downloaded model into RAM!
-                let onload_outcome = if result.is_ok() {
-                    Some(stt::onload_model(index))
-                } else {
-                    None
-                };
-
-                let done_weak = weak.clone();
-                let done_log = log.clone();
-                let name = spec.name;
-                let error = result.err();
-                on_ui(move || {
-                    if let Some(ui) = done_weak.upgrade() {
-                        ui.set_model_downloading(false);
-                        ui.set_model_download_info("".into());
-                        match error {
-                            None => {
-                                ui.set_model_progress(1.0);
-                                sync_model_ui(&ui);
-                                let status_msg = match onload_outcome {
-                                    Some(Ok(msg)) => format!("{name} installed & {msg}"),
-                                    _ => format!("{name} installed and ready"),
-                                };
-                                ui.set_status_text(status_msg.clone().into());
-                                note(&done_weak, &done_log, &status_msg);
-                            }
-                            Some(e) => {
-                                ui.set_model_progress(0.0);
-                                sync_model_ui(&ui);
-                                ui.set_status_text(format!("Download failed: {e}").into());
-                                note(&done_weak, &done_log, &format!("Download failed: {e}"));
-                            }
-                        }
-                    }
-                });
-            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_pick_kb_theme(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (id, name) = api::KB_THEMES.get(idx.max(0) as usize).copied().unwrap_or(api::KB_THEMES[0]);
+            ui.set_kb_theme_index(idx.max(0));
+            update_settings(|st| st.kb_theme = id.to_string());
+            platform::sync_keyboard_settings();
+            ui.set_status_text(format!("Keyboard theme: {name}").into());
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_pick_kb_height(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (id, name) = api::KB_HEIGHTS.get(idx.max(0) as usize).copied().unwrap_or(api::KB_HEIGHTS[1]);
+            ui.set_kb_height_index(idx.max(0));
+            update_settings(|st| st.kb_height = id.to_string());
+            platform::sync_keyboard_settings();
+            ui.set_status_text(format!("Keyboard height: {name}").into());
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_pick_style(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (id, name) = api::TRANSCRIPT_STYLES.get(idx.max(0) as usize).copied().unwrap_or(api::TRANSCRIPT_STYLES[0]);
+            ui.set_style_index(idx.max(0));
+            update_settings(|st| st.transcript_style = id.to_string());
+            platform::sync_keyboard_settings();
+            throttled_sync_keyboard_catalog(true);
+            ui.set_status_text(format!("Cohere 2.0 style: {name}").into());
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_kb_number_row(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let next = !ui.get_kb_number_row();
+            ui.set_kb_number_row(next);
+            update_settings(|st| st.kb_number_row = next);
+            platform::sync_keyboard_settings();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_kb_haptics(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let next = !ui.get_kb_haptics();
+            ui.set_kb_haptics(next);
+            update_settings(|st| st.kb_haptics = next);
+            platform::sync_keyboard_settings();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_kb_sound(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let next = !ui.get_kb_sound();
+            ui.set_kb_sound(next);
+            update_settings(|st| st.kb_sound = next);
+            platform::sync_keyboard_settings();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_kb_auto_caps(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let next = !ui.get_kb_auto_caps();
+            ui.set_kb_auto_caps(next);
+            update_settings(|st| st.kb_auto_caps = next);
+            platform::sync_keyboard_settings();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_kb_double_space(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let next = !ui.get_kb_double_space();
+            ui.set_kb_double_space(next);
+            update_settings(|st| st.kb_double_space_period = next);
+            platform::sync_keyboard_settings();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_kb_glide(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let next = !ui.get_kb_glide();
+            ui.set_kb_glide(next);
+            update_settings(|st| st.kb_glide_typing = next);
+            platform::sync_keyboard_settings();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_kb_suggestions(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let next = !ui.get_kb_suggestions();
+            ui.set_kb_suggestions(next);
+            update_settings(|st| st.kb_suggestions = next);
+            platform::sync_keyboard_settings();
         });
     }
     {
@@ -1532,21 +2175,21 @@ pub fn build_ui() -> AppWindow {
                     ui.set_auto_type_ok(platform::ime_ready());
                     if ime_en {
                         ui.set_status_text(
-                            "Select “QuickSTT Voice Auto-Type” in the keyboard picker".into(),
+                            "Select “QuickSTT Keyboard” in the keyboard picker".into(),
                         );
                         note(
                             &weak,
                             &log,
-                            "Opened keyboard picker for QuickSTT Voice Auto-Type.",
+                            "Opened keyboard picker for QuickSTT Keyboard.",
                         );
                     } else {
                         ui.set_status_text(
-                            "Enable “QuickSTT Voice Auto-Type” in On-screen keyboards".into(),
+                            "Enable “QuickSTT Keyboard” in On-screen keyboards".into(),
                         );
                         note(
                             &weak,
                             &log,
-                            "Opened keyboard settings for QuickSTT Voice Auto-Type.",
+                            "Opened keyboard settings for QuickSTT Keyboard.",
                         );
                     }
                 }
@@ -1789,9 +2432,11 @@ pub fn build_ui() -> AppWindow {
             let (code, name) = api::LANGUAGES
                 .get(idx.max(0) as usize)
                 .copied()
-                .unwrap_or(api::LANGUAGES[0]);
+                .unwrap_or(api::LANGUAGES[1]);
             ui.set_language_index(idx.max(0));
             update_settings(|st| st.language = code.to_string());
+            platform::sync_keyboard_settings();
+            throttled_sync_keyboard_catalog(true);
             ui.set_status_text(format!("Language: {name}").into());
         });
     }
@@ -2511,7 +3156,8 @@ fn transcribe_samples(samples: Vec<f32>, health: u8, model: usize) -> PendingTur
             Err(e) => fail(format!("API transcription failed: {e}")),
         };
     }
-    match stt::transcribe(&wav, model) {
+    let cur_settings = settings_snapshot();
+    match stt::transcribe_with_opts(&wav, model, &cur_settings.language, &cur_settings.transcript_style) {
         Ok(text) if !text.trim().is_empty() => PendingTurn {
             text: text.trim().to_string(),
             seconds,

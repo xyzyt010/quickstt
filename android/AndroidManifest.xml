@@ -44,7 +44,8 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
     <application
-        android:label="QuickSTT"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
         android:hasCode="true"
         android:allowBackup="true"
@@ -68,6 +69,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Native EditText playground to test the keyboard, glide, themes & local STT models. -->
+        <activity
+            android:name="ai.quickstt.app.KeyboardPlaygroundActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:windowSoftInputMode="adjustResize" />
 
         <!-- Keeps QuickSTT alive in the background and owns the floating
              bubble. `microphone` because the service exists for the
