@@ -308,8 +308,8 @@ const SIDE_EXP_H: i32 = 58;
 // Compact TextBoard popup footprint (logical px): comfortable readable dimensions.
 const TB_W: i32 = 340;
 const TB_H: i32 = 140;
-const AC_W: i32 = 560;
-const AC_H: i32 = 430;
+const AC_W: i32 = 620;
+const AC_H: i32 = 560;
 // Tight dock air-gaps (physical px): collapsed bars rest 6px off the edge,
 // and expanded side cards start at that SAME 6px edge — the expanded pair
 // grows out of the mini bar in place (outer edge + centre pinned), which is
@@ -581,7 +581,7 @@ impl DotScope {
     /// cols*rows), ready for the Slint dot grid. Both traces are sampled
     /// (OpenCode buildTraces geometry), rasterized to per-trace
     /// instant/core fields, screen-blended, then one phosphor pass.
-    fn render(&mut self, cols: usize, rows: usize, width: f32, pitch: f32, dt: f32) -> (Vec<f32>, Vec<slint::Color>) {
+    fn render(&mut self, cols: usize, rows: usize, width: f32, height: f32, pitch: f32, dt: f32) -> (Vec<f32>, Vec<slint::Color>) {
         if cols != self.grid_cols || rows != self.grid_rows {
             self.grid_cols = cols;
             self.grid_rows = rows;
@@ -595,6 +595,9 @@ impl DotScope {
         let samples = (cols - 1) * 3 + 1;
         let mid = (rows - 1) as f32 / 2.0;
         let half = (mid - 0.55).max(0.5);
+        // Stay strictly inside the interior grid rows: the outer rows stay
+        // dark so a wave crest can never touch (let alone leave) the pill.
+        let bound = (mid - 1.05).max(0.5);
         // OpenCode rest helix: breathes on a 5.5 s sine even in silence
         // (the amplitude term vanishes; a faint braid remains).
         let breath = 0.5 + 0.5 * (self.time * DS_TAU / 5.5).sin();
@@ -613,7 +616,7 @@ impl DotScope {
             // Rest helix: OpenCode's 0.55–0.9 rows are on a ~13-row grid
             // (half≈5.45) ≈ 10–16% of half. Express relative to OUR half
             // (scaled by live calm) or the idle braid looms 2x too large.
-            let rest = half * (0.10 + 0.065 * breath) * (0.4 + 0.6 * tr.live);
+            let rest = half * (0.07 + 0.06 * breath) * (0.4 + 0.6 * tr.live);
             // Two distinct travelling wave lanes (OpenCode's dual voice
             // traces): at rest they sit clearly apart as two parallel
             // ribbons; on louder speech they drift closer and occasionally
@@ -638,11 +641,17 @@ impl DotScope {
                     spread += tr.past(delay, 1 + c)
                         * (DS_TAU * DS_SPATIAL[c] * xn - tr.phases[c]).sin();
                 }
-                let helix = (rest + half * 0.36 * a * reach)
-                    * (DS_TAU * 2.2 * xn - tr.carrier - carrier_off).sin();
-                let y = half * ((helix + half * 0.48 * spread * reach) / half).tanh() * ends;
-                let sep = half * (0.56 - 0.14 * (a * 1.4).min(1.0)) * ends;
-                self.ys[ti][s] = mid + lane_dir * sep - sign * y;
+                let helix = (rest + half * 0.78 * a * reach)
+                    * (DS_TAU * 2.35 * xn - tr.carrier - carrier_off).sin();
+                let y_rel = ((helix + half * 0.68 * spread * reach) / half).tanh();
+                // Two traces sit close together in silence and gain a bit of
+                // separation under speech, while their 0.72-bound undulation
+                // makes them cross/overlap like OpenCode's dual wave loops.
+                // The tanh bounds the sum so every crest stays inside the
+                // interior grid rows and never touches the pill edge.
+                let sep = (0.12 + 0.26 * a.min(1.0)) * ends;
+                let frac = (lane_dir * sep - sign * 1.02 * y_rel * ends) / 1.0;
+                self.ys[ti][s] = mid + frac.tanh() * bound;
             }
             // Brightness pass with OpenCode dwell smoothing: steep beam
             // slopes dim (lingering falls), so strokes read continuous
@@ -738,9 +747,20 @@ impl DotScope {
                     * (1.0 - 0.7 * ds_smoothstep(0.35, 0.95, yn))
                     * (0.5 + 0.5 * live);
                 // dark theme alpha = a0 + (0.96-a0)·P^(0.9·mix(1.4,1,fresh))
-                let alpha =
-                    (a0 + (0.96 - a0) * p.powf(0.9 * (1.4 - 0.4 * fresh)))
-                        .clamp(0.0, 1.0);
+                // Mask to the pill's capsule shape: dots near the rounded
+                // ends/top/bottom fade to zero so nothing ever paints outside
+                // the visible pill (Slint clips the rectangle too).
+                let cx = origin_x + i as f32 * pitch;
+                let cy = (height - rows as f32 * pitch) / 2.0 + j as f32 * pitch;
+                let cap_r = (height * 0.5).max(1.0);
+                let straight = (width * 0.5 - cap_r).max(0.0);
+                let ddx = ((cx - width * 0.5).abs() - straight).max(0.0);
+                let ddy = cy - height * 0.5;
+                let cap_dist = (ddx * ddx + ddy * ddy).sqrt();
+                let capsule = ds_smoothstep(0.0, 1.0, (cap_r - 2.5 - cap_dist) / 4.5);
+                let alpha = ((a0 + (0.96 - a0) * p.powf(0.9 * (1.4 - 0.4 * fresh)))
+                    * capsule)
+                    .clamp(0.0, 1.0);
                 // core = clamp(P²·1.1, 0, 0.9)·mix(0.3, 1, fresh)
                 let core_mix = (p * p * 1.1).min(0.9) * (0.3 + 0.7 * fresh);
                 let cr = YOU_BASE[0] + (YOU_CORE[0] - YOU_BASE[0]) * core_mix;
@@ -3017,6 +3037,294 @@ fn copy_text_to_clipboard(text: &str) -> bool {
     }
 }
 
+/// Read text from the system clipboard (explicit Ctrl+V in the Agent chat
+/// input; Slint's TextInput paste is not reliable across all backends and
+/// always single-line). Returns None when the clipboard is empty/unavailable.
+fn read_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        for _ in 0..5 {
+            unsafe {
+                if OpenClipboard(None).is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                let text = (|| -> Option<String> {
+                    let h = GetClipboardData(13).ok()?;
+                    if h.0 == 0 {
+                        return None;
+                    }
+                    let ptr = GlobalLock(h) as *const u16;
+                    if ptr.is_null() {
+                        return None;
+                    }
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 && len < 200_000 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let out = String::from_utf16_lossy(slice);
+                    let _ = GlobalUnlock(h);
+                    Some(out)
+                })();
+                let _ = CloseClipboard();
+                return text;
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::process::{Command, Stdio};
+        let try_cmd = |prog: &str, args: &[&str]| -> Option<String> {
+            let out = Command::new(prog)
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&out.stdout).to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if let Some(s) = try_cmd("wl-paste", &["--no-newline"]) {
+                return Some(s);
+            }
+        }
+        try_cmd("xclip", &["-selection", "clipboard", "-o"])
+            .or_else(|| try_cmd("xsel", &["--clipboard", "--output"]))
+            .or_else(|| try_cmd("wl-paste", &["--no-newline"]))
+    }
+}
+
+fn fmt_elapsed_ms(ms: u64) -> String {
+    if ms < 60_000 {
+        format!("{:.1}s", ms as f32 / 1000.0)
+    } else {
+        let total = ms / 1000;
+        format!("{}:{:02}", total / 60, total % 60)
+    }
+}
+
+fn fmt_tok(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Estimate the auto-growing Agent reply box height (lines from explicit
+/// newlines + soft wrapping) and the full scrollable content height.
+fn estimate_reply_heights(text: &str, width_px: f32) -> (f32, f32) {
+    let chars_per_line = ((width_px - 34.0) / 8.2).max(18.0) as usize;
+    let mut lines = 0usize;
+    for para in text.split('\n') {
+        let n = para.chars().count();
+        lines += if n == 0 { 1 } else { (n + chars_per_line - 1) / chars_per_line };
+    }
+    let lines = lines.max(1);
+    let content = (lines as f32 * 22.0 + 18.0).max(44.0);
+    let box_h = content.clamp(44.0, 148.0);
+    (box_h, content)
+}
+
+// ── Desktop vision/computer-use helper (`quickstt --cu …`) ──────────────
+// A tiny CLI any harness can invoke through its shell tool for a vision
+// loop: screenshot -> inspect -> move/click/type/wait -> screenshot again.
+// No custom harness is involved; this only exposes desktop primitives.
+
+fn cu_run(prog: &str, args: &[&str]) -> bool {
+    std::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn cu_screenshot(path: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let tmp = std::env::temp_dir().join("quickstt-cu-shot.bmp");
+        if !widget_platform::save_screen_bmp(&tmp) {
+            return false;
+        }
+        match image::open(&tmp) {
+            Ok(img) => {
+                let ok = img.save(path).is_ok();
+                let _ = std::fs::remove_file(&tmp);
+                ok
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::fs::remove_file(path);
+        cu_run("import", &["-window", "root", path])
+            || cu_run("scrot", &["-o", path])
+            || cu_run("gnome-screenshot", &["-f", path])
+    }
+}
+
+fn cu_move_click(x: i32, y: i32, button: u32, repeat: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
+            MOUSEEVENTF_RIGHTUP,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        unsafe {
+            if SetCursorPos(x, y).is_err() {
+                return false;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        for _ in 0..repeat.max(1) {
+            unsafe {
+                if button == 3 {
+                    mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+                } else {
+                    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                }
+            }
+            if repeat > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let xs = x.to_string();
+        let ys = y.to_string();
+        let btn = if button == 3 { "3" } else { "1" };
+        if cu_run("xdotool", &["mousemove", &xs, &ys]) {
+            let r = repeat.max(1).to_string();
+            return cu_run("xdotool", &["click", "--repeat", &r, "--delay", "80", btn]);
+        }
+        false
+    }
+}
+
+fn cu_key(keys: &[String]) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut seq = keys.join(" ");
+        for (from, to) in [("ctrl+", "^"), ("control+", "^"), ("alt+", "%"), ("shift+", "+")] {
+            seq = seq.replace(from, to);
+        }
+        let low = seq.to_lowercase();
+        if low == "return" || low == "enter" {
+            seq = "{ENTER}".into();
+        } else if low == "escape" || low == "esc" {
+            seq = "{ESC}".into();
+        } else if low == "tab" {
+            seq = "{TAB}".into();
+        }
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{}')",
+            seq.replace('\'', "''")
+        );
+        cu_run("powershell", &["-NoProfile", "-Command", &script])
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut args: Vec<&str> = vec!["key", "--clearmodifiers"];
+        args.extend(keys.iter().map(|s| s.as_str()));
+        cu_run("xdotool", &args)
+    }
+}
+
+fn cu_type(text: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        unsafe { send_unicode_text(text) };
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cu_run("xdotool", &["type", "--clearmodifiers", "--delay", "8", "--", text])
+    }
+}
+
+/// Entry point for the hidden `--cu` subcommand. Returns a process exit code.
+fn run_cu_cli(args: &[String]) -> i32 {
+    let sub = args.get(0).map(|s| s.as_str()).unwrap_or("");
+    let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+    let ok = match sub {
+        "screenshot" => rest.get(0).map(|p| cu_screenshot(p)).unwrap_or(false),
+        "move" => {
+            let x = rest.get(0).and_then(|v| v.parse::<i32>().ok());
+            let y = rest.get(1).and_then(|v| v.parse::<i32>().ok());
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+                        unsafe { SetCursorPos(x, y).is_ok() }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let xs = x.to_string();
+                        let ys = y.to_string();
+                        cu_run("xdotool", &["mousemove", &xs, &ys])
+                    }
+                }
+                _ => false,
+            }
+        }
+        "click" | "rightclick" | "doubleclick" => {
+            let x = rest.get(0).and_then(|v| v.parse::<i32>().ok());
+            let y = rest.get(1).and_then(|v| v.parse::<i32>().ok());
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let button = if sub == "rightclick" { 3 } else { 1 };
+                    let repeat = if sub == "doubleclick" { 2 } else { 1 };
+                    cu_move_click(x, y, button, repeat)
+                }
+                _ => false,
+            }
+        }
+        "key" => cu_key(&rest),
+        "type" => cu_type(&rest.join(" ")),
+        "wait" => {
+            let ms = rest
+                .get(0)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(500)
+                .min(60_000);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            true
+        }
+        _ => false,
+    };
+    if ok { 0 } else { 1 }
+}
+
 /// Linux paste: clipboard + Ctrl+V into the focused window, mirroring the
 /// Windows timing (40ms settle, 50ms refocus). Wayland via wl-copy + wtype,
 /// X11 via xclip + xdotool (all installed by scripts/install.sh).
@@ -3744,6 +4052,15 @@ fn load_tray_icon() -> Option<(Vec<u8>, u32, u32)> {
 }
 
 fn main() -> QuickSttResult<()> {
+    // Hidden desktop vision/computer-use helper (`quickstt --cu …`), invoked
+    // by agent harnesses through their shell tool. Handled before any GUI or
+    // single-instance forwarding so it never touches a running app instance.
+    {
+        let argv: Vec<String> = std::env::args().collect();
+        if let Some(pos) = argv.iter().position(|a| a == "--cu") {
+            std::process::exit(run_cu_cli(&argv[pos + 1..]));
+        }
+    }
     // Hidden helper mode for Needle 3: the GUI spawns itself with
     // QUICKSTT_NEEDLE_WORKER=1 and talks JSON lines over stdin/stdout, so
     // `unload()` can kill the process and reclaim libcactus's threads/RAM.
@@ -5419,7 +5736,9 @@ fn dock_hop(
     let agent_chat = AgentChat::new().unwrap();
     widget_platform::configure_interactive_window(agent_chat.window());
     let _ = agent_chat.hide();
-    widget_platform::force_layered(agent_chat.window());
+    // Do NOT force_layered() here: on Windows it sets WS_EX_NOACTIVATE, which
+    // stopped the Agent chat from receiving keyboard input. The chat window is
+    // a normal focusable interactive window (shown via show_interactive_window).
     // Auto-follow: the visible board tracks the pill (hover-expand, dock
     // hops). A user drag of the board disables follow until it re-shows.
     let tb_follow = Arc::new(Mutex::new(true));
@@ -5537,6 +5856,70 @@ fn dock_hop(
                 w.invoke_focus_reply();
             }
             log_line("agent chat context cleared");
+        });
+    }
+    {
+        // Explicit clipboard paste (Ctrl+V / Shift+Insert in the reply box).
+        let ac = agent_chat.as_weak();
+        agent_chat.on_paste_requested(move || {
+            let Some(w) = ac.upgrade() else { return };
+            let Some(clip) = read_clipboard_text() else {
+                log_line("agent chat paste: clipboard empty/unavailable");
+                return;
+            };
+            let mut text = w.get_reply_text().to_string();
+            if text.chars().count() + clip.chars().count() > 14000 {
+                return;
+            }
+            text.push_str(&clip);
+            w.set_reply_text(text.into());
+            w.invoke_focus_reply_end();
+            log_line(&format!("agent chat paste: {} chars", clip.len()));
+        });
+    }
+    {
+        let ac = agent_chat.as_weak();
+        agent_chat.on_memory_opened(move || {
+            let mem = quickstt_core::models::memory::load();
+            if let Some(w) = ac.upgrade() {
+                w.set_memory_text(mem.clone().into());
+                w.set_memory_tokens_text(
+                    format!(
+                        "~{} / {} tokens",
+                        quickstt_core::models::memory::estimate_tokens(&mem),
+                        quickstt_core::models::memory::MAX_TOKENS
+                    )
+                    .into(),
+                );
+            }
+            log_line("agent memory opened");
+        });
+    }
+    {
+        let ac = agent_chat.as_weak();
+        agent_chat.on_save_memory(move |text: slint::SharedString| {
+            let raw = text.to_string();
+            match quickstt_core::models::memory::save(&raw) {
+                Ok(()) => {
+                    let saved = quickstt_core::models::memory::load();
+                    if let Some(w) = ac.upgrade() {
+                        w.set_memory_text(saved.clone().into());
+                        w.set_memory_tokens_text(
+                            format!(
+                                "~{} / {} tokens",
+                                quickstt_core::models::memory::estimate_tokens(&saved),
+                                quickstt_core::models::memory::MAX_TOKENS
+                            )
+                            .into(),
+                        );
+                    }
+                    log_line(&format!(
+                        "agent memory saved (~{} tokens)",
+                        quickstt_core::models::memory::estimate_tokens(&saved)
+                    ));
+                }
+                Err(e) => log_line(&format!("agent memory save FAILED: {e:#}")),
+            }
         });
     }
     {
@@ -6411,7 +6794,7 @@ fn dock_hop(
     // ticker advances the 240 Hz sim and publishes the dots.
     let dot_scope = Arc::new(Mutex::new(DotScope::new()));
     let dot_level = Arc::new(Mutex::new(0.0f32));
-    let dot_geom = Arc::new(Mutex::new((200.0f32, 58usize, 9usize, 3.0f32)));
+    let dot_geom = Arc::new(Mutex::new((200.0f32, 58usize, 9usize, 3.0f32, 54.0f32)));
     let dot_active = Arc::new(AtomicBool::new(false));
     let mut tick: u32 = 0;
     let mut prev_transcribing = false;
@@ -6629,6 +7012,9 @@ fn dock_hop(
     let mut last_assistant_reply_seq = 0u64;
     let mut last_assistant_paste_seq = 0u64;
     let mut last_chat_seq = 0u64;
+    let mut last_activity_seq = 0u64;
+    let mut last_memory_seq = 0u64;
+    let mut last_usage_text = String::new();
     let mut prev_assistant_busy = false;
     #[allow(unused_variables)]
     let show_traymenu_poll = show_traymenu.clone();
@@ -6695,13 +7081,13 @@ fn dock_hop(
                 let Some(p) = pill_a.upgrade() else { return };
                 // ── DotScope publish at ~60 fps (see dot_scope decl) ──
                 if dot_active_a.load(Ordering::Relaxed) {
-                    let (w, cols, rows, pitch) = *mlock(&dot_geom_a);
+                    let (w, cols, rows, pitch, height) = *mlock(&dot_geom_a);
                     let level = *mlock(&dot_level_a);
                     let dt = last_dot.elapsed().as_secs_f32().min(0.1);
                     last_dot = std::time::Instant::now();
                     if let Ok(mut s) = dot_scope_a.lock() {
                         s.advance(dt, level);
-                        let (field, colors) = s.render(cols, rows, w, pitch, dt);
+                        let (field, colors) = s.render(cols, rows, w, height, pitch, dt);
                         p.set_dot_field(ModelRc::new(VecModel::from_slice(&field)));
                         p.set_dot_colors(ModelRc::new(VecModel::from_slice(&colors)));
                     }
@@ -9935,8 +10321,23 @@ fn dock_hop(
                                 s.settings.agentic_models.get(&provider),
                                 s.settings.agentic_custom_models.get(&provider),
                             );
-                            if cur_str(&d.get_agentic_models()) != models {
-                                d.set_agentic_models(rc_str(&models));
+                            let gsearch = d.get_agentic_model_search().to_string();
+                            let gfiltered: Vec<String> = if gsearch.trim().is_empty() {
+                                models.clone()
+                            } else {
+                                let q = gsearch.trim().to_lowercase();
+                                models
+                                    .iter()
+                                    .filter(|m| m.to_lowercase().contains(&q))
+                                    .cloned()
+                                    .collect()
+                            };
+                            if cur_str(&d.get_agentic_models()) != gfiltered {
+                                d.set_agentic_models(rc_str(&gfiltered));
+                            }
+                            let glabel = s.settings.agentic_model.clone();
+                            if d.get_agentic_model_label().as_str() != glabel.as_str() {
+                                d.set_agentic_model_label(glabel.into());
                             }
                             let midx = models
                                 .iter()
@@ -10034,6 +10435,11 @@ fn dock_hop(
                                             display.push(m.clone());
                                         }
                                     }
+                                    for m in &s.settings.harness_custom_models {
+                                        if !display.contains(m) {
+                                            display.push(m.clone());
+                                        }
+                                    }
                                     // Keep a persisted selection visible even
                                     // when the harness list is unavailable.
                                     let saved_model = s.settings.harness_model.trim();
@@ -10042,8 +10448,29 @@ fn dock_hop(
                                     {
                                         display.push(saved_model.to_string());
                                     }
-                                    if cur_str(&d.get_harness_models()) != display {
-                                        d.set_harness_models(rc_str(&display));
+                                    let hsearch = d.get_harness_model_search().to_string();
+                                    let hfiltered: Vec<String> = if hsearch.trim().is_empty() {
+                                        display.clone()
+                                    } else {
+                                        let q = hsearch.trim().to_lowercase();
+                                        display
+                                            .iter()
+                                            .filter(|m| {
+                                                !m.starts_with('(') && m.to_lowercase().contains(&q)
+                                            })
+                                            .cloned()
+                                            .collect()
+                                    };
+                                    if cur_str(&d.get_harness_models()) != hfiltered {
+                                        d.set_harness_models(rc_str(&hfiltered));
+                                    }
+                                    let hlabel = if saved_model.is_empty() {
+                                        default_label.to_string()
+                                    } else {
+                                        saved_model.to_string()
+                                    };
+                                    if d.get_harness_model_label().as_str() != hlabel.as_str() {
+                                        d.set_harness_model_label(hlabel.into());
                                     }
                                     let midx = display
                                         .iter()
@@ -10208,12 +10635,15 @@ fn dock_hop(
                 *mlock(&dot_level_timer) = if live_bars { target } else { 0.0 };
                 if phase == 1 {
                     let w = last_upper_w.max(90) as f32;
-                    // 3.0px pitch (pill.slint mirrors this). The recording
-                    // status pill is 54px tall with two separated wave lanes;
-                    // 17 rows × 3px = 51px fits with 1.5px air top/bottom.
+                    let vert = *mlock(&vertical_timer);
+                    // Recording pill height: 54px bottom / 34px side dock.
+                    // Keep a generous dark margin all around the dot grid
+                    // (11 rows = 33px in 54px; 5 rows = 15px in 34px) so the
+                    // dual-wave lines always stay comfortably inside the pill.
+                    let pill_h = if vert { 34.0f32 } else { 54.0f32 };
                     let pitch = 3.0f32;
-                    let cols = (((w - 20.0) / pitch).floor() as usize).clamp(20, 72);
-                    let mut rows = ((54.0f32 / pitch).floor() as usize).saturating_sub(1);
+                    let cols = (((w - 26.0) / pitch).floor() as usize).clamp(20, 72);
+                    let mut rows = (((pill_h - 16.0) / pitch).floor() as usize);
                     if rows % 2 == 0 {
                         rows = rows.saturating_sub(1);
                     }
@@ -10224,7 +10654,7 @@ fn dock_hop(
                     if p.get_dot_rows() != rows as i32 {
                         p.set_dot_rows(rows as i32);
                     }
-                    *mlock(&dot_geom_timer) = (w, cols, rows, pitch);
+                    *mlock(&dot_geom_timer) = (w, cols, rows, pitch, pill_h);
                     dot_active_timer.store(true, Ordering::Relaxed);
                 } else {
                     dot_active_timer.store(false, Ordering::Relaxed);
@@ -10349,15 +10779,144 @@ fn dock_hop(
                 if let Some(ac) = agent_chat_w.upgrade() {
                     if s.assistant_chat_seq != last_chat_seq {
                         last_chat_seq = s.assistant_chat_seq;
-                        let msgs: Vec<ChatMsg> = s
-                            .assistant_chat
+                        // Keep the rendered transcript bounded: the Slint
+                        // software renderer lays out the whole scroll content
+                        // with i16 physical-pixel coordinates, and one giant
+                        // pasted/answered message plus many turns could
+                        // overflow it (a freeze/crash while typing). Full
+                        // text stays in AppState; the UI shows the recent
+                        // turns and truncates very long entries.
+                        let start = s.assistant_chat.len().saturating_sub(20);
+                        let msgs: Vec<ChatMsg> = s.assistant_chat[start..]
                             .iter()
-                            .map(|(k, t)| ChatMsg {
-                                kind: *k as i32,
-                                text: t.clone().into(),
+                            .map(|(k, t)| {
+                                let shown: String = if t.chars().count() > 2500 {
+                                    let mut out: String = t.chars().take(2500).collect();
+                                    out.push_str("… (truncated)");
+                                    out
+                                } else {
+                                    t.clone()
+                                };
+                                ChatMsg {
+                                    kind: *k as i32,
+                                    text: shown.into(),
+                                }
                             })
                             .collect();
                         ac.set_messages(ModelRc::new(VecModel::from_slice(&msgs)));
+                    }
+                    if s.assistant_activity_seq != last_activity_seq {
+                        last_activity_seq = s.assistant_activity_seq;
+                        let items: Vec<ActivityItem> = s
+                            .assistant_activity
+                            .iter()
+                            .map(|a| ActivityItem {
+                                id: a.id as i32,
+                                kind: a.kind as i32,
+                                title: a.title.clone().into(),
+                                detail: a.detail.clone().into(),
+                                status: a.status as i32,
+                                elapsed: fmt_elapsed_ms(a.elapsed_ms).into(),
+                            })
+                            .collect();
+                        ac.set_activity(ModelRc::new(VecModel::from_slice(&items)));
+                        ac.set_activity_summary(s.assistant_activity_summary.clone().into());
+                    }
+                    let elapsed_ms = if s.assistant_busy && s.assistant_turn_started_ms > 0 {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| (d.as_millis() as u64).saturating_sub(s.assistant_turn_started_ms))
+                            .unwrap_or(s.assistant_elapsed_ms)
+                    } else {
+                        s.assistant_elapsed_ms
+                    };
+                    let elapsed_s = fmt_elapsed_ms(elapsed_ms);
+                    if ac.get_activity_elapsed().as_str() != elapsed_s.as_str() {
+                        ac.set_activity_elapsed(elapsed_s.into());
+                    }
+                    {
+                        let mut parts: Vec<String> = Vec::new();
+                        parts.push(if s.assistant_busy { "Working".into() } else { "Activity".into() });
+                        if !s.assistant_activity_summary.trim().is_empty() {
+                            parts.push(s.assistant_activity_summary.trim().to_string());
+                        }
+                        if !s.assistant_activity.is_empty() {
+                            let n = s.assistant_activity.len();
+                            parts.push(format!("{} step{}", n, if n == 1 { "" } else { "s" }));
+                        }
+                        let hdr = parts.join(" · ");
+                        if ac.get_activity_header().as_str() != hdr.as_str() {
+                            ac.set_activity_header(hdr.into());
+                        }
+                    }
+                    {
+                        let backend = s.settings.agent_backend.trim().to_lowercase();
+                        let show_usage = !backend.is_empty() && backend != "needle";
+                        if ac.get_show_usage() != show_usage {
+                            ac.set_show_usage(show_usage);
+                        }
+                        if show_usage {
+                            let u = &s.assistant_usage;
+                            let mut text = format!(
+                                "↑ {} in · ↓ {} out · {} tok",
+                                fmt_tok(u.input),
+                                fmt_tok(u.output),
+                                fmt_tok(u.total())
+                            );
+                            if u.reasoning > 0 {
+                                text.push_str(&format!(" · {} reasoning", fmt_tok(u.reasoning)));
+                            }
+                            if u.cache_read > 0 {
+                                text.push_str(&format!(" · {} cached", fmt_tok(u.cache_read)));
+                            }
+                            if let Some(c) = u.cost_usd {
+                                text.push_str(&format!(" · ${c:.4}"));
+                            }
+                            if last_usage_text != text {
+                                last_usage_text = text.clone();
+                                ac.set_usage_text(text.into());
+                            }
+                        } else if !last_usage_text.is_empty() {
+                            last_usage_text.clear();
+                            ac.set_usage_text("".into());
+                        }
+                    }
+                    if s.assistant_memory_seq != last_memory_seq {
+                        last_memory_seq = s.assistant_memory_seq;
+                        if ac.get_memory_open() {
+                            let mem = quickstt_core::models::memory::load();
+                            ac.set_memory_text(mem.clone().into());
+                            ac.set_memory_tokens_text(
+                                format!(
+                                    "~{} / {} tokens",
+                                    quickstt_core::models::memory::estimate_tokens(&mem),
+                                    quickstt_core::models::memory::MAX_TOKENS
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                    {
+                        let reply = ac.get_reply_text().to_string();
+                        let (box_h, content_h) =
+                            estimate_reply_heights(&reply, AC_W as f32 - 24.0 - 86.0);
+                        if (ac.get_reply_box_height() - box_h).abs() > 0.5 {
+                            ac.set_reply_box_height(box_h);
+                        }
+                        if (ac.get_reply_content_height() - content_h).abs() > 0.5 {
+                            ac.set_reply_content_height(content_h);
+                        }
+                        if ac.get_memory_open() {
+                            let mem_now = ac.get_memory_text().to_string();
+                            let label = format!(
+                                "~{} / {} tokens",
+                                quickstt_core::models::memory::estimate_tokens(&mem_now),
+                                quickstt_core::models::memory::MAX_TOKENS
+                            );
+                            if ac.get_memory_tokens_text().as_str() != label.as_str() {
+                                ac.set_memory_tokens_text(label.into());
+                            }
+                        }
                     }
                     if ac.get_muted() != s.settings.assistant_muted {
                         ac.set_muted(s.settings.assistant_muted);
@@ -10374,12 +10933,7 @@ fn dock_hop(
                         let label = if backend.is_empty() || backend == "needle" {
                             "Needle 3 (local)".to_string()
                         } else {
-                            let kind = match backend.as_str() {
-                                "opencode" => "OpenCode",
-                                "pi" => "Pi agent",
-                                "openbot" => "OpenBot",
-                                _ => "Custom harness",
-                            };
+                            let kind = quickstt_core::models::harness::kind_label_for_id(&backend);
                             let model = s.settings.harness_model.trim();
                             if model.is_empty() {
                                 format!("{kind} · default model")
@@ -12502,13 +13056,19 @@ fn dock_hop(
                     changed = true;
                 }
             }
-            if changed {
+            let is_custom = state
+                .lock()
+                .map(|s| s.settings.agent_backend == "custom")
+                .unwrap_or(false);
+            if changed && !is_custom {
                 spawn_harness_models_fetch(
                     state.clone(),
                     cache.clone(),
                     status.clone(),
                     fetching.clone(),
                 );
+            } else if changed {
+                *mlock(&status) = "Custom command: type the model/args manually".into();
             }
         });
     }
@@ -12538,7 +13098,7 @@ fn dock_hop(
                         s.settings.agent_backend
                     ));
                 }
-                do_fetch = on;
+                do_fetch = on && s.settings.agent_backend != "custom";
             }
             if do_fetch {
                 spawn_harness_models_fetch(
@@ -12594,6 +13154,23 @@ fn dock_hop(
                 };
                 let _ = s.settings.save_all();
                 log_line(&format!("harness: model -> {:?}", s.settings.harness_model));
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        dashboard.on_add_harness_model(move |v: slint::SharedString| {
+            let name = v.trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            if let Ok(mut s) = state.lock() {
+                if !s.settings.harness_custom_models.iter().any(|x| x == &name) {
+                    s.settings.harness_custom_models.push(name.clone());
+                }
+                s.settings.harness_model = name.clone();
+                let _ = s.settings.save_all();
+                log_line(&format!("harness: added custom model {name}"));
             }
         });
     }
@@ -13354,7 +13931,7 @@ mod dotscope_tests {
         for _ in 0..30 {
             ds.advance(1.0 / 30.0, 0.0);
         }
-        let (field, colors) = ds.render(48, 7, 196.0, 3.5, 1.0 / 30.0);
+        let (field, colors) = ds.render(48, 7, 196.0, 42.0, 3.5, 1.0 / 30.0);
         assert_eq!(field.len(), 48 * 7);
         assert_eq!(colors.len(), 48 * 7);
         // Per-dot RGBA alpha must stay a valid 0..=255.
@@ -13369,25 +13946,26 @@ mod dotscope_tests {
         for _ in 0..60 {
             ds.advance(1.0 / 30.0, 0.85);
         }
-        let (field, _colors) = ds.render(48, 7, 196.0, 3.5, 1.0 / 30.0);
+        let (field, _colors) = ds.render(48, 7, 196.0, 42.0, 3.5, 1.0 / 30.0);
         let max = field.iter().cloned().fold(0.0f32, f32::max);
         let lit = field.iter().filter(|v| **v > 0.35).count();
         assert!(max > 0.7 && max <= 1.25, "speech trace bright but bounded, max={max}");
         assert!(lit > 20, "a lit trace band, not a single dot: {lit}");
         // Grid resize reallocates cleanly.
-        let (field2, _colors2) = ds.render(32, 9, 120.0, 3.5, 1.0 / 30.0);
+        let (field2, _colors2) = ds.render(32, 9, 120.0, 42.0, 3.5, 1.0 / 30.0);
         assert_eq!(field2.len(), 32 * 9);
     }
 
     #[test]
-    fn dual_waves_occupy_two_separate_lanes() {
-        // 224x54 recording stage: 68 cols x 17 rows at 3px pitch.
-        let (cols, rows) = (68usize, 17usize);
+    fn dual_waves_occupy_two_separate_lanes_inside_the_pill() {
+        // 224x54 recording stage: 65 cols x 11 rows at 3px pitch (33px grid,
+        // generous top/bottom air inside the 54px pill).
+        let (cols, rows) = (65usize, 11usize);
         let mut ds = DotScope::new();
         for _ in 0..90 {
             ds.advance(1.0 / 30.0, 0.6);
         }
-        let (field, _) = ds.render(cols, rows, 224.0, 3.0, 1.0 / 30.0);
+        let (field, _colors) = ds.render(cols, rows, 224.0, 54.0, 3.0, 1.0 / 30.0);
         assert_eq!(field.len(), cols * rows);
         // Look at the interior columns (edge taper dims the ends).
         let mut upper = 0usize;
@@ -13396,9 +13974,9 @@ mod dotscope_tests {
         for j in 0..rows {
             for i in 8..(cols - 8) {
                 if field[j * cols + i] > 0.35 {
-                    if j < 7 {
+                    if j < 5 {
                         upper += 1;
-                    } else if j > 9 {
+                    } else if j > 5 {
                         lower += 1;
                     } else {
                         middle += 1;
@@ -13409,9 +13987,51 @@ mod dotscope_tests {
         assert!(upper > 30, "upper wave lane missing (upper={upper})");
         assert!(lower > 30, "lower wave lane missing (lower={lower})");
         assert!(
-            upper + lower > middle * 2,
-            "two distinct lanes, not one middle blob: upper={upper} lower={lower} middle={middle}"
+            upper + lower > middle,
+            "waves traverse upper and lower lanes: upper={upper} lower={lower} middle={middle}"
         );
+        // The top and bottom rows are never part of the wave: nothing paints
+        // outside (or even touches the edge of) the pill.
+        for i in 0..cols {
+            assert!(field[i] < 0.12, "top row must stay dark, col {i} = {}", field[i]);
+            assert!(
+                field[(rows - 1) * cols + i] < 0.12,
+                "bottom row must stay dark, col {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn capsule_mask_clips_dots_at_the_rounded_ends() {
+        // A full-height grid (17 rows = 51px in a 54px pill) puts corner dots
+        // outside the capsule: the mask must make them fully transparent.
+        let (cols, rows) = (65usize, 17usize);
+        let mut ds = DotScope::new();
+        for _ in 0..30 {
+            ds.advance(1.0 / 30.0, 0.4);
+        }
+        let (field, colors) = ds.render(cols, rows, 224.0, 54.0, 3.0, 1.0 / 30.0);
+        assert_eq!(colors.len(), cols * rows);
+        assert_eq!(colors[0].alpha(), 0);
+        assert_eq!(colors[cols - 1].alpha(), 0);
+        assert_eq!(colors[(rows - 1) * cols].alpha(), 0);
+        assert_eq!(colors[rows * cols - 1].alpha(), 0);
+        // Every bright pixel is well inside the capsule border (dot centers
+        // at least ~2px from the rounded edge).
+        for j in 0..rows {
+            for i in 0..cols {
+                let m = j * cols + i;
+                if field[m] > 0.35 {
+                    let cx = (224.0 - cols as f32 * 3.0) / 2.0 + i as f32 * 3.0;
+                    let cy = (54.0 - rows as f32 * 3.0) / 2.0 + j as f32 * 3.0;
+                    let r = 27.0f32;
+                    let dx = ((cx - 112.0).abs() - (112.0 - r)).max(0.0);
+                    let dy = cy - 27.0;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    assert!(dist <= r - 2.0, "lit dot outside capsule at ({i},{j}) dist={dist}");
+                }
+            }
+        }
     }
 }
 

@@ -1,3 +1,5 @@
+import { MarqueeText } from "common.slint";
+
 // PillMenu — dark left-click menu (Hide / Settings / Microphone / Model /
 // History / Paste), plus MenuFlyout for the Microphone + Model submenus.
 // Dark theme: #1B1D22 card, hover #262932, selected #233246 + check.
@@ -77,13 +79,15 @@ export component PillMenu inherits Window {
                     clicked => { hide_row(); }
                     mouse-cursor: pointer;
                 }
-                Text {
+                MarqueeText {
                     x: 10px;
+                    width: 220px;
                     height: 40px;
                     text: "Hide";
-                    color: #FFFFFF;
+                    text-color: #FFFFFF;
                     font-size: 15px;
-                    vertical-alignment: center;
+                    char-w: 9px;
+                    active: h_hide.has-hover;
                 }
             }
             Rectangle {
@@ -95,13 +99,15 @@ export component PillMenu inherits Window {
                     clicked => { settings_row(); }
                     mouse-cursor: pointer;
                 }
-                Text {
+                MarqueeText {
                     x: 10px;
+                    width: 220px;
                     height: 40px;
                     text: "Settings";
-                    color: #FFFFFF;
+                    text-color: #FFFFFF;
                     font-size: 15px;
-                    vertical-alignment: center;
+                    char-w: 9px;
+                    active: h_set.has-hover;
                 }
             }
             Rectangle {
@@ -120,13 +126,15 @@ export component PillMenu inherits Window {
                     }
                     mouse-cursor: pointer;
                 }
-                Text {
+                MarqueeText {
                     x: 10px;
+                    width: 180px;
                     height: 40px;
                     text: "Microphone";
-                    color: #FFFFFF;
+                    text-color: #FFFFFF;
                     font-size: 15px;
-                    vertical-alignment: center;
+                    char-w: 9px;
+                    active: h_mic.has-hover;
                 }
                 Text {
                     x: 204px;
@@ -151,13 +159,15 @@ export component PillMenu inherits Window {
                     }
                     mouse-cursor: pointer;
                 }
-                Text {
+                MarqueeText {
                     x: 10px;
+                    width: 180px;
                     height: 40px;
                     text: "Model";
-                    color: #FFFFFF;
+                    text-color: #FFFFFF;
                     font-size: 15px;
-                    vertical-alignment: center;
+                    char-w: 9px;
+                    active: h_mod.has-hover;
                 }
                 Text {
                     x: 204px;
@@ -183,13 +193,15 @@ export component PillMenu inherits Window {
                     clicked => { history_row(); }
                     mouse-cursor: pointer;
                 }
-                Text {
+                MarqueeText {
                     x: 10px;
+                    width: 220px;
                     height: 40px;
                     text: "Transcript history";
-                    color: #FFFFFF;
+                    text-color: #FFFFFF;
                     font-size: 15px;
-                    vertical-alignment: center;
+                    char-w: 9px;
+                    active: h_hist.has-hover;
                 }
             }
             Rectangle {
@@ -201,13 +213,15 @@ export component PillMenu inherits Window {
                     clicked => { paste_row(); }
                     mouse-cursor: pointer;
                 }
-                Text {
+                MarqueeText {
                     x: 10px;
+                    width: 220px;
                     height: 40px;
                     text: "Paste last transcript";
-                    color: #FFFFFF;
+                    text-color: #FFFFFF;
                     font-size: 15px;
-                    vertical-alignment: center;
+                    char-w: 9px;
+                    active: h_paste.has-hover;
                 }
             }
         }
@@ -345,16 +359,16 @@ export component MenuFlyout inherits Window {
                         clicked => { item_clicked(i); }
                         mouse-cursor: pointer;
                     }
-                    Text {
+                    MarqueeText {
                         x: 10px;
-                        width: 186px;
+                        width: 178px;
                         height: 32px;
                         text: items[i];
-                        color: #FFFFFF;
+                        text-color: #FFFFFF;
                         font-size: 14px;
                         font-weight: i == selected_idx ? 700 : 400;
-                        vertical-alignment: center;
-                        overflow: elide;
+                        char-w: 8.2px;
+                        active: fi.has-hover;
                     }
                     if i == selected_idx: Text {
                         x: 194px;

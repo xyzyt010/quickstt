@@ -168,6 +168,13 @@ pub struct Settings {
     /// Where the harness answer goes: "speak" (default), "paste" or "both".
     #[serde(default = "default_harness_output")]
     pub harness_output: String,
+    /// Hand-added model ids shown in the harness model picker.
+    #[serde(default)]
+    pub harness_custom_models: Vec<String>,
+    /// Native conversation/session id per harness kind (persisted so
+    /// chat history continues across app restarts).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub harness_sessions: HashMap<String, String>,
     /// Agent spoken replies muted (speaker toggle in the chat window):
     /// answers still show/paste, TTS stays silent.
     #[serde(default)]
@@ -445,6 +452,8 @@ impl Default for Settings {
             harness_auto_approve: false,
             assistant_muted: false,
             harness_output: default_harness_output(),
+            harness_custom_models: Vec::new(),
+            harness_sessions: HashMap::new(),
             dash_sidebar_collapsed: false,
             dash_sidebar_width: 225,
             history_enabled: true,
@@ -691,6 +700,10 @@ impl Settings {
             read_bool(key, "assistantMuted").unwrap_or(false);
         settings.harness_output =
             read_string(key, "harnessOutput").unwrap_or_else(default_harness_output);
+        settings.harness_custom_models =
+            read_multi_string(key, "harnessCustomModels").unwrap_or_default();
+        settings.harness_sessions =
+            parse_kv_pairs(read_multi_string(key, "harnessSessions").unwrap_or_default());
         settings.dash_sidebar_collapsed =
             read_bool(key, "dashSidebarCollapsed").unwrap_or(false);
         settings.dash_sidebar_width = read_dword(key, "dashSidebarWidth")
@@ -1300,6 +1313,15 @@ impl Settings {
             let _ = write_str("harnessAutoApprove", if self.harness_auto_approve { "true" } else { "false" });
             let _ = write_str("assistantMuted", if self.assistant_muted { "true" } else { "false" });
             let _ = write_str("harnessOutput", &self.harness_output);
+            let _ = write_multi("harnessCustomModels", &self.harness_custom_models);
+            let _ = write_multi(
+                "harnessSessions",
+                &self
+                    .harness_sessions
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>(),
+            );
             let _ = write_str("dashSidebarCollapsed", if self.dash_sidebar_collapsed { "true" } else { "false" });
             let _ = write_dword("dashSidebarWidth", self.dash_sidebar_width.clamp(225, 280));
             let _ = write_str("historyEnabled", if self.history_enabled { "true" } else { "false" });

@@ -1,9 +1,9 @@
-// AgentChat — larger interactive chat window for agentic/assistant turns.
-// Shows "You said" + the agent's reply, a thinking state, a speaker mute
-// toggle, Clear (forgets the LLM/harness conversation context), a big close
-// button, a reply box for follow-ups and a Cancel button for the running
-// query. The reply box is a custom black/white-outline field so it is
-// identical and legible on every desktop theme (no system LineEdit colours).
+// AgentChat — interactive chat window for the assistant / external harness.
+// Shows the message transcript, a T3-style collapsible activity timeline
+// (thinking blocks + tool calls; collapsed by default to time + changing
+// status, each row expandable), a persistent-memory editor, tiny harness
+// token stats, and an auto-growing multiline reply box with explicit
+// copy/paste support and Enter-to-send / Shift+Enter newline.
 
 import { FastScroller, IconSym } from "common.slint";
 import { Palette } from "std-widgets.slint";
@@ -13,286 +13,682 @@ export struct ChatMsg {
     text: string,
 }
 
-component ChatInput inherits Rectangle {
-    in-out property <string> text <=> input.text;
+export struct ActivityItem {
+    id: int,
+    kind: int, // 0 = thinking, 1 = tool call, 2 = status
+    title: string,
+    detail: string,
+    status: int, // 0 = running, 1 = done, 2 = error/stopped
+    elapsed: string,
+}
+
+// Auto-growing multiline input. Ctrl+V is intercepted and forwarded to Rust
+// (guaranteed clipboard paste on every backend, multi-line included); Enter
+// sends, Shift+Enter inserts a newline. The box is scrollable once the text
+// exceeds its capped height.
+component AgentReplyInput inherits Rectangle {
+    in-out property <string> text;
     in property <string> placeholder-text: "";
-    in property <string> accessibility-label: "Reply";
-    callback accepted(string);
+    in property <length> box-height: 44px;
+    in property <length> content-height: 44px;
+    callback send(string);
+    callback paste-requested();
+    callback edited();
 
-    height: 40px;
-    border-radius: 8px;
-    background: #000000;
+    height: root.box-height;
+    border-radius: 10px;
+    background: #111116;
     border-width: 1px;
-    border-color: input.has-focus ? #FFFFFF : #D8D8D8;
+    border-color: area.has-focus ? #FFFFFF : #34343D;
     animate border-color { duration: 120ms; easing: ease-out; }
-    forward-focus: input;
+    forward-focus: area;
 
-    public function focus-input() { input.focus(); }
-
-    // Clicking in the padding also focuses the field.
-    TouchArea {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: parent.height;
-        clicked => { input.focus(); }
+    public function focus-input() {
+        area.focus();
+    }
+    public function focus-input-end() {
+        area.focus();
+        area.set-selection-offsets(1000000, 1000000);
     }
 
     if root.text == "" : Text {
-        x: 12px;
+        x: 14px;
         y: 0px;
-        width: parent.width - 24px;
-        height: parent.height;
+        width: parent.width - 28px;
+        height: min(root.box-height, 44px);
         text: root.placeholder-text;
-        font-size: 15px;
-        color: #8A8A8A;
+        font-size: 14.5px;
+        color: #7C7C88;
         vertical-alignment: center;
         overflow: elide;
     }
 
-    input := TextInput {
-        x: 12px;
-        y: 0px;
-        width: parent.width - 24px;
-        height: parent.height;
-        font-size: 15px;
-        color: #FFFFFF;
-        selection-background-color: #FFFFFF;
-        selection-foreground-color: #000000;
-        single-line: true;
-        vertical-alignment: center;
-        accepted => { root.accepted(input.text); }
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        clip: true;
+        flick := Flickable {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            viewport-width: self.width;
+            viewport-height: max(root.content-height, root.box-height);
+            interactive: false;
+            area := TextInput {
+                x: 12px;
+                y: 5px;
+                width: root.width - 36px;
+                height: max(root.content-height - 10px, root.box-height - 10px);
+                text <=> root.text;
+                font-size: 15px;
+                color: #FFFFFF;
+                selection-background-color: #FFFFFF;
+                selection-foreground-color: #000000;
+                single-line: false;
+                wrap: word-wrap;
+                vertical-alignment: top;
+                edited => {
+                    root.edited();
+                    root.scroll-to-end();
+                }
+                key_pressed(event) => {
+                    if (event.modifiers.control && (event.text == "v" || event.text == "V")) {
+                        root.paste-requested();
+                        return accept;
+                    }
+                    if (event.modifiers.shift && event.text == "Insert") {
+                        root.paste-requested();
+                        return accept;
+                    }
+                    if (event.text == "\n" && !event.modifiers.shift) {
+                        root.send(root.text);
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+
+        // Minimal scrollbar, only when the growing box hits its height cap.
+        if root.content-height > root.box-height + 1px : Rectangle {
+            x: parent.width - 10px;
+            y: 4px;
+            width: 10px;
+            height: parent.height - 8px;
+            background: transparent;
+            property <length> thumb-h: max(22px, (root.box-height - 12px) * ((root.box-height - 12px) / root.content-height));
+            property <length> travel: max(root.box-height - 12px - self.thumb-h, 0px);
+            property <float> frac: clamp(-flick.viewport-y / max(root.content-height - root.box-height, 1px), 0.0, 1.0);
+            Rectangle {
+                x: 4px;
+                y: 0px;
+                width: 2px;
+                height: parent.height;
+                border-radius: 1px;
+                background: #26262E;
+            }
+            Rectangle {
+                x: 2px;
+                y: parent.frac * parent.travel;
+                width: 6px;
+                height: parent.thumb-h;
+                border-radius: 3px;
+                background: sb_touch.has-hover || sb_touch.pressed ? #C8C8D4 : #70707E;
+            }
+            sb_touch := TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                mouse-cursor: pointer;
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                        let maxs = max(root.content-height - root.box-height, 0px);
+                        let frac = clamp((self.pressed-y - self.height * 0.3) / max(self.height, 1px), 0.0, 1.0);
+                        flick.viewport-y = -frac * maxs;
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        let maxs = max(root.content-height - root.box-height, 0px);
+                        let frac = clamp((self.mouse-y - self.height * 0.3) / max(self.height, 1px), 0.0, 1.0);
+                        flick.viewport-y = -frac * maxs;
+                    }
+                }
+            }
+        }
     }
+
+    public function scroll-to-end() {
+        if (root.content-height > root.box-height) {
+            flick.viewport-y = -(root.content-height - root.box-height);
+        } else {
+            flick.viewport-y = 0px;
+        }
+    }
+    changed text => { root.scroll-to-end(); }
+    changed content-height => { root.scroll-to-end(); }
 }
 
 component ChatButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
     callback clicked();
 
-    height: 40px;
-    min-width: 72px;
-    border-radius: 8px;
-    background: root.primary
-        ? (hit.has-hover ? #FFFFFF : #E9E9E9)
-        : (hit.has-hover ? #262626 : #111111);
+    height: 38px;
+    width: 78px;
+    border-radius: 9px;
+    background: !root.enabled ? #1A1A1E
+        : root.primary ? (hit.has-hover ? #F2F2F2 : #FFFFFF)
+        : root.danger ? (hit.has-hover ? #4A1E1E : #2A1414)
+        : (hit.has-hover ? #26262D : #16161B);
     border-width: 1px;
-    border-color: root.primary ? #FFFFFF : #FFFFFFB3;
-    animate background { duration: 120ms; easing: ease-out; }
+    border-color: root.primary ? #FFFFFF : (root.danger ? #7A3A3A : #3A3A44);
+    opacity: root.enabled ? 1.0 : 0.5;
+    animate background { duration: 110ms; easing: ease-out; }
 
     Text {
         text: root.label;
-        font-size: 14px;
+        font-size: 13.5px;
         font-weight: 600;
-        color: root.primary ? #000000 : #FFFFFF;
+        color: root.primary ? #000000 : (root.danger ? #FF8A8A : #FFFFFF);
         horizontal-alignment: center;
         vertical-alignment: center;
     }
     hit := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        mouse-cursor: root.enabled ? pointer : default;
+    }
+}
+
+component HeaderButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+    height: 30px;
+    width: root.label.character-count * 7.2px + 22px;
+    border-radius: 8px;
+    background: root.active ? #24242C : (hb.has-hover ? #1F1F26 : transparent);
+    border-width: 1px;
+    border-color: root.active ? #4A4A56 : (hb.has-hover ? #3A3A44 : transparent);
+    animate background { duration: 110ms; }
+    Text {
+        text: root.label;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: #E4E4EA;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    hb := TouchArea {
         clicked => { root.clicked(); }
         mouse-cursor: pointer;
+    }
+}
+
+// One expandable activity row (collapsed = title + status + elapsed;
+// click to reveal the full thinking text / tool input+output).
+component ActivityRow inherits Rectangle {
+    in property <ActivityItem> item: { id: 0, kind: 0, title: "", detail: "", status: 0, elapsed: "" };
+    in-out property <bool> expanded: false;
+
+    background: transparent;
+    border-radius: 7px;
+
+    VerticalLayout {
+        padding: 3px;
+        spacing: 2px;
+        Rectangle {
+            height: 30px;
+            border-radius: 6px;
+            background: row_touch.has-hover ? #1E1E26 : transparent;
+            Rectangle {
+                x: 6px;
+                y: (parent.height - 7px) / 2;
+                width: 7px;
+                height: 7px;
+                border-radius: 4px;
+                background: root.item.status == 2 ? #F87171
+                    : root.item.kind == 0 ? #A78BFA
+                    : root.item.kind == 1 ? #60A5FA
+                    : #8A8A96;
+            }
+            Text {
+                x: 20px;
+                width: parent.width - 148px;
+                height: parent.height;
+                text: root.item.title;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: root.item.status == 2 ? #FCA5A5 : #E8E8F0;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                x: parent.width - 126px;
+                width: 94px;
+                height: parent.height;
+                text: root.item.status == 0 ? "running" : (root.item.status == 2 ? "error" : "done");
+                font-size: 11px;
+                color: root.item.status == 0 ? #93C5FD : (root.item.status == 2 ? #F87171 : #6E6E7A);
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+            Text {
+                x: parent.width - 32px;
+                width: 26px;
+                height: parent.height;
+                text: root.item.elapsed;
+                font-size: 11px;
+                color: #6E6E7A;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+            row_touch := TouchArea {
+                clicked => { root.expanded = !root.expanded; }
+                mouse-cursor: pointer;
+            }
+        }
+        if root.expanded && root.item.detail != "" : Rectangle {
+            background: #0B0B0F;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #202028;
+            VerticalLayout {
+                padding: 8px;
+                Text {
+                    text: root.item.detail;
+                    font-size: 12px;
+                    color: #BDBDC8;
+                    wrap: word-wrap;
+                }
+            }
+        }
     }
 }
 
 export component AgentChat inherits Window {
     title: "QuickSTT Agent";
     icon: @image-url("../../assets/app_icon.svg");
-    width: 560px;
-    height: 430px;
-    background: #050505;
+    width: 620px;
+    height: 560px;
+    background: #050507;
     no-frame: true;
 
     init => { Palette.color-scheme = ColorScheme.dark; }
 
     in property <[ChatMsg]> messages: [];
+    in property <[ActivityItem]> activity: [];
     in property <bool> busy: false;
     in property <bool> muted: false;
     in property <int> thinking-tick: 0;
     in property <string> backend-label: "Needle 3 (local)";
     in-out property <string> reply-text: "";
+    // Activity header (collapsed by default: time + changing status only).
+    in property <string> activity-summary: "";
+    in property <string> activity-header: "Activity";
+    in property <string> activity-elapsed: "0:00";
+    in-out property <bool> activity-open: false;
+    // Token stats line (shown for external harness backends only).
+    in property <bool> show-usage: false;
+    in property <string> usage-text: "";
+    // Reply box geometry (Rust estimates lines from reply-text each tick).
+    in-out property <length> reply-box-height: 44px;
+    in-out property <length> reply-content-height: 44px;
+    // Persistent memory editor.
+    in-out property <bool> memory-open: false;
+    in-out property <string> memory-text: "";
+    in property <string> memory-tokens-text: "~0 / 1000 tokens";
 
     callback send-reply(string);
     callback cancel-query();
     callback toggle-mute();
     callback clear-chat();
     callback close-chat();
+    callback paste-requested();
+    callback memory-opened();
+    callback save-memory(string);
 
     // Exported so Rust can focus the reply box as soon as the window opens.
     public function focus-reply() { reply_input.focus-input(); }
+    public function focus-reply-end() { reply_input.focus-input-end(); }
 
     Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
-        border-radius: 12px;
-        background: #0A0A0A;
+        border-radius: 14px;
+        background: #0A0A0E;
         border-width: 1px;
-        border-color: #FFFFFF66;
+        border-color: #2A2A33;
     }
 
-    // Header: title · backend/model · Clear · speaker · close
-    Text {
-        x: 16px;
-        y: 0px;
-        width: 120px;
-        height: 44px;
-        text: "Agent";
-        color: #FFFFFF;
-        font-size: 16px;
-        font-weight: 600;
-        vertical-alignment: center;
-    }
-    Text {
-        x: 84px;
-        y: 0px;
-        width: parent.width - 84px - 178px;
-        height: 44px;
-        text: root.backend-label;
-        color: #9A9A9A;
-        font-size: 12.5px;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    Rectangle {
-        x: parent.width - 176px;
-        y: 6px;
-        width: 60px;
-        height: 32px;
-        border-radius: 8px;
-        background: clr-touch.has-hover ? #262626 : transparent;
-        border-width: 1px;
-        border-color: clr-touch.has-hover ? #FFFFFF80 : #FFFFFF33;
-        animate background { duration: 120ms; easing: ease-out; }
-        Text {
-            width: parent.width;
-            height: parent.height;
-            text: "Clear";
-            color: #E8E8E8;
-            font-size: 12.5px;
-            font-weight: 600;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-        clr-touch := TouchArea {
-            clicked => { root.clear-chat(); }
-            mouse-cursor: pointer;
-        }
-    }
-    Rectangle {
-        x: parent.width - 108px;
-        y: 6px;
-        width: 36px;
-        height: 32px;
-        border-radius: 8px;
-        background: spk-touch.has-hover ? #262626 : transparent;
-        animate background { duration: 120ms; easing: ease-out; }
-        IconSym {
-            glyph: "\u{E050}";
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            size: 20px;
-            tint: #E8E8E8;
-            opacity: root.muted ? 0.0 : 1.0;
-            animate opacity { duration: 130ms; easing: ease-out; }
-        }
-        IconSym {
-            glyph: "\u{E04F}";
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            size: 20px;
-            tint: #FF7A6B;
-            opacity: root.muted ? 1.0 : 0.0;
-            animate opacity { duration: 130ms; easing: ease-out; }
-        }
-        spk-touch := TouchArea {
-            clicked => { root.toggle-mute(); }
-            mouse-cursor: pointer;
-        }
-    }
-    Rectangle {
-        x: parent.width - 44px;
-        y: 6px;
-        width: 32px;
-        height: 32px;
-        border-radius: 8px;
-        background: close-touch.has-hover ? #3A1A1A : transparent;
-        animate background { duration: 120ms; easing: ease-out; }
-        IconSym {
-            glyph: "\u{E5CD}";
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            size: 19px;
-            tint: close-touch.has-hover ? #FFFFFF : #B9B9B9;
-        }
-        close-touch := TouchArea {
-            clicked => { root.close-chat(); }
-            mouse-cursor: pointer;
-        }
-    }
+    VerticalLayout {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        spacing: 0px;
 
-    // Messages (transcript, auto-following via FastScroller content)
-    FastScroller {
-        x: 16px;
-        y: 54px;
-        width: parent.width - 32px;
-        height: parent.height - 122px;
-        scroll-to-y: -(root.messages.length * 1000px) - (root.busy ? 100000px : 0px);
-        VerticalLayout {
-            alignment: start;
-            width: parent.width;
-            spacing: 12px;
-            for m in root.messages : VerticalLayout {
-                spacing: 2px;
-                if m.kind != 2 : Text {
-                    text: m.kind == 0 ? "You" : "Agent";
-                    font-size: 12px;
-                    font-weight: 600;
-                    color: m.kind == 0 ? #8EC5FF : #4ADE80;
+        // ── Header ──────────────────────────────────────────────────────
+        Rectangle {
+            height: 48px;
+            background: transparent;
+            Text {
+                x: 14px;
+                y: 0px;
+                width: 62px;
+                height: 48px;
+                text: "Agent";
+                color: #FFFFFF;
+                font-size: 16px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Text {
+                x: 76px;
+                y: 0px;
+                width: parent.width - 76px - 250px;
+                height: 48px;
+                text: root.backend-label;
+                color: #8E8E9C;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                x: parent.width - 240px;
+                y: 0px;
+                height: 48px;
+                width: 228px;
+                spacing: 6px;
+                alignment: end;
+                HeaderButton {
+                    label: "Memory";
+                    active: root.memory-open;
+                    clicked => {
+                        root.memory-open = !root.memory-open;
+                        if (root.memory-open) { root.memory-opened(); }
+                    }
+                }
+                HeaderButton {
+                    label: "Clear";
+                    clicked => { root.clear-chat(); }
+                }
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: spk.has-hover ? #1F1F26 : transparent;
+                    IconSym {
+                        glyph: "\u{E050}";
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        size: 19px;
+                        tint: #E0E0E8;
+                        opacity: root.muted ? 0.0 : 1.0;
+                    }
+                    IconSym {
+                        glyph: "\u{E04F}";
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        size: 19px;
+                        tint: #FF7A6B;
+                        opacity: root.muted ? 1.0 : 0.0;
+                    }
+                    spk := TouchArea {
+                        clicked => { root.toggle-mute(); }
+                        mouse-cursor: pointer;
+                    }
+                }
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: close_t.has-hover ? #3A1A1A : transparent;
+                    IconSym {
+                        glyph: "\u{E5CD}";
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        size: 18px;
+                        tint: close_t.has-hover ? #FFFFFF : #B4B4C0;
+                    }
+                    close_t := TouchArea {
+                        clicked => { root.close-chat(); }
+                        mouse-cursor: pointer;
+                    }
+                }
+            }
+            Rectangle { x: 12px; y: 47px; width: parent.width - 24px; height: 1px; background: #1E1E26; }
+        }
+
+        // ── Persistent memory editor (collapsible) ──────────────────────
+        if root.memory-open : Rectangle {
+            background: #0E0E14;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Persistent memory";
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: #FFFFFF;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.memory-tokens-text;
+                        font-size: 11px;
+                        color: #8E8E9C;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    ChatButton {
+                        label: "Save";
+                        primary: true;
+                        height: 28px;
+                        width: 62px;
+                        clicked => { root.save-memory(root.memory-text); }
+                    }
+                }
+                Rectangle {
+                    height: 112px;
+                    border-radius: 8px;
+                    background: #07070A;
+                    border-width: 1px;
+                    border-color: #2C2C36;
+                    clip: true;
+                    FastScroller {
+                        x: 1px;
+                        y: 1px;
+                        width: parent.width - 2px;
+                        height: parent.height - 2px;
+                        mem_input := TextInput {
+                            x: 9px;
+                            y: 6px;
+                            width: parent.width - 22px;
+                            height: 240px;
+                            text <=> root.memory-text;
+                            font-size: 12.5px;
+                            color: #DDDDE6;
+                            selection-background-color: #FFFFFF;
+                            selection-foreground-color: #000000;
+                            single-line: false;
+                            wrap: word-wrap;
+                            vertical-alignment: top;
+                        }
+                    }
                 }
                 Text {
-                    text: m.text;
-                    font-size: 15px;
-                    color: m.kind == 2 ? #9A9A9A : #EDEDED;
+                    text: "The agent reads this every turn and can update it with a <quickstt-memory> block. Commands: /remember <fact>, /forget <text>, /memory, /compact.";
+                    font-size: 10.5px;
+                    color: #747482;
                     wrap: word-wrap;
                 }
             }
-            if root.busy : HorizontalLayout {
-                spacing: 6px;
-                Text {
-                    text: "Agent is working";
-                    font-size: 13px;
-                    color: #9A9A9A;
-                    vertical-alignment: center;
+            Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: #1E1E26; }
+        }
+
+        // ── Transcript ──────────────────────────────────────────────────
+        FastScroller {
+            vertical-stretch: 1;
+            scroll-to-y: -(root.messages.length * 10000px) - (root.busy ? 100000px : 0px);
+            VerticalLayout {
+                width: parent.width;
+                padding: 12px;
+                spacing: 10px;
+                alignment: start;
+                if root.messages.length == 0 && !root.busy : Text {
+                    text: "Ask the agent anything. Paste with Ctrl+V, send with Enter, newline with Shift+Enter. Commands: /compact, /memory, /remember, /forget, /clear, /help.";
+                    font-size: 13.5px;
+                    color: #7C7C88;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
                 }
-                Rectangle { width: 6px; height: 6px; border-radius: 3px; background: (mod(root.thinking-tick, 3) == 0) ? #FFFFFF : #555555; }
-                Rectangle { width: 6px; height: 6px; border-radius: 3px; background: (mod(root.thinking-tick, 3) == 1) ? #FFFFFF : #555555; }
-                Rectangle { width: 6px; height: 6px; border-radius: 3px; background: (mod(root.thinking-tick, 3) == 2) ? #FFFFFF : #555555; }
+                for m in root.messages : Rectangle {
+                    background: m.kind == 0 ? #172333 : (m.kind == 2 ? #121218 : #14141A);
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: m.kind == 0 ? #2A405E : (m.kind == 2 ? #22222A : #24242E);
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        if m.kind != 2 : Text {
+                            text: m.kind == 0 ? "You" : "Agent";
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: m.kind == 0 ? #8EC5FF : #4ADE80;
+                        }
+                        Text {
+                            text: m.text;
+                            font-size: 14.5px;
+                            color: m.kind == 2 ? #A4A4B2 : #ECECF2;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
             }
         }
-    }
 
-    // Reply row: type a follow-up, Send it, or Cancel the running query.
-    HorizontalLayout {
-        x: 16px;
-        y: parent.height - 56px;
-        width: parent.width - 32px;
-        height: 40px;
-        spacing: 8px;
-        reply_input := ChatInput {
-            text <=> root.reply-text;
-            placeholder-text: "Reply to the agent…";
-            accessibility-label: "Reply to the agent";
-            accepted(t) => { root.send-reply(t); }
+        // ── Activity timeline (collapsed by default) ────────────────────
+        if root.activity.length > 0 || root.busy : Rectangle {
+            background: #0D0D12;
+            border-width: 1px;
+            border-color: #1F1F29;
+            border-radius: 9px;
+            clip: true;
+            VerticalLayout {
+                spacing: 0px;
+                Rectangle {
+                    height: 34px;
+                    background: transparent;
+                    Text {
+                        x: 12px;
+                        y: 0px;
+                        width: parent.width - 44px;
+                        height: 34px;
+                        text: root.activity-header;
+                        font-size: 12px;
+                        color: root.busy ? #D6E4FF : #B8B8C6;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        x: parent.width - 136px;
+                        y: 0px;
+                        width: 94px;
+                        height: 34px;
+                        text: root.activity-elapsed;
+                        font-size: 11.5px;
+                        color: #858594;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        x: parent.width - 30px;
+                        y: 0px;
+                        width: 18px;
+                        height: 34px;
+                        text: root.activity-open ? "▾" : "▸";
+                        font-size: 13px;
+                        color: #A0A0AE;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    act_touch := TouchArea {
+                        clicked => { root.activity-open = !root.activity-open; }
+                        mouse-cursor: pointer;
+                    }
+                }
+                if root.activity-open && root.activity.length > 0 : Rectangle {
+                    height: 168px;
+                    background: transparent;
+                    FastScroller {
+                        x: 6px;
+                        y: 2px;
+                        width: parent.width - 12px;
+                        height: parent.height - 6px;
+                        VerticalLayout {
+                            width: parent.width;
+                            spacing: 2px;
+                            for a in root.activity : ActivityRow { item: a; }
+                        }
+                    }
+                }
+            }
         }
-        ChatButton {
-            label: "Send";
-            primary: true;
-            clicked => { root.send-reply(root.reply-text); }
-        }
-        if root.busy : ChatButton {
-            label: "Cancel";
-            clicked => { root.cancel-query(); }
+
+        // ── Footer: token stats + auto-growing reply box ────────────────
+        Rectangle {
+            height: root.reply-box-height + 8px + (root.show-usage ? 18px : 0px);
+            background: transparent;
+            if root.show-usage : Text {
+                x: 14px;
+                y: 1px;
+                width: parent.width - 28px;
+                height: 16px;
+                text: root.usage-text;
+                font-size: 10.5px;
+                color: #767685;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            reply_input := AgentReplyInput {
+                x: 12px;
+                y: (root.show-usage ? 18px : 0px) + 4px;
+                width: parent.width - 24px - (root.busy ? 88px : 86px);
+                box-height: root.reply-box-height;
+                content-height: root.reply-content-height;
+                text <=> root.reply-text;
+                placeholder-text: "Message the agent…  (Enter sends · Shift+Enter newline)";
+                send(t) => { root.send-reply(t); }
+                paste-requested => { root.paste-requested(); }
+            }
+            if root.busy : ChatButton {
+                x: parent.width - 12px - 80px;
+                y: parent.height - 46px;
+                width: 80px;
+                label: "Stop";
+                danger: true;
+                clicked => { root.cancel-query(); }
+            }
+            if !root.busy : ChatButton {
+                x: parent.width - 12px - 78px;
+                y: parent.height - 46px;
+                width: 78px;
+                label: "Send";
+                primary: true;
+                enabled: root.reply-text != "";
+                clicked => { root.send-reply(root.reply-text); }
+            }
         }
     }
 }

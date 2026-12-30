@@ -1,5 +1,5 @@
 import { Button, CheckBox, LineEdit, Palette, Slider, TextEdit } from "std-widgets.slint";
-import { FastScroller, IconSym, ToggleRow, ChevronDropdown } from "common.slint";
+import { FastScroller, IconSym, ToggleRow, ChevronDropdown, SearchDropdown } from "common.slint";
 
 // Model card for the hardware-aware catalog (image-inspired): name, blurb,
 // badge (Active/Recommended/Legacy/"", pink pills), accuracy/speed 0-100,
@@ -528,6 +528,8 @@ export component DashboardWidget inherits Window {
     in property <string> agentic-key-note: "";
     in property <string> agentic-status: "";
     in property <[string]> agentic-models: [];
+    in property <string> agentic-model-label: "";
+    in-out property <string> agentic-model-search: "";
     in property <int> agentic-model-index: -1;
     in-out property <string> agentic-custom-model: "";
     in-out property <string> agentic-prompt: "";
@@ -550,6 +552,9 @@ export component DashboardWidget inherits Window {
     in property <string> harness-workdir: "";
     in property <string> harness-args: "";
     in property <[string]> harness-models: [];
+    in property <string> harness-model-label: "";
+    in-out property <string> harness-model-search: "";
+    in-out property <string> harness-extra-model: "";
     in property <int> harness-model-index: 0;
     in property <bool> harness-auto-approve: false;
     in property <int> harness-output-index: 0;
@@ -560,6 +565,7 @@ export component DashboardWidget inherits Window {
     callback set-harness-workdir(string);
     callback set-harness-args(string);
     callback set-harness-model(string);
+    callback add-harness-model(string);
     callback set-harness-auto-approve(bool);
     callback set-harness-output(string);
     callback test-harness();
@@ -2749,7 +2755,7 @@ export component DashboardWidget inherits Window {
                                                                      toggled(v) => { root.history-set-selecting(v); }
                                                                  }
                                                                 Rectangle {
-                                                                    width: root.delete-all-armed ? 196px : 138px;
+                                                                    width: root.delete-all-armed ? 210px : 148px;
                                                                     height: 40px;
                                                                     border-radius: 8px;
                                                                     background: root.delete-all-armed ? #FFFFFF : (del_all_touch.has-hover ? #242424 : #161616);
@@ -2757,26 +2763,28 @@ export component DashboardWidget inherits Window {
                                                                     border-color: root.delete-all-armed ? #FFFFFF : #303030;
                                                                     animate background { duration: 130ms; easing: ease-out; }
                                                                     animate border-color { duration: 130ms; easing: ease-out; }
-                                                                    HorizontalLayout {
-                                                                        x: 0px;
+                                                                    IconSym {
+                                                                        x: 14px;
+                                                                        y: (parent.height - 20px) / 2;
+                                                                        width: 20px;
+                                                                        height: 20px;
+                                                                        glyph: "\u{E872}";
+                                                                        size: 20px;
+                                                                        weight: 500;
+                                                                        tint: root.delete-all-armed ? #000000 : #E8E8E8;
+                                                                    }
+                                                                    Text {
+                                                                        x: 44px;
                                                                         y: 0px;
-                                                                        width: parent.width;
+                                                                        width: parent.width - 56px;
                                                                         height: parent.height;
-                                                                        alignment: center;
-                                                                        spacing: 8px;
-                                                                        IconSym {
-                                                                            glyph: "\u{E872}";
-                                                                            size: 19px;
-                                                                            tint: root.delete-all-armed ? #000000 : #E8E8E8;
-                                                                        }
-                                                                        Text {
-                                                                            text: root.delete-all-armed ? "Tap again to confirm" : "Delete all";
-                                                                            font-size: 14.5px;
-                                                                            font-weight: 700;
-                                                                            color: root.delete-all-armed ? #000000 : #E8E8E8;
-                                                                            vertical-alignment: center;
-                                                                                overflow: elide;
-                                                                        }
+                                                                        text: root.delete-all-armed ? "Tap again to confirm" : "Delete all";
+                                                                        font-size: 14.5px;
+                                                                        font-weight: 700;
+                                                                        color: root.delete-all-armed ? #000000 : #E8E8E8;
+                                                                        vertical-alignment: center;
+                                                                        horizontal-alignment: left;
+                                                                        overflow: elide;
                                                                     }
                                                                     del_all_touch := TouchArea {
                                                                         clicked => {
@@ -3239,14 +3247,25 @@ export component DashboardWidget inherits Window {
                                 HorizontalLayout {
                                     spacing: 10px;
                                     Text { text: "Model"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
-                                    ChevronDropdown {
+                                    SearchDropdown {
                                         model: root.agentic-models;
-                                        current-index: root.agentic-model-index;
+                                        selected-value: root.agentic-model-label;
+                                        placeholder-text: "Search models…";
+                                        search-text <=> root.agentic-model-search;
+                                        horizontal-stretch: 1;
                                         selected(v) => { root.set-agentic-model(v); }
                                     }
-                                    Button {
-                                        text: "Fetch models";
-                                        clicked => { root.fetch-agentic-models(); }
+                                    Rectangle {
+                                        width: 116px;
+                                        height: 40px;
+                                        Button {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: "Fetch models";
+                                            clicked => { root.fetch-agentic-models(); }
+                                        }
                                     }
                                 }
                                 HorizontalLayout {
@@ -3315,7 +3334,7 @@ export component DashboardWidget inherits Window {
                                 spacing: 10px;
                                 Text { text: "External agent (voice commands)"; font-size: 15px; font-weight: 600; color: #FFFFFF; }
                                 Text {
-                                    text: "Voice commands go to your own agent instead of built-in Needle 3. The harness is instructed to answer very briefly for speech (at most two short sentences); the answer can optionally also be pasted. Detection only — nothing is bundled.";
+                                    text: "Voice commands and the Agent chat window go to your own installed agent harness instead of built-in Needle 3 (OpenCode, Pi, Codex, Claude Code, Gemini, Gemini Antigravity, OpenBot, or a custom CLI). QuickSTT streams tool calls and thinking (when the harness reports them), keeps a small persistent memory (~1000 tokens), and can call a desktop screenshot/cursor helper for vision-capable models. Detection only — nothing is bundled.";
                                     font-size: 13px;
                                     color: #7A7A7A;
                                     wrap: word-wrap;
@@ -3334,20 +3353,21 @@ export component DashboardWidget inherits Window {
                                     ChevronDropdown {
                                         model: root.harness-kinds;
                                         current-index: root.harness-kind-index;
+                                        horizontal-stretch: 1;
                                         selected(v) => { root.set-harness-kind(v); }
                                     }
                                 }
-                                if root.harness-kind-index == 3 : HorizontalLayout {
+                                HorizontalLayout {
                                     spacing: 10px;
                                     Text { text: "Binary"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
                                     LineEdit {
                                         height: 34px;
                                         text: root.harness-binary;
-                                        placeholder-text: "Full path to the command (required)";
+                                        placeholder-text: root.harness-kind-index == 7 ? "Path to the command (required)" : "Auto-detected on PATH (optional override)";
                                         edited(t) => { root.set-harness-binary(t); }
                                     }
                                 }
-                                if root.harness-kind-index != 2 : HorizontalLayout {
+                                if root.harness-kind-index != 6 : HorizontalLayout {
                                     spacing: 10px;
                                     Text { text: "Workdir"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
                                     LineEdit {
@@ -3357,32 +3377,56 @@ export component DashboardWidget inherits Window {
                                         edited(t) => { root.set-harness-workdir(t); }
                                     }
                                 }
-                                if root.harness-kind-index != 3 : HorizontalLayout {
+                                if root.harness-kind-index != 7 : HorizontalLayout {
                                     spacing: 10px;
-                                    Text { text: "Model"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
-                                    ChevronDropdown {
+                                    Text { text: root.harness-kind-index == 6 ? "Agent" : "Model"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    SearchDropdown {
                                         model: root.harness-models;
-                                        current-index: root.harness-model-index;
+                                        selected-value: root.harness-model-label;
+                                        placeholder-text: "Search models…";
+                                        search-text <=> root.harness-model-search;
+                                        horizontal-stretch: 1;
                                         selected(v) => { root.set-harness-model(v); }
                                     }
-                                    Button {
-                                        text: "Refresh";
-                                        clicked => { root.refresh-harness-models(); }
+                                    Rectangle {
+                                        width: 92px;
+                                        height: 40px;
+                                        Button {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: "Refresh";
+                                            clicked => { root.refresh-harness-models(); }
+                                        }
                                     }
                                 }
-                                if root.harness-kind-index == 3 : HorizontalLayout {
+                                if root.harness-kind-index != 7 : HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "Add model"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
+                                    LineEdit {
+                                        height: 34px;
+                                        text <=> root.harness-extra-model;
+                                        placeholder-text: "Type a model id not listed above…";
+                                    }
+                                    Button {
+                                        text: "Add";
+                                        clicked => { root.add-harness-model(root.harness-extra-model); }
+                                    }
+                                }
+                                HorizontalLayout {
                                     spacing: 10px;
                                     Text { text: "Extra args"; font-size: 15px; color: #FFFFFF; vertical-alignment: center; min-width: 96px; }
                                     LineEdit {
                                         height: 34px;
                                         text: root.harness-args;
-                                        placeholder-text: "Extra CLI args, space-separated";
+                                        placeholder-text: "Extra CLI args, space-separated (optional)";
                                         edited(t) => { root.set-harness-args(t); }
                                     }
                                 }
-                                if root.harness-kind-index == 0 || root.harness-kind-index == 1 : CheckBox {
+                                CheckBox {
                                     height: 40px;
-                                    text: "Auto-approve permission asks";
+                                    text: "Auto-approve tool permissions";
                                     checked: root.harness-auto-approve;
                                     toggled => { root.set-harness-auto-approve(self.checked); }
                                 }

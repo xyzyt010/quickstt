@@ -7,4 +7,5 @@ pub mod fetch;
 pub mod gpu_runtime;
 pub mod harness;
 pub mod llm;
+pub mod memory;
 pub mod tts;

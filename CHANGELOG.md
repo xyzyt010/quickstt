@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.0.0-alpha.97] — 2026-12-31
+
+### Desktop — Fixed
+- **DotScope waveform stays inside the pill.** The recording wave now renders on an 11-row dot grid with generous air inside the 54px pill (5 rows on the 34px side pill), both dual traces are tanh-bounded to the interior rows, and a rounded-capsule alpha mask plus Slint clipping guarantee no dot line can ever leave the pill. Wave amplitude/lane motion was tuned to match OpenCode Android's overlapping dual-wave loops.
+- **Right-click pill menu marquee text.** Every PillMenu row and every Microphone/Model flyout row now scrolls horizontally like a TV news ticker while hovered when the label is wider than the row (long model names stay fully readable).
+- **History "Delete all" button.** The trash icon is now a properly scaled 20px glyph with explicit alignment/mapping beside the label in both the normal and confirm states.
+- **Agent chat typing, paste and stability.** The reply box is properly bound to the window text model, Ctrl+V / Shift+Insert go through an explicit cross-platform clipboard bridge (multi-line), text pastes at the cursor end, Enter sends and Shift+Enter inserts newlines. The box auto-grows with the text (up to a cap) and scrolls with a draggable scrollbar once long. Removed WS_EX_NOACTIVATE from the Agent chat window on Windows so it can take keyboard focus, and bounded rendered transcript/activity content to avoid Slint software-renderer coordinate overflow.
+
+### Desktop — Agent / Harnesses
+- **More agent harnesses, fully integrated:** Codex, Claude Code, Gemini and Gemini Antigravity (agy) join OpenCode, Pi agent, OpenBot and custom commands. Each has a searchable model picker with Add-model input, curated or live-fetched model lists (`opencode models`, `pi --list-models`, `codex debug models`, `agy models`), optional binary/workdir/extra-args overrides, auto-approve permissions, and model-aware status text.
+- **Streaming activity + tokens.** Harness NDJSON/JSON streams are parsed live into a T3-style collapsible activity timeline: collapsed by default to elapsed time + changing status, expanding to per-row thinking blocks and tool calls (input + output), each row individually expandable. Token input/output/reasoning/cache/cost stats appear in tiny text at the bottom of the Agent chat for non-Needle backends.
+- **Loop and stop safeguards.** Repeated identical tool calls (5x), excessive tool calls (>80), timeouts, and Stop/Cancel now terminate the whole harness process tree (SIGKILL group on Unix, taskkill /T /F on Windows), preventing runaway agent loops.
+- **Persistent agent memory (~1000 tokens)** stored in `agent_memory.md`, seeded with the QuickSTT assistant identity + vision/computer-use guidance and injected every chat turn. The agent can update it via a hidden `<quickstt-memory>` block; users can edit it in the Agent chat Memory panel or use `/remember`, `/forget`, `/memory`, `/compact`, `/clear`, `/help` commands.
+- **Computer-vision loop helper.** Vision-capable harnesses are instructed to use screenshots + simple desktop actions through a new hidden subcommand: `quickstt --cu screenshot <png> | move x y | click x y | rightclick x y | doubleclick x y | key <keys> | type <text> | wait <ms>` (Linux X11 via import/xdotool, Windows via Win32 capture/cursor/SendKeys). The harness does the planning/tool use itself — no custom harness.
+- **Agentic settings search.** Search boxes for both the Agentic cleanup model dropdown and the external harness model dropdown filter long model lists directly as you type.
+
 ## [2.0.0-alpha.96] — 2026-12-30
 
 ### Desktop — Added

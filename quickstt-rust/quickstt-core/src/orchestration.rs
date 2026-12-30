@@ -37,6 +37,20 @@ pub struct ModelEntry {
     pub blurb: String,
 }
 
+/// One row in the Agent-chat activity timeline (thinking block, tool call, or
+/// a status note). Mirrored into Slint as a collapsible dropdown list.
+#[derive(Clone, Debug)]
+pub struct AgentActivity {
+    pub id: u64,
+    /// 0 = thinking, 1 = tool call, 2 = status/note
+    pub kind: u8,
+    pub title: String,
+    pub detail: String,
+    /// 0 = running, 1 = done, 2 = error/stopped
+    pub status: u8,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub mode: AppMode,
@@ -158,6 +172,19 @@ pub struct AppState {
     pub assistant_chat: Vec<(u8, String)>,
     /// Bumped on every chat append.
     pub assistant_chat_seq: u64,
+    /// Live activity timeline for the current/last agent turn (thinking,
+    /// tool calls, status) + bump counter for the Slint mirror.
+    pub assistant_activity: Vec<AgentActivity>,
+    pub assistant_activity_seq: u64,
+    /// Short changing line shown in the collapsed activity header.
+    pub assistant_activity_summary: String,
+    /// Turn start (unix ms) + last measured elapsed time.
+    pub assistant_turn_started_ms: u64,
+    pub assistant_elapsed_ms: u64,
+    /// Token/cost usage reported by the active harness stream.
+    pub assistant_usage: crate::models::harness::HarnessUsage,
+    /// Bumped when memory is updated so the UI can refresh its editor.
+    pub assistant_memory_seq: u64,
     /// Turn generation: bumped on every new assistant query and on
     /// CancelAssistant. Workers capture it at submit and drop their
     /// result when it no longer matches (cancelled or superseded).
@@ -253,6 +280,13 @@ impl AppState {
             assistant_paste_seq: 0,
             assistant_chat: Vec::new(),
             assistant_chat_seq: 0,
+            assistant_activity: Vec::new(),
+            assistant_activity_seq: 0,
+            assistant_activity_summary: String::new(),
+            assistant_turn_started_ms: 0,
+            assistant_elapsed_ms: 0,
+            assistant_usage: crate::models::harness::HarnessUsage::default(),
+            assistant_memory_seq: 0,
             assistant_epoch: 0,
             tts_engine_downloading: false,
             tts_engine_progress: 0,
@@ -2412,6 +2446,7 @@ impl AppOrchestrator {
                     let epoch = match state.lock() {
                         Ok(mut s) => {
                             s.assistant_epoch = s.assistant_epoch.wrapping_add(1);
+                            begin_agent_turn(&mut s);
                             chat_push(&mut s, 0, &query_text);
                             s.assistant_epoch
                         }
@@ -2435,6 +2470,13 @@ impl AppOrchestrator {
                         if was_busy {
                             s.assistant_busy = false;
                             s.assistant_status = "Cancelled".into();
+                            s.assistant_activity_summary = "Stopped".into();
+                            for item in s.assistant_activity.iter_mut() {
+                                if item.status == 0 {
+                                    item.status = 2;
+                                }
+                            }
+                            s.assistant_activity_seq = s.assistant_activity_seq.wrapping_add(1);
                             chat_push(&mut s, 2, "Query cancelled.");
                         }
                     }
@@ -2484,13 +2526,13 @@ impl AppOrchestrator {
 /// Append one entry to the agent-chat transcript (capped, seq-bumped
 /// so the Slint window mirrors it). kind: 0=user, 1=agent, 2=system.
 fn chat_push(s: &mut AppState, kind: u8, text: &str) {
-    let cleaned: String = text.trim().chars().take(4000).collect();
+    let cleaned: String = text.trim().chars().take(8000).collect();
     if cleaned.is_empty() && kind != 2 {
         return;
     }
     s.assistant_chat.push((kind, cleaned));
-    if s.assistant_chat.len() > 80 {
-        let excess = s.assistant_chat.len() - 80;
+    if s.assistant_chat.len() > 40 {
+        let excess = s.assistant_chat.len() - 40;
         s.assistant_chat.drain(..excess);
     }
     s.assistant_chat_seq = s.assistant_chat_seq.saturating_add(1);
@@ -2504,6 +2546,11 @@ pub fn clear_assistant_chat(state: &Arc<Mutex<AppState>>) {
     if let Ok(mut s) = state.lock() {
         s.assistant_chat.clear();
         s.assistant_options.clear();
+        let kind = s.settings.agent_backend.trim().to_lowercase();
+        if !kind.is_empty() {
+            s.settings.harness_sessions.remove(&kind);
+            let _ = s.settings.save_all();
+        }
         s.assistant_chat_seq = s.assistant_chat_seq.wrapping_add(1);
     }
 }
@@ -2554,12 +2601,7 @@ fn model_identity_answer(
     let stt_model = active_stt_model_name(state);
     if !kind.is_empty() && kind != "needle" {
         use crate::models::harness;
-        let label = match kind.as_str() {
-            "opencode" => "OpenCode",
-            "pi" => "Pi agent",
-            "openbot" => "OpenBot",
-            _ => "the custom agent harness",
-        };
+        let label = harness::kind_label_for_id(&kind);
         let model = harness_cfg.model.trim();
         let harness_answer = if model.is_empty() {
             format!(
@@ -2590,71 +2632,556 @@ fn model_identity_answer(
     Some(ans)
 }
 
-/// Submit a typed chat reply: record it, then run the turn. Harness
-/// backends are stateless per CLI invocation, so their prompt carries
-/// the recent transcript as context; the built-in Needle path gets the
-/// raw text (its action parser expects a bare command).
+/// Current unix time in milliseconds (turn timing for the Agent chat UI).
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Reset per-turn activity/usage/elapsed state when a new agent turn starts.
+pub fn begin_agent_turn(s: &mut AppState) {
+    s.assistant_activity.clear();
+    s.assistant_activity_summary = String::new();
+    s.assistant_turn_started_ms = now_ms();
+    s.assistant_elapsed_ms = 0;
+    s.assistant_usage = crate::models::harness::HarnessUsage::default();
+    s.assistant_activity_seq = s.assistant_activity_seq.wrapping_add(1);
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// One-line preview for the activity header from a tool detail.
+fn activity_preview(name: &str, detail: &str) -> String {
+    let first = detail.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        format!("Running {name}…")
+    } else {
+        format!("{} {}", name, truncate_chars(first, 64))
+    }
+}
+
+/// Apply one streaming harness event to the shared activity/usage state.
+fn apply_harness_event(
+    s: &mut AppState,
+    ev: crate::models::harness::HarnessEvent,
+    tool_map: &mut std::collections::HashMap<String, u64>,
+    thinking_id: &mut Option<u64>,
+    next_id: &mut u64,
+    started: std::time::Instant,
+) {
+    use crate::models::harness::HarnessEvent as E;
+    let elapsed = started.elapsed().as_millis() as u64;
+    s.assistant_elapsed_ms = elapsed;
+    match ev {
+        E::Session(_) => {}
+        E::Status(text) => {
+            s.assistant_activity_summary = truncate_chars(text.trim(), 120);
+        }
+        E::Thinking(text) => {
+            let t = text.trim();
+            if t.is_empty() {
+                return;
+            }
+            if let Some(id) = *thinking_id {
+                if let Some(item) = s.assistant_activity.iter_mut().find(|a| a.id == id) {
+                    if item.detail.chars().count() < 1700 {
+                        if !item.detail.is_empty() && !item.detail.ends_with('\n') {
+                            item.detail.push(' ');
+                        }
+                        item.detail.push_str(t);
+                    }
+                    item.elapsed_ms = elapsed;
+                    s.assistant_activity_summary = "Thinking…".into();
+                    return;
+                }
+            }
+            *next_id += 1;
+            let id = *next_id;
+            *thinking_id = Some(id);
+            s.assistant_activity.push(AgentActivity {
+                id,
+                kind: 0,
+                title: "Thinking".into(),
+                detail: truncate_chars(t, 2000),
+                status: 0,
+                elapsed_ms: elapsed,
+            });
+            s.assistant_activity_summary = "Thinking…".into();
+        }
+        E::ToolStart { id, name, detail } => {
+            *thinking_id = None;
+            *next_id += 1;
+            let aid = *next_id;
+            tool_map.insert(id, aid);
+            s.assistant_activity.push(AgentActivity {
+                id: aid,
+                kind: 1,
+                title: truncate_chars(&name, 80),
+                detail: truncate_chars(&detail, 2000),
+                status: 0,
+                elapsed_ms: elapsed,
+            });
+            s.assistant_activity_summary = activity_preview(&name, &detail);
+        }
+        E::ToolEnd { id, name, detail, error } => {
+            let aid = tool_map.get(&id).copied().or_else(|| {
+                s.assistant_activity
+                    .iter()
+                    .rev()
+                    .find(|a| a.kind == 1 && a.status == 0 && (a.title == name || name.is_empty()))
+                    .map(|a| a.id)
+            });
+            if let Some(aid) = aid {
+                if let Some(item) = s.assistant_activity.iter_mut().find(|a| a.id == aid) {
+                    item.status = if error { 2 } else { 1 };
+                    item.elapsed_ms = elapsed;
+                    let d = detail.trim();
+                    if !d.is_empty() && item.detail.chars().count() < 1800 {
+                        if !item.detail.is_empty() {
+                            item.detail.push_str("\n\n");
+                        }
+                        item.detail.push_str(&truncate_chars(d, 600));
+                    }
+                    s.assistant_activity_summary = format!(
+                        "{} {}",
+                        truncate_chars(&item.title, 48),
+                        if error { "failed" } else { "done" }
+                    );
+                }
+            } else {
+                // Harnesses that report only the completed tool event still
+                // get a visible (finished) tool row in the timeline.
+                *next_id += 1;
+                let aid = *next_id;
+                tool_map.insert(id, aid);
+                let name = if name.trim().is_empty() { "tool".to_string() } else { name.clone() };
+                s.assistant_activity.push(AgentActivity {
+                    id: aid,
+                    kind: 1,
+                    title: truncate_chars(&name, 80),
+                    detail: truncate_chars(detail.trim(), 2000),
+                    status: if error { 2 } else { 1 },
+                    elapsed_ms: elapsed,
+                });
+                s.assistant_activity_summary = format!(
+                    "{} {}",
+                    truncate_chars(&name, 48),
+                    if error { "failed" } else { "done" }
+                );
+            }
+        }
+        E::Text(_) => {
+            if s.assistant_activity_summary.is_empty()
+                || s.assistant_activity_summary.ends_with("done")
+                || s.assistant_activity_summary.starts_with("Thinking")
+                || s.assistant_activity_summary.starts_with("Running")
+            {
+                s.assistant_activity_summary = "Writing response…".into();
+            }
+        }
+        E::Usage(u) => {
+            s.assistant_usage = u;
+        }
+        E::Error(msg) => {
+            s.assistant_activity_summary = format!("Error: {}", truncate_chars(msg.trim(), 80));
+        }
+    }
+    if s.assistant_activity.len() > 40 {
+        let excess = s.assistant_activity.len() - 40;
+        s.assistant_activity.drain(..excess);
+    }
+    s.assistant_activity_seq = s.assistant_activity_seq.wrapping_add(1);
+}
+
+/// Handle `/slash` commands locally (handled before any harness/Needle call).
+fn handle_agent_command(s: &mut AppState, text: &str) -> bool {
+    let t = text.trim();
+    let (cmd, arg) = match t.split_once(char::is_whitespace) {
+        Some((c, a)) => (c.to_lowercase(), a.trim()),
+        None => (t.to_lowercase(), ""),
+    };
+    match cmd.as_str() {
+        "/compact" => {
+            if s.assistant_chat.len() > 2 {
+                let keep = s.assistant_chat.len() - 2;
+                s.assistant_chat.drain(..keep);
+            }
+            let kind = s.settings.agent_backend.trim().to_lowercase();
+            if !kind.is_empty() {
+                s.settings.harness_sessions.remove(&kind);
+                let _ = s.settings.save_all();
+            }
+            let mem = crate::models::memory::load();
+            let msg = format!(
+                "Context compacted — memory preserved (~{} tokens). The next message starts a fresh harness session.",
+                crate::models::memory::estimate_tokens(&mem)
+            );
+            chat_push(s, 2, &msg);
+            true
+        }
+        "/memory" => {
+            let mem = crate::models::memory::load();
+            let msg = format!(
+                "Persistent memory (~{} / {} tokens):\n\n{}",
+                crate::models::memory::estimate_tokens(&mem),
+                crate::models::memory::MAX_TOKENS,
+                mem
+            );
+            chat_push(s, 2, &msg);
+            s.assistant_memory_seq = s.assistant_memory_seq.wrapping_add(1);
+            true
+        }
+        "/remember" => {
+            if arg.is_empty() {
+                chat_push(s, 2, "Usage: /remember <fact to save in memory>");
+            } else {
+                match crate::models::memory::remember(arg) {
+                    Ok(mem) => {
+                        let msg = format!(
+                            "Saved to memory (~{} tokens).\n\n{}",
+                            crate::models::memory::estimate_tokens(&mem),
+                            mem
+                        );
+                        chat_push(s, 2, &msg);
+                        s.assistant_memory_seq = s.assistant_memory_seq.wrapping_add(1);
+                    }
+                    Err(e) => chat_push(s, 2, &format!("Could not save memory: {e}")),
+                }
+            }
+            true
+        }
+        "/forget" => {
+            if arg.is_empty() {
+                chat_push(s, 2, "Usage: /forget <text to remove from memory>");
+            } else {
+                match crate::models::memory::forget(arg) {
+                    Ok(mem) => {
+                        let msg = format!(
+                            "Removed matching memory lines (~{} tokens).",
+                            crate::models::memory::estimate_tokens(&mem)
+                        );
+                        chat_push(s, 2, &msg);
+                        s.assistant_memory_seq = s.assistant_memory_seq.wrapping_add(1);
+                    }
+                    Err(e) => chat_push(s, 2, &format!("Could not update memory: {e}")),
+                }
+            }
+            true
+        }
+        "/clear" => {
+            s.assistant_chat.clear();
+            s.assistant_options.clear();
+            let kind = s.settings.agent_backend.trim().to_lowercase();
+            if !kind.is_empty() {
+                s.settings.harness_sessions.remove(&kind);
+                let _ = s.settings.save_all();
+            }
+            s.assistant_chat_seq = s.assistant_chat_seq.wrapping_add(1);
+            true
+        }
+        "/help" | "/commands" => {
+            let help = "QuickSTT commands:\n/compact — summarise/trim context and start a fresh harness session (memory kept)\n/memory — show persistent memory\n/remember <fact> — append a fact to memory\n/forget <text> — remove memory lines containing text\n/clear — clear the transcript and harness session\n/help — show this list";
+            chat_push(s, 2, help);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Submit a typed chat reply: record it, then run the turn. External harnesses
+/// get the rich chat prompt (memory + vision/computer-use guidance) and a
+/// native resumable session when they support one; Needle gets the raw text.
 pub fn submit_assistant_chat(state: &Arc<Mutex<AppState>>, text: &str) {
     let text = text.trim();
     if text.is_empty() {
         return;
     }
-    let (prompt, epoch) = {
+    let (epoch, handled) = {
         let mut s = match state.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
+        if handle_agent_command(&mut s, text) {
+            return;
+        }
         s.assistant_epoch = s.assistant_epoch.wrapping_add(1);
         let epoch = s.assistant_epoch;
-        // Prior turns only — the new user entry is appended to the prompt
-        // exactly once below (pushing first would duplicate it).
-        let harness_on = {
-            let kind = s.settings.agent_backend.trim().to_lowercase();
-            let cfg = crate::models::harness::HarnessConfig {
-                kind: kind.clone(),
-                binary: s.settings.harness_binary.clone(),
-                workdir: s.settings.harness_workdir.clone(),
-                args: s.settings.harness_args.clone(),
-                model: s.settings.harness_model.clone(),
-                agent: s.settings.harness_agent.clone(),
-                timeout_secs: s.settings.harness_timeout_secs,
-                auto_approve: s.settings.harness_auto_approve,
-            };
-            // Context window is ONLY for external LLM/agent harnesses.
-            // Needle (and empty kind) gets the raw bare command, never the
-            // chat transcript.
-            !kind.is_empty()
-                && kind != "needle"
-                && crate::models::harness::configured(&cfg)
-        };
-        let prior = if harness_on {
-            let mut transcript = String::new();
-            for (kind, entry) in s.assistant_chat.iter().rev().take(14).rev() {
-                match kind {
-                    0 => transcript.push_str(&format!("User: {entry}\n")),
-                    1 => transcript.push_str(&format!("Agent: {entry}\n")),
-                    _ => {}
-                }
-            }
-            transcript
-        } else {
-            String::new()
-        };
+        begin_agent_turn(&mut s);
         chat_push(&mut s, 0, text);
-        let prompt = if harness_on {
-            format!("Conversation so far:\n{prior}User: {text}")
-        } else {
-            text.to_string()
-        };
-        (prompt, epoch)
+        (epoch, false)
     };
+    let _ = handled;
     let st = Arc::clone(state);
+    let text = text.to_string();
     std::thread::Builder::new()
         .name("assistant-chat".to_string())
         .spawn(move || {
-            run_assistant_query_worker(&st, &prompt, epoch);
+            run_assistant_chat_worker(&st, &text, epoch);
         })
         .ok();
+}
+
+/// Chat-turn worker: runs the external harness with streaming activity and
+/// token usage, or falls back to Needle 3 (via `run_assistant_query_worker`)
+/// when no usable harness is configured.
+fn run_assistant_chat_worker(state: &Arc<Mutex<AppState>>, user_text: &str, epoch: u64) {
+    if assistant_epoch_stale(state, epoch) {
+        return;
+    }
+    use crate::models::harness::{self, HarnessEvent, HarnessRunOpts};
+    use crate::models::tts::TtsEngine;
+
+    let (cfg, kind, label, session, tts_enabled, muted, harness_output) = {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let kind = s.settings.agent_backend.trim().to_lowercase();
+        let cfg = harness::HarnessConfig {
+            kind: kind.clone(),
+            binary: s.settings.harness_binary.clone(),
+            workdir: s.settings.harness_workdir.clone(),
+            args: s.settings.harness_args.clone(),
+            model: s.settings.harness_model.clone(),
+            agent: s.settings.harness_agent.clone(),
+            timeout_secs: s.settings.harness_timeout_secs,
+            auto_approve: s.settings.harness_auto_approve,
+        };
+        let supports_session = matches!(
+            kind.as_str(),
+            "opencode" | "pi" | "codex" | "claude" | "antigravity"
+        );
+        let session = if supports_session {
+            s.settings.harness_sessions.get(&kind).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (
+            cfg,
+            kind.clone(),
+            harness::kind_label_for_id(&kind).to_string(),
+            session,
+            s.settings.tts_enabled,
+            s.settings.assistant_muted,
+            s.settings.harness_output.trim().to_lowercase(),
+        )
+    };
+    let use_harness = !kind.is_empty()
+        && kind != "needle"
+        && harness::configured(&cfg)
+        && harness::available(&cfg).is_ok();
+    if !use_harness {
+        run_assistant_query_worker(state, user_text, epoch);
+        return;
+    }
+
+    if let Some(answer) = model_identity_answer(state, user_text, &cfg) {
+        if assistant_epoch_stale(state, epoch) {
+            return;
+        }
+        {
+            let mut s = state.lock().unwrap();
+            if epoch != s.assistant_epoch {
+                return;
+            }
+            s.assistant_busy = false;
+            s.assistant_status = answer.clone();
+            s.assistant_last_reply = answer.clone();
+            chat_push(&mut s, 1, &answer);
+            s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+        }
+        info!("Assistant identity reply: {}", answer);
+        if tts_enabled && !muted && !assistant_epoch_stale(state, epoch) {
+            TtsEngine::global().speak(&answer);
+        }
+        return;
+    }
+
+    let memory = crate::models::memory::load();
+    let transcript = if session.is_empty() {
+        let s = match state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut tr = String::new();
+        for (k, entry) in s.assistant_chat.iter().rev().take(15).rev() {
+            match k {
+                0 => tr.push_str(&format!("User: {entry}\n")),
+                1 => tr.push_str(&format!("Agent: {entry}\n")),
+                _ => {}
+            }
+        }
+        tr
+    } else {
+        String::new()
+    };
+    {
+        if let Ok(mut s) = state.lock() {
+            if epoch != s.assistant_epoch {
+                return;
+            }
+            s.assistant_busy = true;
+            s.assistant_status = format!("Running: {}", last_user_segment(user_text));
+            if s.assistant_activity_summary.is_empty() {
+                s.assistant_activity_summary = format!("{label} is working…");
+            }
+        }
+    }
+    let cu_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let opts = HarnessRunOpts {
+        chat_mode: true,
+        memory: memory.clone(),
+        transcript,
+        session_id: session.clone(),
+        cu_exe,
+    };
+    let started = std::time::Instant::now();
+    let mut tool_map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut thinking_id: Option<u64> = None;
+    let mut next_id: u64 = 0;
+    let mut last_session: Option<String> = None;
+    let mut on_event = |ev: HarnessEvent| {
+        if let HarnessEvent::Session(ref sid) = ev {
+            last_session = Some(sid.clone());
+        }
+        let Ok(mut s) = state.lock() else { return };
+        if epoch != s.assistant_epoch {
+            return;
+        }
+        apply_harness_event(
+            &mut s,
+            ev,
+            &mut tool_map,
+            &mut thinking_id,
+            &mut next_id,
+            started,
+        );
+    };
+    let result = harness::run_rich(
+        &cfg,
+        user_text,
+        &opts,
+        &|| assistant_epoch_stale(state, epoch),
+        &mut on_event,
+    );
+    if assistant_epoch_stale(state, epoch) {
+        return;
+    }
+    let spoken_of = |text: &str| -> String {
+        const MAX_SPOKEN: usize = 240;
+        let mut out: String = text.chars().take(MAX_SPOKEN).collect();
+        if text.chars().count() > MAX_SPOKEN {
+            out.push_str("…");
+        }
+        out
+    };
+    match result {
+        Ok(outcome) => {
+            let (clean, mem_update) = crate::models::memory::split_memory_block(&outcome.text);
+            let clean = if clean.trim().is_empty() {
+                outcome.text.trim().to_string()
+            } else {
+                clean
+            };
+            let mut memory_saved = false;
+            if let Some(mem) = mem_update {
+                if !mem.trim().is_empty() {
+                    if let Err(e) = crate::models::memory::save(&mem) {
+                        warn!("Agent memory update failed: {e:#}");
+                    } else {
+                        memory_saved = true;
+                        info!("Agent memory updated (~{} tokens)", crate::models::memory::estimate_tokens(&mem));
+                    }
+                }
+            }
+            let session_id = outcome.session_id.clone().or(last_session);
+            let elapsed = started.elapsed().as_millis() as u64;
+            let spoken = spoken_of(&clean);
+            {
+                let mut s = state.lock().unwrap();
+                if epoch != s.assistant_epoch {
+                    return;
+                }
+                s.assistant_busy = false;
+                s.assistant_activity_summary = format!("{label} done");
+                s.assistant_elapsed_ms = elapsed;
+                s.assistant_usage = outcome.usage.clone();
+                for item in s.assistant_activity.iter_mut() {
+                    if item.status == 0 {
+                        item.status = 1;
+                    }
+                }
+                if let Some(sid) = session_id {
+                    if matches!(
+                        kind.as_str(),
+                        "opencode" | "pi" | "codex" | "claude" | "antigravity"
+                    ) {
+                        s.settings.harness_sessions.insert(kind.clone(), sid);
+                        let _ = s.settings.save_all();
+                    }
+                }
+                if memory_saved {
+                    s.assistant_memory_seq = s.assistant_memory_seq.wrapping_add(1);
+                }
+                s.assistant_status = format!("{label} done");
+                s.assistant_last_reply = clean.clone();
+                chat_push(&mut s, 1, &clean);
+                s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+                s.assistant_activity_seq = s.assistant_activity_seq.wrapping_add(1);
+                if harness_output == "paste" || harness_output == "both" {
+                    s.assistant_paste_text = clean.clone();
+                    s.assistant_paste_seq = s.assistant_paste_seq.saturating_add(1);
+                }
+            }
+            info!("Harness [{label}] reply: {}", spoken);
+            if tts_enabled && !muted && !assistant_epoch_stale(state, epoch) {
+                TtsEngine::global().speak(&spoken);
+            }
+        }
+        Err(e) => {
+            if assistant_epoch_stale(state, epoch) {
+                return;
+            }
+            let elapsed = started.elapsed().as_millis() as u64;
+            let msg = format!("Agent error: {e:#}");
+            let spoken = spoken_of(&msg);
+            {
+                let mut s = state.lock().unwrap();
+                if epoch != s.assistant_epoch {
+                    return;
+                }
+                s.assistant_busy = false;
+                s.assistant_elapsed_ms = elapsed;
+                s.assistant_activity_summary = format!("Stopped: {}", truncate_chars(&format!("{e:#}"), 90));
+                for item in s.assistant_activity.iter_mut() {
+                    if item.status == 0 {
+                        item.status = 2;
+                    }
+                }
+                s.assistant_activity_seq = s.assistant_activity_seq.wrapping_add(1);
+                s.assistant_status = spoken.clone();
+                s.assistant_last_reply = spoken.clone();
+                chat_push(&mut s, 2, &spoken);
+                s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+            }
+            warn!("Harness [{label}] failed: {e:#}");
+            if tts_enabled && !muted && !assistant_epoch_stale(state, epoch) {
+                TtsEngine::global().speak(&spoken);
+            }
+        }
+    }
 }
 
 /// True when the captured turn generation no longer matches — the turn
@@ -2747,12 +3274,7 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str, ep
         if harness::configured(&harness_cfg) {
             match harness::available(&harness_cfg) {
                 Ok(_bin) => {
-                    let label = match harness_cfg.kind.as_str() {
-                        "opencode" => "OpenCode",
-                        "pi" => "Pi",
-                        "openbot" => "OpenBot",
-                        _ => "Agent",
-                    };
+                    let label = harness::kind_label_for_id(&harness_cfg.kind);
                     if assistant_epoch_stale(state, epoch) {
                         return; // cancelled during availability probe
                     }
@@ -2770,10 +3292,15 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str, ep
                         }
                         out
                     };
-                    match harness::run_with_cancel(&harness_cfg, query_text, &|| {
-                        assistant_epoch_stale(state, epoch)
-                    }) {
-                        Ok(answer) => {
+                    match harness::run_rich(
+                        &harness_cfg,
+                        query_text,
+                        &harness::HarnessRunOpts::default(),
+                        &|| assistant_epoch_stale(state, epoch),
+                        &mut |_ev| {},
+                    ) {
+                        Ok(outcome) => {
+                            let answer = outcome.text;
                             if assistant_epoch_stale(state, epoch) {
                                 return; // CancelAssistant already finalized the UI
                             }

@@ -20,27 +20,6 @@
 // Upper pill carries NO transcript text — waveform/bars only. The transcript
 // lives in the TextBoard popup only.
 
-// Square stop button (dark circle + white square): the ONLY stop control
-// while recording/transcribing — the mic capsule is hidden in those phases.
-component StopButton inherits Rectangle {
-    callback clicked();
-    width: 26px;
-    height: 26px;
-    border-radius: 13px;
-    background: #2E2E33;
-    Rectangle {
-        width: 9px;
-        height: 9px;
-        x: 8.5px;
-        y: 8.5px;
-        background: #FFFFFF;
-    }
-    TouchArea {
-        mouse-cursor: pointer;
-        clicked => { clicked(); }
-    }
-}
-
 // Shared status pill content: black rounded pill, 34px tall (roomy — 16px
 // idle text), width comes from `upper_w` (Rust shrink-wraps it around the
 // status line, +40% air).
@@ -107,6 +86,7 @@ component UpperPill inherits Rectangle {
         y: 0px;
         width: parent.width;
         height: parent.height;
+        clip: true;
         for v[idx] in dot_field: Rectangle {
             // OpenCode dot colouring, computed per-dot in Rust exactly as
             // its AGSL shader does: a continuous pearl→core mix on P²·1.1

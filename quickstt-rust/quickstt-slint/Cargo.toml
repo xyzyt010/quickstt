@@ -24,7 +24,7 @@ cpal = "0.15"
 quickstt-core = { path = "../quickstt-core", features = ["audio-capture", "wakeword"] }
 raw-window-handle = "0.6"
 # Lean decoders for the tray icon PNG/ICO only (no SVG stack, no extra codecs).
-image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "ico", "bmp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_LibraryLoader", "Win32_System_IO", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading"] }
