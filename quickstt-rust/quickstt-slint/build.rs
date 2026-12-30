@@ -1,7 +1,9 @@
 fn main() {
     slint_build::compile("ui/main.slint").unwrap();
-    #[cfg(target_os = "windows")]
-    {
+    // Build scripts are compiled for the HOST, so `#[cfg(target_os = "windows")]`
+    // would silently skip resources when cross-compiling to Windows. Read the
+    // target OS Cargo sets for the build script instead.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // PerMonitorV2 DPI awareness -> crisp DirectWrite text at 125/150/200%
         let mut res = winresource::WindowsResource::new();
         res.set_manifest(
