@@ -2735,7 +2735,7 @@ unsafe fn restore_child_focus(top: windows::Win32::Foundation::HWND) {
 
 #[cfg(target_os = "windows")]
 fn copy_to_windows_clipboard(text: &str) -> bool {
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
@@ -3043,7 +3043,7 @@ fn copy_text_to_clipboard(text: &str) -> bool {
 fn read_clipboard_text() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Foundation::{HANDLE, HGLOBAL};
         use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
         use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
         for _ in 0..5 {
@@ -3057,7 +3057,8 @@ fn read_clipboard_text() -> Option<String> {
                     if h.0 == 0 {
                         return None;
                     }
-                    let ptr = GlobalLock(h) as *const u16;
+                    let mem = HGLOBAL(h.0 as *mut core::ffi::c_void);
+                    let ptr = GlobalLock(mem) as *const u16;
                     if ptr.is_null() {
                         return None;
                     }
@@ -3067,7 +3068,7 @@ fn read_clipboard_text() -> Option<String> {
                     }
                     let slice = std::slice::from_raw_parts(ptr, len);
                     let out = String::from_utf16_lossy(slice);
-                    let _ = GlobalUnlock(h);
+                    let _ = GlobalUnlock(mem);
                     Some(out)
                 })();
                 let _ = CloseClipboard();
