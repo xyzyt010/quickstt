@@ -1,36 +1,124 @@
 // AgentChat — larger interactive chat window for agentic/assistant turns.
-// Shows "You said" + the agent's (filtered) reply, a thinking state, a
-// speaker mute toggle (line-through speaker while muted), a big-enough
-// top-right close button, a reply box for follow-ups and a Cancel
-// button for the in-flight query. Rust feeds `messages` from
-// AppState.assistant_chat and drives show/hide + pill-follow parking.
+// Shows "You said" + the agent's reply, a thinking state, a speaker mute
+// toggle, Clear (forgets the LLM/harness conversation context), a big close
+// button, a reply box for follow-ups and a Cancel button for the running
+// query. The reply box is a custom black/white-outline field so it is
+// identical and legible on every desktop theme (no system LineEdit colours).
 
 import { FastScroller, IconSym } from "common.slint";
-import { Button, LineEdit } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 
 export struct ChatMsg {
     kind: int, // 0 = user, 1 = agent, 2 = system
     text: string,
 }
 
+component ChatInput inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text: "";
+    in property <string> accessibility-label: "Reply";
+    callback accepted(string);
+
+    height: 40px;
+    border-radius: 8px;
+    background: #000000;
+    border-width: 1px;
+    border-color: input.has-focus ? #FFFFFF : #D8D8D8;
+    animate border-color { duration: 120ms; easing: ease-out; }
+    forward-focus: input;
+
+    public function focus-input() { input.focus(); }
+
+    // Clicking in the padding also focuses the field.
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        clicked => { input.focus(); }
+    }
+
+    if root.text == "" : Text {
+        x: 12px;
+        y: 0px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text: root.placeholder-text;
+        font-size: 15px;
+        color: #8A8A8A;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: 12px;
+        y: 0px;
+        width: parent.width - 24px;
+        height: parent.height;
+        font-size: 15px;
+        color: #FFFFFF;
+        selection-background-color: #FFFFFF;
+        selection-foreground-color: #000000;
+        single-line: true;
+        vertical-alignment: center;
+        accepted => { root.accepted(input.text); }
+    }
+}
+
+component ChatButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    callback clicked();
+
+    height: 40px;
+    min-width: 72px;
+    border-radius: 8px;
+    background: root.primary
+        ? (hit.has-hover ? #FFFFFF : #E9E9E9)
+        : (hit.has-hover ? #262626 : #111111);
+    border-width: 1px;
+    border-color: root.primary ? #FFFFFF : #FFFFFFB3;
+    animate background { duration: 120ms; easing: ease-out; }
+
+    Text {
+        text: root.label;
+        font-size: 14px;
+        font-weight: 600;
+        color: root.primary ? #000000 : #FFFFFF;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    hit := TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+    }
+}
+
 export component AgentChat inherits Window {
-    title: "";
+    title: "QuickSTT Agent";
     icon: @image-url("../../assets/app_icon.svg");
     width: 560px;
     height: 430px;
-    background: transparent;
+    background: #050505;
     no-frame: true;
+
+    init => { Palette.color-scheme = ColorScheme.dark; }
 
     in property <[ChatMsg]> messages: [];
     in property <bool> busy: false;
     in property <bool> muted: false;
     in property <int> thinking-tick: 0;
+    in property <string> backend-label: "Needle 3 (local)";
     in-out property <string> reply-text: "";
 
     callback send-reply(string);
     callback cancel-query();
     callback toggle-mute();
+    callback clear-chat();
     callback close-chat();
+
+    // Exported so Rust can focus the reply box as soon as the window opens.
+    public function focus-reply() { reply_input.focus-input(); }
 
     Rectangle {
         x: 0px;
@@ -40,14 +128,14 @@ export component AgentChat inherits Window {
         border-radius: 12px;
         background: #0A0A0A;
         border-width: 1px;
-        border-color: #262626;
+        border-color: #FFFFFF66;
     }
 
-    // Header: title · speaker toggle · close
+    // Header: title · backend/model · Clear · speaker · close
     Text {
         x: 16px;
         y: 0px;
-        width: 300px;
+        width: 120px;
         height: 44px;
         text: "Agent";
         color: #FFFFFF;
@@ -55,8 +143,44 @@ export component AgentChat inherits Window {
         font-weight: 600;
         vertical-alignment: center;
     }
+    Text {
+        x: 84px;
+        y: 0px;
+        width: parent.width - 84px - 178px;
+        height: 44px;
+        text: root.backend-label;
+        color: #9A9A9A;
+        font-size: 12.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
     Rectangle {
-        x: parent.width - 88px;
+        x: parent.width - 176px;
+        y: 6px;
+        width: 60px;
+        height: 32px;
+        border-radius: 8px;
+        background: clr-touch.has-hover ? #262626 : transparent;
+        border-width: 1px;
+        border-color: clr-touch.has-hover ? #FFFFFF80 : #FFFFFF33;
+        animate background { duration: 120ms; easing: ease-out; }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: "Clear";
+            color: #E8E8E8;
+            font-size: 12.5px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        clr-touch := TouchArea {
+            clicked => { root.clear-chat(); }
+            mouse-cursor: pointer;
+        }
+    }
+    Rectangle {
+        x: parent.width - 108px;
         y: 6px;
         width: 36px;
         height: 32px;
@@ -113,9 +237,6 @@ export component AgentChat inherits Window {
         y: 54px;
         width: parent.width - 32px;
         height: parent.height - 122px;
-        // Follow the newest message: each new entry changes the value so
-        // FastScroller animates to the (clamped) bottom; the oversized
-        // multiplier keeps it clamped at bottom for wrapped replies too.
         scroll-to-y: -(root.messages.length * 1000px) - (root.busy ? 100000px : 0px);
         VerticalLayout {
             alignment: start;
@@ -158,18 +279,19 @@ export component AgentChat inherits Window {
         width: parent.width - 32px;
         height: 40px;
         spacing: 8px;
-        LineEdit {
-            height: 40px;
+        reply_input := ChatInput {
             text <=> root.reply-text;
             placeholder-text: "Reply to the agent…";
+            accessibility-label: "Reply to the agent";
             accepted(t) => { root.send-reply(t); }
         }
-        Button {
-            text: "Send";
+        ChatButton {
+            label: "Send";
+            primary: true;
             clicked => { root.send-reply(root.reply-text); }
         }
-        if root.busy : Button {
-            text: "Cancel";
+        if root.busy : ChatButton {
+            label: "Cancel";
             clicked => { root.cancel-query(); }
         }
     }

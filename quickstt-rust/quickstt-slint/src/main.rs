@@ -13,6 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const IPC_PORT: u16 = 47631;
+/// Diagnostic override: a second instance (UI verification on another display)
+/// can bind a different loopback port without colliding with the live app.
+fn ipc_port() -> u16 {
+    std::env::var("QUICKSTT_IPC_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(IPC_PORT)
+}
 
 /// History cards rendered in the dashboard — the 60 most recent turns.
 ///
@@ -128,6 +136,39 @@ pub fn toggle_press_stops(recording: bool, transcribing: bool, mic_open: bool) -
 /// the silence auto-stop, so the pill appeared to open and instantly close.
 pub fn session_is_voice_trigger(voice_trigger: bool, ptt: bool, mic_on: bool) -> bool {
     voice_trigger && !ptt && !mic_on
+}
+
+/// Single source of truth for what the background listener must arm.
+/// A phrase only counts when it actually corresponds to an installed head
+/// (`hey jarvis` / `alexa`) and is enabled for STT or selected as the agent
+/// wakeword. Claps are armed only when `transient_action != 2` (Disabled).
+#[derive(Clone, Copy, Debug)]
+struct WakewordPlan {
+    any_phrase: bool,
+    transient_armed: bool,
+    armed: bool,
+    hey_jarvis: bool,
+    alexa: bool,
+}
+
+fn wakeword_plan(s: &AppState) -> WakewordPlan {
+    use quickstt_core::settings::Settings;
+    let ww_on = s.wakeword_active;
+    let agent_ww = Settings::normalize_wakeword_phrase(&s.settings.agent_wakeword);
+    let agent_supported = agent_ww == "hey jarvis" || agent_ww == "alexa";
+    let agent_ww_on = s.settings.assistant_enabled && agent_supported;
+    let hey_jarvis =
+        (ww_on && s.settings.ww_hey_jarvis) || (agent_ww_on && agent_ww == "hey jarvis");
+    let alexa = (ww_on && s.settings.ww_alexa) || (agent_ww_on && agent_ww == "alexa");
+    let any_phrase = hey_jarvis || alexa;
+    let transient_armed = s.settings.transient_action != 2;
+    WakewordPlan {
+        any_phrase,
+        transient_armed,
+        armed: any_phrase || transient_armed,
+        hey_jarvis,
+        alexa,
+    }
 }
 
 /// Leave debounce for the hover-expand state machine. The pill expands the
@@ -258,7 +299,8 @@ const TRANSCRIPT_BUFFER_KEEP_MIN: usize = 2048;
 const MINI_W: i32 = 36;
 const MINI_H: i32 = 8;
 const EXP_W: i32 = 240;
-const EXP_H: i32 = 82;
+// Modest taller bottom pair so the dual-wave DotScope has two clear lanes.
+const EXP_H: i32 = 104;
 const SIDE_MINI_W: i32 = 13;
 const SIDE_MINI_H: i32 = 45;
 const SIDE_EXP_W: i32 = 240;
@@ -409,9 +451,15 @@ fn ds_smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 impl DotScope {
     fn new() -> Self {
+        let mut t1 = DsTrace::new();
+        // Opposite lane starts out of phase so the two ribbon waves never
+        // lock into a single mirror image.
+        for p in &mut t1.phases {
+            *p = (*p + 1.6) % DS_TAU;
+        }
         Self {
             voices: [DsVoice::new(), DsVoice::new()],
-            traces: [DsTrace::new(), DsTrace::new()],
+            traces: [DsTrace::new(), t1],
             time: 0.0,
             pending: 0.0,
             ys: [Vec::new(), Vec::new()],
@@ -439,8 +487,10 @@ impl DotScope {
     fn step(&mut self, raw: f32) {
         let h = DS_STEP;
         let t = self.time;
-        // Dictation snapshot (OpenCode): trace 0 = level, trace 1 = level*0.85.
-        let raws = [raw, raw * 0.85];
+        // Dictation snapshot (OpenCode): trace 0 = level, trace 1 = level*0.85
+        // with a slight phase/lag offset so the two waves read independently
+        // instead of collapsing into one mirrored braid.
+        let raws = [raw, raw * (0.85 + 0.06 * (t * 3.7).sin())];
         for vi in 0..2 {
             let v = &mut self.voices[vi];
             for j in 0..16 {
@@ -564,6 +614,14 @@ impl DotScope {
             // (half≈5.45) ≈ 10–16% of half. Express relative to OUR half
             // (scaled by live calm) or the idle braid looms 2x too large.
             let rest = half * (0.10 + 0.065 * breath) * (0.4 + 0.6 * tr.live);
+            // Two distinct travelling wave lanes (OpenCode's dual voice
+            // traces): at rest they sit clearly apart as two parallel
+            // ribbons; on louder speech they drift closer and occasionally
+            // braid/cross, so you see two waves "sometimes" instead of one
+            // symmetric mirror blob.
+            let lane_dir = if ti == 0 { -1.0f32 } else { 1.0f32 };
+            let carrier_off = if ti == 0 { 0.0f32 } else { 1.35 };
+            let lag = if ti == 0 { 0.0f32 } else { 0.045 };
             let mut avals = vec![0.0f32; samples];
             for s in 0..samples {
                 let x = origin_x + (s as f32 / 3.0 + 0.5) * pitch;
@@ -572,7 +630,7 @@ impl DotScope {
                 let ends = ds_smoothstep(left_inset, left_inset + flatten, x)
                     .min(ds_smoothstep(right_inset, right_inset + flatten, width - x));
                 let reach = 1.0 - 0.8 * ds_smoothstep(100.0 * gs, width - 16.0, own);
-                let delay = ((own - 50.0 * gs).max(0.0)) / (430.0 * gs);
+                let delay = ((own - 50.0 * gs).max(0.0)) / (430.0 * gs) + lag;
                 let a = tr.past(delay, 0);
                 avals[s] = a;
                 let mut spread = 0.0f32;
@@ -580,10 +638,11 @@ impl DotScope {
                     spread += tr.past(delay, 1 + c)
                         * (DS_TAU * DS_SPATIAL[c] * xn - tr.phases[c]).sin();
                 }
-                let helix = (rest + half * 0.55 * a * reach)
-                    * (DS_TAU * 2.2 * xn - tr.carrier).sin();
-                let y = half * ((helix + half * 0.7 * spread * reach) / half).tanh() * ends;
-                self.ys[ti][s] = mid - sign * y;
+                let helix = (rest + half * 0.36 * a * reach)
+                    * (DS_TAU * 2.2 * xn - tr.carrier - carrier_off).sin();
+                let y = half * ((helix + half * 0.48 * spread * reach) / half).tanh() * ends;
+                let sep = half * (0.56 - 0.14 * (a * 1.4).min(1.0)) * ends;
+                self.ys[ti][s] = mid + lane_dir * sep - sign * y;
             }
             // Brightness pass with OpenCode dwell smoothing: steep beam
             // slopes dim (lingering falls), so strokes read continuous
@@ -1827,7 +1886,7 @@ fn forward_to_running(cmd: &str) -> bool {
         _ => return false,
     };
     match std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], IPC_PORT)),
+        &std::net::SocketAddr::from(([127, 0, 0, 1], ipc_port())),
         std::time::Duration::from_millis(400),
     ) {
         Ok(mut s) => {
@@ -1846,7 +1905,7 @@ fn spawn_ipc_listener(
     std::thread::Builder::new()
         .name("slint-ipc".into())
         .spawn(move || {
-            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], IPC_PORT));
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ipc_port()));
             // Retry briefly: a rapid kill→relaunch can find the port still
             // held (dying holder). But NEVER spin forever: an infinite retry
             // used to run a second full pill+tray+overlay with no IPC, the
@@ -1925,7 +1984,7 @@ fn spawn_ipc_listener(
                     // native client size and can re-apply the size so the
                     // layout and the surface agree.
                     "CLICKTEST" | "RCLICK" | "DBLCLICK" | "CYCLE" | "OVERLAY" | "WINLIST" | "MENU2OPEN"
-                    | "DASHGEOM" | "DASHSYNC" | "DASHLET" => {
+                    | "DASHGEOM" | "DASHSYNC" | "DASHLET" | "AGENTCHAT" | "CLEARCHAT" => {
                         let _ = diag_tx.send(cmd_s);
                         log_line("diag queued");
                     }
@@ -1974,6 +2033,7 @@ fn spawn_ipc_listener(
                         || c.starts_with("DASHSCROLL")
                         || c.starts_with("DASHTAB")
                         || c.starts_with("DASHSIZE")
+                        || c.starts_with("AGENTSEND ")
                         || c.starts_with("HISTPLAY")
                         || c.starts_with("PRESS")
                         || c.starts_with("MOVE")
@@ -2102,7 +2162,7 @@ fn ping_running_instance() -> bool {
     use std::io::Write;
     for _ in 0..6 {
         match std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], IPC_PORT)),
+            &std::net::SocketAddr::from(([127, 0, 0, 1], ipc_port())),
             std::time::Duration::from_millis(400),
         ) {
             Ok(mut s) => {
@@ -2245,6 +2305,11 @@ fn adopt_or_forwarded(child: &mut std::process::Child) -> bool {
 pub fn quit_app() {
     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
     log_line("quit: stopping QuickSTT and killing child processes");
+    // Reclaim child-process models immediately (Needle worker, TTS sessions,
+    // cleanup helper) so quit never strands a helper process.
+    quickstt_core::models::assistant::AssistantEngine::global().unload();
+    quickstt_core::models::tts::TtsEngine::global().unload();
+    quickstt_core::models::disfluency::disfluency_shutdown();
     slint::quit_event_loop().ok();
     kill_image("QuickSTT_App.exe");
     kill_image("stt_service.exe");
@@ -3354,6 +3419,129 @@ fn spawn_harness_models_fetch(
         .ok();
 }
 
+/// Fetch the selected cloud LLM provider's `/models` list on a background
+/// thread, merge hand-added ids, and default the selection when empty.
+fn spawn_agentic_models_fetch(state: Arc<Mutex<AppState>>) {
+    use quickstt_core::models::llm;
+    let (provider, base, key) = match state.lock() {
+        Ok(s) => {
+            let key = llm::resolve_api_key(
+                &s.settings.agentic_provider,
+                &s.settings.agentic_api_keys,
+                &s.settings.model_params,
+            )
+            .unwrap_or_default();
+            (
+                s.settings.agentic_provider.clone(),
+                s.settings.agentic_base_url.clone(),
+                key,
+            )
+        }
+        Err(_) => return,
+    };
+    if key.trim().is_empty() {
+        if let Ok(mut s) = state.lock() {
+            s.agentic_status =
+                "Add an API key (or save one in Speech Models for this provider)".to_string();
+        }
+        return;
+    }
+    if let Ok(mut s) = state.lock() {
+        s.agentic_status = "Fetching models…".to_string();
+    }
+    std::thread::Builder::new()
+        .name("agentic-models".into())
+        .spawn(move || {
+            let res = llm::fetch_models(&provider, &base, &key);
+            if let Ok(mut s) = state.lock() {
+                // Ignore a late result if the user switched providers meanwhile.
+                if s.settings.agentic_provider != provider {
+                    return;
+                }
+                match res {
+                    Ok(models) => {
+                        let n = models.len();
+                        let mut all = models;
+                        if let Some(custom) =
+                            s.settings.agentic_custom_models.get(&provider)
+                        {
+                            for c in custom {
+                                if !all.iter().any(|m| m == c) {
+                                    all.push(c.clone());
+                                }
+                            }
+                        }
+                        if let Some(builtin) =
+                            llm::provider(&provider).map(|p| p.suggested)
+                        {
+                            for m in builtin {
+                                if !all.iter().any(|x| x == m) {
+                                    all.push(m.to_string());
+                                }
+                            }
+                        }
+                        all.sort();
+                        all.dedup();
+                        s.settings.agentic_models.insert(provider.clone(), all.clone());
+                        if s.settings.agentic_model.trim().is_empty()
+                            || !all.iter().any(|m| m == &s.settings.agentic_model)
+                        {
+                            if let Some(first) = all
+                                .iter()
+                                .find(|m| !llm_provider_suggested_only(&provider, m))
+                                .or_else(|| all.first())
+                            {
+                                s.settings.agentic_model = first.clone();
+                            }
+                        }
+                        s.agentic_status = format!("Fetched {n} models from {provider}");
+                        let _ = s.settings.save_all();
+                        log_line(&format!("agentic: fetched {n} models from {provider}"));
+                    }
+                    Err(e) => {
+                        s.agentic_status = format!("Fetch failed: {e}");
+                        log_line(&format!("agentic: fetch failed: {e}"));
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+fn llm_provider_suggested_only(provider: &str, model: &str) -> bool {
+    quickstt_core::models::llm::provider(provider)
+        .map(|p| p.suggested.iter().any(|s| *s == model))
+        .unwrap_or(false)
+}
+
+/// Auto-fetch only when the current provider has no cached list yet and a key
+/// is available (startup / provider switch / enabling the toggle).
+fn maybe_auto_fetch_agentic_models(state: &Arc<Mutex<AppState>>) {
+    use quickstt_core::models::llm;
+    let should = match state.lock() {
+        Ok(s) => {
+            let p = &s.settings.agentic_provider;
+            let cached = s
+                .settings
+                .agentic_models
+                .get(p)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let key = llm::resolve_api_key(
+                p,
+                &s.settings.agentic_api_keys,
+                &s.settings.model_params,
+            )
+            .unwrap_or_default();
+            !cached && !key.trim().is_empty()
+        }
+        Err(_) => false,
+    };
+    if should {
+        spawn_agentic_models_fetch(Arc::clone(state));
+    }
+}
+
 /// Word-cell lines for a history row's transcript, plus the scroll offset
 /// (px) that keeps the currently-spoken line in view. Uses the engine's
 /// real per-word timings when the row carries them (count must match the
@@ -3556,6 +3744,15 @@ fn load_tray_icon() -> Option<(Vec<u8>, u32, u32)> {
 }
 
 fn main() -> QuickSttResult<()> {
+    // Hidden helper mode for Needle 3: the GUI spawns itself with
+    // QUICKSTT_NEEDLE_WORKER=1 and talks JSON lines over stdin/stdout, so
+    // `unload()` can kill the process and reclaim libcactus's threads/RAM.
+    if quickstt_core::models::assistant::is_worker_process_env() {
+        quickstt_core::models::assistant::run_worker_stdio();
+        return Ok(());
+    }
+    quickstt_core::models::assistant::enable_worker_process_mode();
+
     // Slint's winit backend on Windows hides a window with
     // winit's set_visible(false), which leaves the HWND parked at -25600 as
     // a minimized stub. DWM discards redirection bitmaps of minimized
@@ -3755,13 +3952,19 @@ fn main() -> QuickSttResult<()> {
     // Wakewords on? The persisted preference (synced into s.wakeword_active).
     // Background mic also stays armed if claps are enabled (`transient_action != 2`),
     // while wakeword inference itself stays strictly gated on `ww_on`.
-    let (ww_on_at_start, transient_armed_at_start) = {
-        match state.lock() {
-            Ok(s) => (s.wakeword_active, s.settings.transient_action != 2),
-            Err(_) => (true, true),
-        }
+    let ww_plan_at_start = match state.lock() {
+        Ok(s) => wakeword_plan(&s),
+        Err(_) => WakewordPlan {
+            any_phrase: true,
+            transient_armed: true,
+            armed: true,
+            hey_jarvis: true,
+            alexa: true,
+        },
     };
-    let ww_wanted_at_start = ww_on_at_start || transient_armed_at_start;
+    let ww_on_at_start = ww_plan_at_start.any_phrase;
+    let transient_armed_at_start = ww_plan_at_start.transient_armed;
+    let ww_wanted_at_start = ww_plan_at_start.armed;
     let ww_prefs_dirty: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let wakeword_handle: Arc<Mutex<Option<quickstt_core::wakeword_service::WakewordHandle>>> = {
         let slot: Arc<Mutex<Option<quickstt_core::wakeword_service::WakewordHandle>>> =
@@ -3868,7 +4071,11 @@ fn main() -> QuickSttResult<()> {
     // it look cramped), clamped to the monitor work area so it never opens
     // half off-screen on a short display.
     {
-        let scale = widget_platform::system_scale().max(0.5);
+        // Use the X11/Xft UI scale (not system_scale(), which is Windows-only
+        // DPI and returns 1.0 on Linux): the dashboard's logical 940x700 is
+        // scaled by winit and a short 115%-scaled monitor needs the clamped
+        // logical size, not logical compared against physical work area.
+        let scale = widget_platform::window_scale(dashboard.window()).max(0.5);
         dashboard.set_ui_scale(scale);
         let (al, at, ar, ab) = widget_platform::work_area();
         let max_w = (ar - al) as f32 / scale;
@@ -3878,6 +4085,7 @@ fn main() -> QuickSttResult<()> {
         dashboard
             .window()
             .set_size(slint::LogicalSize::new(w, h));
+        widget_platform::set_app_window_target_size(w, h);
         log_line(&format!(
             "dashboard: initial size {w:.0}x{h:.0} dip (work area {max_w:.0}x{max_h:.0} dip, scale {scale:.3})"
         ));
@@ -4019,6 +4227,23 @@ fn main() -> QuickSttResult<()> {
     let harness_status: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let harness_fetching: Arc<std::sync::atomic::AtomicBool> =
         Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // If an external harness is already selected at startup, fill its model
+    // dropdown right away (same fetch path as the toggle/Refresh).
+    if state
+        .lock()
+        .map(|s| {
+            let b = s.settings.agent_backend.trim().to_lowercase();
+            !b.is_empty() && b != "needle"
+        })
+        .unwrap_or(false)
+    {
+        spawn_harness_models_fetch(
+            state.clone(),
+            harness_models_cache.clone(),
+            harness_status.clone(),
+            harness_fetching.clone(),
+        );
+    }
     // Transcript-history mode: the TextBoard shows the FULL buffer instead
     // of just the current turn until the user closes it / a new session.
     let tb_full: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
@@ -5192,6 +5417,7 @@ fn dock_hop(
     // AgentChat: larger interactive chat window for assistant turns
     // (You/Agent transcript, speaker mute, reply box, cancel).
     let agent_chat = AgentChat::new().unwrap();
+    widget_platform::configure_interactive_window(agent_chat.window());
     let _ = agent_chat.hide();
     widget_platform::force_layered(agent_chat.window());
     // Auto-follow: the visible board tracks the pill (hover-expand, dock
@@ -5297,7 +5523,20 @@ fn dock_hop(
             quickstt_core::orchestration::submit_assistant_chat(&state, &text);
             if let Some(w) = ac.upgrade() {
                 w.set_reply_text("".into());
+                w.invoke_focus_reply();
             }
+        });
+    }
+    {
+        let state = state.clone();
+        let ac = agent_chat.as_weak();
+        agent_chat.on_clear_chat(move || {
+            quickstt_core::orchestration::clear_assistant_chat(&state);
+            if let Some(w) = ac.upgrade() {
+                w.window().request_redraw();
+                w.invoke_focus_reply();
+            }
+            log_line("agent chat context cleared");
         });
     }
     {
@@ -6230,6 +6469,10 @@ fn dock_hop(
     let mut last_xstrip = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(10))
         .unwrap_or_else(std::time::Instant::now);
+    #[cfg(target_os = "linux")]
+    let mut last_xraise = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(10))
+        .unwrap_or_else(std::time::Instant::now);
     // Last own-XID census (Linux focus-capture filter, see below).
     #[cfg(target_os = "linux")]
     let mut last_ownxids = std::time::Instant::now()
@@ -6326,6 +6569,12 @@ fn dock_hop(
     // no anchor → offload never fired even when enabled).
     let mut last_turn_end: Option<std::time::Instant> = Some(std::time::Instant::now());
     let mut offload_sent = false;
+    // Assistant/LLM/TTS activity also arms the idle offload: a voice-assistant
+    // reply or spoken TTS turn can load Needle/Pocket TTS without any STT turn
+    // (previously the anchor stayed at boot and those models never unloaded).
+    let mut last_offload_chat_seq = 0u64;
+    let mut last_offload_tts_seq =
+        quickstt_core::models::tts::TtsEngine::global().activity_seq();
     let timer = Timer::default();
     let pill_w = pill.as_weak();
     let dash_w = dashboard.as_weak();
@@ -6598,6 +6847,15 @@ fn dock_hop(
             // heartbeat, so fullscreen apps can't bury the pill either).
             // Idempotent and cheap (a few local round-trips); the strip
             // itself logs.
+            // Fast z-order heartbeat: an override-redirect window can still
+            // be buried briefly when a new managed/fullscreen window maps
+            // above it. Re-raise every ~250ms (one cached-X round trip) so
+            // the mini pill is always on top.
+            #[cfg(target_os = "linux")]
+            if p.window().is_visible() && last_xraise.elapsed() > std::time::Duration::from_millis(250) {
+                last_xraise = std::time::Instant::now();
+                widget_platform::raise_above_all(p.window());
+            }
             #[cfg(target_os = "linux")]
             if p.window().is_visible()
                 && last_xstrip.elapsed() > std::time::Duration::from_secs(2)
@@ -6938,6 +7196,20 @@ fn dock_hop(
                             *v = true;
                         }
                     }
+                } else if cmd == "AGENTCHAT" {
+                    *mlock(&agent_chat_closed_timer) = false;
+                    if let Some(ac) = agent_chat_w.upgrade() {
+                        widget_platform::show_interactive_window(ac.window());
+                        ac.invoke_focus_reply();
+                    }
+                    log_line("ipc: agent chat shown");
+                } else if cmd.starts_with("AGENTSEND ") {
+                    let text = cmd["AGENTSEND ".len()..].to_string();
+                    quickstt_core::orchestration::submit_assistant_chat(&state_timer, &text);
+                    log_line(&format!("ipc: agent send {}", text));
+                } else if cmd == "CLEARCHAT" {
+                    quickstt_core::orchestration::clear_assistant_chat(&state_timer);
+                    log_line("ipc: agent chat cleared");
                 } else if cmd.starts_with("DASHTAB") {
                     // Screenshot-verification hook (Mint loop): open the
                     // dashboard on a given tab without any mouse input.
@@ -8111,14 +8383,9 @@ fn dock_hop(
                 // transient are armed (claps work with wakewords fully off)
                 // and parks while a session is live — the foreground thread
                 // owns STOP claps mid-session.
-                let ww_on = s.wakeword_active;
-                let agent_ww = quickstt_core::settings::Settings::normalize_wakeword_phrase(
-                    &s.settings.agent_wakeword,
-                );
-                let agent_ww_on = s.settings.assistant_enabled && !agent_ww.is_empty();
-                let transient_armed = s.settings.transient_action != 2;
-                let bg_wanted = (ww_on || agent_ww_on || transient_armed) && !live_session && !ptt;
-                let ww_armed = ww_on || agent_ww_on || transient_armed;
+                let plan = wakeword_plan(&s);
+                let bg_wanted = plan.armed && !live_session && !ptt;
+                let ww_armed = plan.armed;
                 let had_listener = mlock(&wakeword_handle_timer).is_some();
                 (wakeword_reconcile_timer)(ww_armed);
                 let have_listener = mlock(&wakeword_handle_timer).is_some();
@@ -8130,22 +8397,14 @@ fn dock_hop(
                     && (!had_listener
                         || ww_prefs_dirty_timer.swap(false, Ordering::AcqRel)
                         || !ww_prefs_applied);
-                let any_ww_enabled = ww_on || agent_ww_on;
+                let any_ww_enabled = plan.any_phrase;
                 if needs_prefs {
                     if let Some(ref wh) = *mlock(&wakeword_handle_timer) {
                         wh.set_wakewords_enabled(any_ww_enabled);
                         wh.set_sensitivity(s.settings.wakeword_sensitivity);
                         wh.set_vad_sensitivity(s.settings.vad_sensitivity);
-                        wh.set_phrase_enabled(
-                            "hey jarvis".to_string(),
-                            (ww_on && s.settings.ww_hey_jarvis)
-                                || (agent_ww_on && agent_ww == "hey jarvis"),
-                        );
-                        wh.set_phrase_enabled(
-                            "alexa".to_string(),
-                            (ww_on && s.settings.ww_alexa)
-                                || (agent_ww_on && agent_ww == "alexa"),
-                        );
+                        wh.set_phrase_enabled("hey jarvis".to_string(), plan.hey_jarvis);
+                        wh.set_phrase_enabled("alexa".to_string(), plan.alexa);
                         wh.set_transient_action(s.settings.transient_action);
                         ww_prefs_applied = true;
                         last_ww_enabled = Some(any_ww_enabled);
@@ -8391,6 +8650,29 @@ fn dock_hop(
                 // Idle auto-offload (dashboard "Auto-offload STT model" +
                 // delay): once a turn ends and the widget settles, release
                 // the Rust STT session from RAM. Next turn reloads on demand.
+                // Assistant queries (Needle worker / harness) and Pocket TTS
+                // replies keep the anchor live while busy and restart the
+                // countdown when they finish, so models loaded by a
+                // Ctrl+Alt+Space / agent-wakeword turn without any dictation
+                // still offload on the configured delay.
+                {
+                    let tts = quickstt_core::models::tts::TtsEngine::global();
+                    let tts_busy = tts.is_busy();
+                    let tts_seq = tts.activity_seq();
+                    let chat_changed = s.assistant_chat_seq != last_offload_chat_seq;
+                    if chat_changed {
+                        last_offload_chat_seq = s.assistant_chat_seq;
+                    }
+                    let tts_changed = tts_seq != last_offload_tts_seq;
+                    if tts_changed {
+                        last_offload_tts_seq = tts_seq;
+                    }
+                    if s.assistant_busy || tts_busy || chat_changed || tts_changed {
+                        last_turn_end = Some(now);
+                        offload_sent = false;
+                        s.model_offloaded = false;
+                    }
+                }
                 if turn_just_done {
                     last_turn_end = Some(now);
                     offload_sent = false;
@@ -8398,7 +8680,13 @@ fn dock_hop(
                 if live_session {
                     offload_sent = false;
                 }
-                if !offload_sent && !s.model_offloaded && !live_session && !transcribing {
+                if !offload_sent
+                    && !s.model_offloaded
+                    && !live_session
+                    && !transcribing
+                    && !s.assistant_busy
+                    && !quickstt_core::models::tts::TtsEngine::global().is_busy()
+                {
                     if let Some(t0) = last_turn_end {
                         let wait = match s.settings.offload_seconds {
                             0 => std::time::Duration::from_millis(500),
@@ -9082,18 +9370,16 @@ fn dock_hop(
                     // from clipping.
                     widget_platform::measure_text(p.window(), "Transcribing…", 14.0, true) + 24.0
                 } else if phase == 1 {
-                    // Recording: DotScope dot grid gets a proper stage
-                    // (full 200px width; was the 120px bar strip).
-                    200.0
+                    // Recording: DotScope dual-wave dot grid gets a proper
+                    // modestly roomier stage (224px × 54px) so the two
+                    // travelling waves read clearly.
+                    224.0
                 } else {
                     120.0
                 };
                 let vert_now = *mlock(&vertical_timer);
-                let (lo, hi) = if vert_now {
-                    (90.0, 200.0)
-                } else {
-                    (90.0, 200.0)
-                };
+                let hi = if vert_now { 200.0 } else { 224.0 };
+                let (lo, hi) = (90.0, hi);
                 let mut uw = ((meas.clamp(lo, hi) / 2.0).round() * 2.0) as i32;
                 if phase == 2 {
                     uw = uw.max(150);
@@ -9644,12 +9930,11 @@ fn dock_hop(
                             if d.get_agentic_key_note().as_str() != note.as_str() {
                                 d.set_agentic_key_note(note.into());
                             }
-                            let models = s
-                                .settings
-                                .agentic_models
-                                .get(&provider)
-                                .cloned()
-                                .unwrap_or_default();
+                            let models = llm::merged_models(
+                                &provider,
+                                s.settings.agentic_models.get(&provider),
+                                s.settings.agentic_custom_models.get(&provider),
+                            );
                             if cur_str(&d.get_agentic_models()) != models {
                                 d.set_agentic_models(rc_str(&models));
                             }
@@ -9748,6 +10033,14 @@ fn dock_hop(
                                         if !display.contains(m) {
                                             display.push(m.clone());
                                         }
+                                    }
+                                    // Keep a persisted selection visible even
+                                    // when the harness list is unavailable.
+                                    let saved_model = s.settings.harness_model.trim();
+                                    if !saved_model.is_empty()
+                                        && !display.iter().any(|m| m == saved_model)
+                                    {
+                                        display.push(saved_model.to_string());
                                     }
                                     if cur_str(&d.get_harness_models()) != display {
                                         d.set_harness_models(rc_str(&display));
@@ -9915,13 +10208,12 @@ fn dock_hop(
                 *mlock(&dot_level_timer) = if live_bars { target } else { 0.0 };
                 if phase == 1 {
                     let w = last_upper_w.max(90) as f32;
-                    // 3.0px pitch (pill.slint mirrors this) — OpenCode runs
-                    // ~3.5dp with ~13 rows; at our 34px pill height 3.0px
-                    // pitch yields 9 rows. The grid is centred now that the
-                    // stop square lives on the separate mini island.
+                    // 3.0px pitch (pill.slint mirrors this). The recording
+                    // status pill is 54px tall with two separated wave lanes;
+                    // 17 rows × 3px = 51px fits with 1.5px air top/bottom.
                     let pitch = 3.0f32;
-                    let cols = (((w - 24.0) / pitch).floor() as usize).clamp(20, 64);
-                    let mut rows = ((34.0f32 / pitch).floor() as usize).saturating_sub(1);
+                    let cols = (((w - 20.0) / pitch).floor() as usize).clamp(20, 72);
+                    let mut rows = ((54.0f32 / pitch).floor() as usize).saturating_sub(1);
                     if rows % 2 == 0 {
                         rows = rows.saturating_sub(1);
                     }
@@ -10076,6 +10368,29 @@ fn dock_hop(
                     if s.assistant_busy {
                         ac.set_thinking_tick((tick / 2 % 3) as i32);
                     }
+                    // Header shows which backend/model answers this chat.
+                    {
+                        let backend = s.settings.agent_backend.trim().to_lowercase();
+                        let label = if backend.is_empty() || backend == "needle" {
+                            "Needle 3 (local)".to_string()
+                        } else {
+                            let kind = match backend.as_str() {
+                                "opencode" => "OpenCode",
+                                "pi" => "Pi agent",
+                                "openbot" => "OpenBot",
+                                _ => "Custom harness",
+                            };
+                            let model = s.settings.harness_model.trim();
+                            if model.is_empty() {
+                                format!("{kind} · default model")
+                            } else {
+                                format!("{kind} · {model}")
+                            }
+                        };
+                        if ac.get_backend_label().as_str() != label.as_str() {
+                            ac.set_backend_label(label.into());
+                        }
+                    }
                     if s.assistant_busy && !prev_assistant_busy {
                         *mlock(&agent_chat_closed_timer) = false;
                     }
@@ -10086,8 +10401,8 @@ fn dock_hop(
                             || !s.assistant_chat.is_empty()
                             || ac.window().is_visible());
                     if want_ac && !ac.window().is_visible() {
-                        widget_platform::show_widget(ac.window());
-                        widget_platform::hide_show_cycle(ac.window(), 120);
+                        widget_platform::show_interactive_window(ac.window());
+                        ac.invoke_focus_reply();
                         log_line("agent chat shown");
                     }
                     if want_ac && ac.window().is_visible() {
@@ -10761,11 +11076,13 @@ fn dock_hop(
             let state = state.clone();
             let wh = wakeword_handle.clone();
             let ww_reconcile = wakeword_reconcile.clone();
+            let ww_dirty2 = ww_prefs_dirty.clone();
             let ob_w = ob_weak.clone();
             ob.on_set_wakeword(move |on: bool| {
                 // Same lazy path as the dashboard toggle: adhere strictly to
-                // ON/OFF, keep claps armed if configured, and persist right away.
-                let transient_armed = if let Ok(mut s) = state.lock() {
+                // ON/OFF, keep claps/agent wakeword armed if configured, and
+                // persist right away.
+                let plan = if let Ok(mut s) = state.lock() {
                     s.wakeword_active = on;
                     s.settings.wake_word_mode = if on {
                         "Always On".to_string()
@@ -10773,21 +11090,26 @@ fn dock_hop(
                         "Off".to_string()
                     };
                     let _ = s.settings.save_all();
-                    s.settings.transient_action != 2
+                    Some(wakeword_plan(&s))
                 } else {
-                    false
+                    None
                 };
                 if let Some(o) = ob_w.upgrade() {
                     o.set_wakeword_enabled(on);
                 }
-                (ww_reconcile)(on || transient_armed);
-                if let Some(ref w) = *mlock(&wh) {
-                    w.set_wakewords_enabled(on);
-                    if on || transient_armed {
-                        w.start();
-                    } else {
-                        w.stop();
+                if let Some(plan) = plan {
+                    (ww_reconcile)(plan.armed);
+                    if let Some(ref w) = *mlock(&wh) {
+                        w.set_wakewords_enabled(plan.any_phrase);
+                        w.set_phrase_enabled("hey jarvis".to_string(), plan.hey_jarvis);
+                        w.set_phrase_enabled("alexa".to_string(), plan.alexa);
+                        if plan.armed {
+                            w.start();
+                        } else {
+                            w.stop();
+                        }
                     }
+                    ww_dirty2.store(true, Ordering::Release);
                 }
                 let _ = tx.try_send(OrchestratorCommand::ToggleWakeword(on));
             });
@@ -11001,11 +11323,12 @@ fn dock_hop(
         let dash_w = dashboard.as_weak();
         let wh = wakeword_handle.clone();
         let ww_reconcile = wakeword_reconcile.clone();
+        let ww_dirty = ww_prefs_dirty.clone();
         dashboard.on_set_wakeword_enabled(move |on| {
             // Turning it OFF shuts down wakeword detection strictly (and
-            // releases the engine + mic whenever claps are also Disabled).
-            // Turning it ON respawns/arms the service with all saved preferences.
-            let transient_armed = if let Ok(mut s) = state.lock() {
+            // releases the engine + mic whenever claps are also Disabled and
+            // no agent wakeword keeps the listener alive).
+            let plan = if let Ok(mut s) = state.lock() {
                 s.wakeword_active = on;
                 s.settings.wake_word_mode = if on {
                     "Always On".to_string()
@@ -11013,26 +11336,33 @@ fn dock_hop(
                     "Off".to_string()
                 };
                 let _ = s.settings.save_all();
-                s.settings.transient_action != 2
+                Some(wakeword_plan(&s))
             } else {
-                false
+                None
             };
-            log_line(&format!(
-                "dashboard: wakeword toggled -> {} (clap_armed={})",
-                if on { "ON" } else { "OFF" },
-                transient_armed
-            ));
-            if let Some(d) = dash_w.upgrade() {
-                d.set_wakeword_enabled(on);
-            }
-            (ww_reconcile)(on || transient_armed);
-            if let Some(ref w) = *mlock(&wh) {
-                w.set_wakewords_enabled(on);
-                if on || transient_armed {
-                    w.start();
-                } else {
-                    w.stop();
+            if let Some(plan) = plan {
+                log_line(&format!(
+                    "dashboard: wakeword toggled -> {} (clap_armed={}, phrases={}/{})",
+                    if on { "ON" } else { "OFF" },
+                    plan.transient_armed,
+                    plan.hey_jarvis,
+                    plan.alexa
+                ));
+                if let Some(d) = dash_w.upgrade() {
+                    d.set_wakeword_enabled(on);
                 }
+                (ww_reconcile)(plan.armed);
+                if let Some(ref w) = *mlock(&wh) {
+                    w.set_wakewords_enabled(plan.any_phrase);
+                    w.set_phrase_enabled("hey jarvis".to_string(), plan.hey_jarvis);
+                    w.set_phrase_enabled("alexa".to_string(), plan.alexa);
+                    if plan.armed {
+                        w.start();
+                    } else {
+                        w.stop();
+                    }
+                }
+                ww_dirty.store(true, Ordering::Release);
             }
             let _ = tx.try_send(OrchestratorCommand::ToggleWakeword(on));
         });
@@ -11095,15 +11425,6 @@ fn dock_hop(
         dashboard.on_set_offload_seconds(move |v| {
             if let Ok(mut s) = state.lock() {
                 s.settings.offload_seconds = v.clamp(5, 300) as u32;
-                let _ = s.settings.save_all();
-            }
-        });
-    }
-    {
-        let state = state.clone();
-        dashboard.on_set_start_minimized(move |on| {
-            if let Ok(mut s) = state.lock() {
-                s.settings.startup_background = on;
                 let _ = s.settings.save_all();
             }
         });
@@ -11921,18 +12242,37 @@ fn dock_hop(
     {
         let state = state.clone();
         let wh = wakeword_handle.clone();
+        let ww_reconcile = wakeword_reconcile.clone();
+        let ww_dirty = ww_prefs_dirty.clone();
         dashboard.on_set_transient_action(move |v| {
             let action = v.clamp(0, 2) as u32;
-            if let Ok(mut s) = state.lock() {
+            let plan = if let Ok(mut s) = state.lock() {
                 // ONE clap setting — legacy mirrors kept in sync so nothing
-                // can ever observe them disagreeing.
+                // can ever observe them disagreeing. The explicit choice
+                // marks the migration done so 0 stays 0 across restarts.
                 s.settings.transient_action = action;
+                s.settings.transient_action_v2 = true;
                 s.settings.clap_action = action;
                 s.settings.snap_action = action;
                 let _ = s.settings.save_all();
-            }
-            if let Some(ref w) = *mlock(&wh) {
-                w.set_transient_action(action);
+                Some(wakeword_plan(&s))
+            } else {
+                None
+            };
+            if let Some(plan) = plan {
+                (ww_reconcile)(plan.armed);
+                if let Some(ref w) = *mlock(&wh) {
+                    w.set_transient_action(action);
+                    w.set_wakewords_enabled(plan.any_phrase);
+                    w.set_phrase_enabled("hey jarvis".to_string(), plan.hey_jarvis);
+                    w.set_phrase_enabled("alexa".to_string(), plan.alexa);
+                    if plan.armed {
+                        w.start();
+                    } else {
+                        w.stop();
+                    }
+                }
+                ww_dirty.store(true, Ordering::Release);
             }
         });
     }
@@ -12010,10 +12350,24 @@ fn dock_hop(
         dashboard.on_set_agentic_enabled(move |on: bool| {
             if let Ok(mut s) = state.lock() {
                 s.settings.agentic_enabled = on;
+                if on && s.settings.agentic_model.trim().is_empty() {
+                    let provider = s.settings.agentic_provider.clone();
+                    let models = quickstt_core::models::llm::merged_models(
+                        &provider,
+                        s.settings.agentic_models.get(&provider),
+                        s.settings.agentic_custom_models.get(&provider),
+                    );
+                    if let Some(first) = models.first() {
+                        s.settings.agentic_model = first.clone();
+                    }
+                }
                 if let Err(e) = s.settings.save_all() {
                     log_line(&format!("agentic: save enabled failed: {e}"));
                 }
                 log_line(&format!("agentic: enabled={on}"));
+            }
+            if on {
+                maybe_auto_fetch_agentic_models(&state);
             }
         });
     }
@@ -12029,19 +12383,27 @@ fn dock_hop(
                     .unwrap_or_else(|| label.to_string());
                 if s.settings.agentic_provider != id {
                     s.settings.agentic_provider = id.clone();
+                    let known = quickstt_core::models::llm::merged_models(
+                        &id,
+                        s.settings.agentic_models.get(&id),
+                        s.settings.agentic_custom_models.get(&id),
+                    );
                     // A model id belongs to one provider: drop it when the new
-                    // provider has a list and the saved id is not in it.
-                    if let Some(known) = s.settings.agentic_models.get(&id) {
-                        if !known.is_empty()
-                            && !known.iter().any(|m| m == &s.settings.agentic_model)
-                        {
-                            s.settings.agentic_model.clear();
-                        }
+                    // provider list does not contain it; default to the first
+                    // available model so the section is usable immediately.
+                    if !known.iter().any(|m| m == &s.settings.agentic_model) {
+                        s.settings.agentic_model =
+                            known.first().cloned().unwrap_or_default();
                     }
+                    s.agentic_status.clear();
                     let _ = s.settings.save_all();
-                    log_line(&format!("agentic: provider -> {id}"));
+                    log_line(&format!(
+                        "agentic: provider -> {id} (model={})",
+                        s.settings.agentic_model
+                    ));
                 }
             }
+            maybe_auto_fetch_agentic_models(&state);
         });
     }
     {
@@ -12061,6 +12423,8 @@ fn dock_hop(
                 s.settings.agentic_api_keys.insert(id, k.to_string());
                 let _ = s.settings.save_all();
             }
+            // No auto-fetch per keystroke (typing a key would spawn a request
+            // per character); Fetch models / enabling the toggle fetches.
         });
     }
     {
@@ -12308,8 +12672,8 @@ fn dock_hop(
         dashboard.on_open_agent_chat(move || {
             *mlock(&closed) = false;
             if let Some(w) = ac.upgrade() {
-                widget_platform::show_widget(w.window());
-                widget_platform::hide_show_cycle(w.window(), 120);
+                widget_platform::show_interactive_window(w.window());
+                w.invoke_focus_reply();
             }
             log_line("agent chat opened from dashboard");
         });
@@ -12317,69 +12681,7 @@ fn dock_hop(
     {
         let state = state.clone();
         dashboard.on_fetch_agentic_models(move || {
-            let (provider, base, key) = match state.lock() {
-                Ok(s) => {
-                    let key = quickstt_core::models::llm::resolve_api_key(
-                        &s.settings.agentic_provider,
-                        &s.settings.agentic_api_keys,
-                        &s.settings.model_params,
-                    )
-                    .unwrap_or_default();
-                    (
-                        s.settings.agentic_provider.clone(),
-                        s.settings.agentic_base_url.clone(),
-                        key,
-                    )
-                }
-                Err(_) => return,
-            };
-            if let Ok(mut s) = state.lock() {
-                s.agentic_status = "Fetching models…".to_string();
-            }
-            let state = state.clone();
-            std::thread::Builder::new()
-                .name("agentic-models".into())
-                .spawn(move || {
-                    let res =
-                        quickstt_core::models::llm::fetch_models(&provider, &base, &key);
-                    if let Ok(mut s) = state.lock() {
-                        match res {
-                            Ok(models) => {
-                                let n = models.len();
-                                let mut all = models;
-                                // Keep hand-added ids too.
-                                if let Some(custom) =
-                                    s.settings.agentic_custom_models.get(&provider)
-                                {
-                                    for c in custom {
-                                        if !all.iter().any(|m| m == c) {
-                                            all.push(c.clone());
-                                        }
-                                    }
-                                }
-                                all.sort();
-                                all.dedup();
-                                s.settings.agentic_models.insert(provider.clone(), all.clone());
-                                if s.settings.agentic_model.trim().is_empty()
-                                    || !all.iter().any(|m| m == &s.settings.agentic_model)
-                                {
-                                    if let Some(first) = all.first() {
-                                        s.settings.agentic_model = first.clone();
-                                    }
-                                }
-                                s.agentic_status =
-                                    format!("Fetched {n} models from {provider}");
-                                let _ = s.settings.save_all();
-                                log_line(&format!("agentic: fetched {n} models from {provider}"));
-                            }
-                            Err(e) => {
-                                s.agentic_status = format!("Fetch failed: {e}");
-                                log_line(&format!("agentic: fetch failed: {e}"));
-                            }
-                        }
-                    }
-                })
-                .ok();
+            spawn_agentic_models_fetch(state.clone());
         });
     }
     {
@@ -12481,14 +12783,16 @@ fn dock_hop(
         let dash_w = dashboard.as_weak();
         dashboard.on_set_start_with_windows(move |on| {
             let ok = autostart::set_autostart_enabled(on).is_ok();
+            let active = on && ok;
             if let Ok(mut s) = state.lock() {
-                s.settings.startup_enabled = on && ok;
+                s.settings.startup_enabled = active;
+                // No separate "start minimized" toggle: autostart always
+                // launches the quiet pill with no Settings window on logon.
+                s.settings.startup_background = active;
                 let _ = s.settings.save_all();
             }
-            if !ok {
-                if let Some(d) = dash_w.upgrade() {
-                    d.set_start_with_windows(autostart::is_autostart_enabled());
-                }
+            if let Some(d) = dash_w.upgrade() {
+                d.set_start_with_windows(autostart::is_autostart_enabled());
             }
         });
     }
@@ -12517,20 +12821,21 @@ fn dock_hop(
             } else {
                 s.wakeword_active = !s.settings.wake_word_mode.eq_ignore_ascii_case("Off");
             }
-            let ww_enabled = s.wakeword_active;
-            let transient_armed = s.settings.transient_action != 2;
+            let plan = wakeword_plan(&s);
             // Re-apply EVERY saved preference to the listener whenever it
             // (re)appears: wakeword ON/OFF gate, sensitivity, VAD gate,
-            // phrases, clap action.
+            // phrases (STT + agent wakeword), clap action.
             if let Some(ref wh) = *mlock(&wakeword_handle) {
-                wh.set_wakewords_enabled(ww_enabled);
+                wh.set_wakewords_enabled(plan.any_phrase);
                 wh.set_sensitivity(s.settings.wakeword_sensitivity);
                 wh.set_vad_sensitivity(s.settings.vad_sensitivity);
-                wh.set_phrase_enabled("hey jarvis".to_string(), s.settings.ww_hey_jarvis);
-                wh.set_phrase_enabled("alexa".to_string(), s.settings.ww_alexa);
+                wh.set_phrase_enabled("hey jarvis".to_string(), plan.hey_jarvis);
+                wh.set_phrase_enabled("alexa".to_string(), plan.alexa);
                 wh.set_transient_action(s.settings.transient_action);
-                if ww_enabled || transient_armed {
+                if plan.armed {
                     wh.start();
+                } else {
+                    wh.stop();
                 }
             }
         }
@@ -12618,7 +12923,6 @@ fn dock_hop(
             }
             dashboard.set_wakeword_sensitivity(s.settings.wakeword_sensitivity.clamp(0, 100) as i32);
             dashboard.set_vad_sensitivity(s.settings.vad_sensitivity.clamp(0, 100) as i32);
-            dashboard.set_start_minimized(s.settings.startup_background);
             dashboard.set_lrc_enabled(s.settings.lrc_enabled);
             dashboard.set_auto_stop_silence(s.settings.auto_stop_silence);
             dashboard.set_silence_duration(s.settings.silence_duration as i32);
@@ -12797,6 +13101,9 @@ fn dock_hop(
             // while Window::size() reports physical px on this backend.
             adapt_tick = adapt_tick.wrapping_add(1);
             if adapt_tick % 8 == 0 {
+                if dashboard.window().is_visible() {
+                    widget_platform::reconcile_app_window_scale(dashboard.window());
+                }
                 let scale = dashboard.get_ui_scale().max(0.5);
                 let dip_w = dashboard.window().size().width as f32 / scale;
                 dashboard.set_rail_mode(dip_w > 0.5 && dip_w < 820.0);
@@ -13070,6 +13377,41 @@ mod dotscope_tests {
         // Grid resize reallocates cleanly.
         let (field2, _colors2) = ds.render(32, 9, 120.0, 3.5, 1.0 / 30.0);
         assert_eq!(field2.len(), 32 * 9);
+    }
+
+    #[test]
+    fn dual_waves_occupy_two_separate_lanes() {
+        // 224x54 recording stage: 68 cols x 17 rows at 3px pitch.
+        let (cols, rows) = (68usize, 17usize);
+        let mut ds = DotScope::new();
+        for _ in 0..90 {
+            ds.advance(1.0 / 30.0, 0.6);
+        }
+        let (field, _) = ds.render(cols, rows, 224.0, 3.0, 1.0 / 30.0);
+        assert_eq!(field.len(), cols * rows);
+        // Look at the interior columns (edge taper dims the ends).
+        let mut upper = 0usize;
+        let mut lower = 0usize;
+        let mut middle = 0usize;
+        for j in 0..rows {
+            for i in 8..(cols - 8) {
+                if field[j * cols + i] > 0.35 {
+                    if j < 7 {
+                        upper += 1;
+                    } else if j > 9 {
+                        lower += 1;
+                    } else {
+                        middle += 1;
+                    }
+                }
+            }
+        }
+        assert!(upper > 30, "upper wave lane missing (upper={upper})");
+        assert!(lower > 30, "lower wave lane missing (lower={lower})");
+        assert!(
+            upper + lower > middle * 2,
+            "two distinct lanes, not one middle blob: upper={upper} lower={lower} middle={middle}"
+        );
     }
 }
 
@@ -13376,9 +13718,9 @@ mod pixel_probe {
         }))
         .unwrap();
         let pill = crate::PillWidget::new().unwrap();
-        // Expanded bottom idle, mirroring runtime (win 240x86, pill 194x34).
+        // Expanded bottom idle, mirroring runtime (win 240x104, pill 194x54).
         pill.set_win_w(240.0);
-        pill.set_win_h(86.0);
+        pill.set_win_h(104.0);
         pill.set_expanded(true);
         pill.set_vertical(false);
         pill.set_mirror(false);
@@ -13391,12 +13733,12 @@ mod pixel_probe {
         pill.set_pill_opacity(1.0);
         pill.set_live_text("".into());
         pill.set_alert_text("".into());
-        window.set_size(slint::PhysicalSize::new(240, 86));
-        let mut buf = vec![Rgb8Pixel::new(0, 0, 0); 240 * 86];
+        window.set_size(slint::PhysicalSize::new(240, 104));
+        let mut buf = vec![Rgb8Pixel::new(0, 0, 0); 240 * 104];
         window.draw_if_needed(|renderer| {
             renderer.render(&mut buf, 240);
         });
-        (buf, 240, 86)
+        (buf, 240, 104)
     }
 
     fn save_bmp(path: &std::path::Path, buf: &[Rgb8Pixel], w: i32, h: i32) {
@@ -13426,15 +13768,15 @@ mod pixel_probe {
         let upper_w = 194;
         let (buf, w, _h) = render_idle_hint(upper_w);
         let path = std::env::temp_dir().join("pill-probe.bmp");
-        save_bmp(&path, &buf, w, 86);
+        save_bmp(&path, &buf, w, 104);
         // Pill rect from the same formulas as pill.slint (bottom dock):
-        // x=(240-uw)/2, y=13, w=uw, h=34. Scan the interior (2px ring
+        // x=(240-uw)/2, y=8, w=uw, h=54. Scan the interior (2px ring
         // excluded so the 1px border can't pollute text extents).
-        let (px0, py0) = ((240 - upper_w) / 2, 13);
-        let (mut l, mut r, mut t, mut b) = (w, 0, 86, 0);
-        // Rows clamped to the status band (13..47): the white mic icon in
+        let (px0, py0) = ((240 - upper_w) / 2, 8);
+        let (mut l, mut r, mut t, mut b) = (w, 0, 104, 0);
+        // Rows clamped to the status band (8..62): the white mic icon in
         // the capsule below must not pollute the text extents.
-        for y in 13..47 {
+        for y in 8..62 {
             for x in (px0 + 2)..(px0 + upper_w - 2) {
                 let p = &buf[(y * w + x) as usize];
                 if p.r.max(p.g).max(p.b) > 100 {

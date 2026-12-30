@@ -12,7 +12,7 @@
 //     behave identically to dashboard picks (and survive the restart).
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { Button, CheckBox } from "std-widgets.slint";
+import { Button, CheckBox, Palette } from "std-widgets.slint";
 import { ChevronDropdown } from "common.slint";
 
 // Small round icon button (Back / Skip / Next footer + Skip top-right).
@@ -66,6 +66,7 @@ component StepDots inherits HorizontalLayout {
 }
 
 export component OnboardingWidget inherits Window {
+    init => { Palette.color-scheme = ColorScheme.dark; }
     title: "Welcome to QuickSTT";
     // Same blue mic as every other window / the exe / the tray.
     icon: @image-url("../../assets/app_icon.svg");

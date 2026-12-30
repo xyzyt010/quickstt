@@ -201,9 +201,17 @@ pub struct Settings {
     /// Clap action (0 = Start Dictation, 1 = Stop Dictation,
     /// 2 = Disabled). One detector, one setting. `clap_action`/`snap_action`
     /// are kept mirrored for backward compat but no longer read
-    /// (`snap_action` is a retired alias).
+    /// (`snap_action` is a retired alias). Default is Disabled: a background
+    /// listener that starts recording on a clap is opt-in, never implicit.
     #[serde(default = "default_transient_action")]
     pub transient_action: u32,
+    /// One-time migration marker for the clap default. Builds up to
+    /// alpha.93 wrote `transient_action = 0` (Start) for every install as
+    /// the implicit default; without a marker those unsafe configs would
+    /// stay armed forever. Once this is true, an explicit 0 from the
+    /// dashboard is trusted and preserved across restarts.
+    #[serde(default)]
+    pub transient_action_v2: bool,
     /// Selected microphone (OS device name). Empty = system default input.
     #[serde(default)]
     pub selected_microphone: String,
@@ -343,7 +351,10 @@ fn default_history_enabled() -> bool { true }
 fn default_lrc_enabled() -> bool { true }
 fn default_ww_phrase_enabled() -> bool { true }
 fn default_snap_action() -> u32 { 0 }
-fn default_transient_action() -> u32 { 0 }
+/// Shared clap action values (0 = Start, 1 = Stop, 2 = Disabled). Kept
+/// local to settings so both Registry and TOML loading share one default.
+const TRANSIENT_DISABLED_DEFAULT: u32 = 2;
+fn default_transient_action() -> u32 { TRANSIENT_DISABLED_DEFAULT }
 fn default_selected_language() -> String { "Auto".to_string() }
 fn default_show_widget() -> bool { true }
 fn default_assistant_enabled() -> bool { true }
@@ -443,9 +454,10 @@ impl Default for Settings {
             ww_alexa: true,
             ww_agent: true,
             ww_hem: true,
-            clap_action: 0,
-            snap_action: 0,
-            transient_action: 0,
+            clap_action: 2,
+            snap_action: 2,
+            transient_action: 2,
+            transient_action_v2: true,
             selected_microphone: String::new(),
             model_priority: 0,
             model_params: HashMap::new(),
@@ -703,10 +715,21 @@ impl Settings {
             read_dword(key, "clapAction").unwrap_or(0);
         settings.snap_action =
             read_dword(key, "snapAction").unwrap_or(1);
-        // Unified transient action: stored value wins (explicit user choice
-        // is never overridden); installs without the key get the default
-        // (Start — transients are active out of the box).
-        settings.transient_action = read_dword(key, "transientAction").unwrap_or(0).min(2);
+        // Unified transient action: Disabled by default. The old Rust
+        // default of Start (0) was written to every install; migrate that
+        // implicit value once, then trust an explicit choice.
+        settings.transient_action = read_dword(key, "transientAction")
+            .unwrap_or(TRANSIENT_DISABLED_DEFAULT)
+            .min(2);
+        settings.transient_action_v2 =
+            read_bool(key, "transientActionV2").unwrap_or(false);
+        let transient_migrated = !settings.transient_action_v2;
+        if transient_migrated {
+            if settings.transient_action == 0 {
+                settings.transient_action = TRANSIENT_DISABLED_DEFAULT;
+            }
+            settings.transient_action_v2 = true;
+        }
         settings.selected_microphone = read_string(key, "selectedMicrophone")
             .or_else(|| read_string(key, "selected_microphone"))
             .unwrap_or_default();
@@ -741,6 +764,9 @@ impl Settings {
         unsafe {
             let _ = RegCloseKey(key);
         }
+        if transient_migrated {
+            let _ = settings.save_all();
+        }
         Ok(settings)
     }
 
@@ -766,18 +792,26 @@ impl Settings {
         // .lrc export is always on (no UI toggle).
         settings.lrc_enabled = true;
         Self::migrate_extra(&mut settings);
-        // Same rule as the Registry path: stored value wins, otherwise the
-        // default (Start — transients are active out of the box).
-        if !content.contains("transient_action") {
-            settings.transient_action = 0;
-        } else {
-            settings.transient_action = settings.transient_action.min(2);
+        // Clap defaults to Disabled. Migrate the old implicit Start (0)
+        // written by every pre-alpha.94 config once; after the marker is
+        // saved, an explicit Start chosen in the dashboard is preserved.
+        let mut transient_migrated = false;
+        if !content.contains("transient_action") || !content.contains("transient_action_v2") {
+            if settings.transient_action == 0 {
+                settings.transient_action = TRANSIENT_DISABLED_DEFAULT;
+            }
+            settings.transient_action_v2 = true;
+            transient_migrated = true;
         }
+        settings.transient_action = settings.transient_action.min(2);
         // Keep the legacy mirrors in sync going forward.
         settings.clap_action = settings.transient_action;
         settings.snap_action = settings.transient_action;
         settings.agent_wakeword = Self::normalize_wakeword_phrase(&settings.agent_wakeword);
         settings.enforce_wakeword_exclusivity();
+        if transient_migrated {
+            let _ = settings.save_to_toml();
+        }
         Ok(settings)
     }
 
@@ -1018,6 +1052,7 @@ impl Settings {
             "r" => self.r_color = value,
             "o" => self.o_color = value,
             "offloadSeconds" => self.offload_seconds = value,
+            "transientActionV2" => self.transient_action_v2 = value != 0,
             "offloadMinutes" => self.offload_seconds = value * 60,
             "waveformSensitivity" => self.waveform_sensitivity = value,
             "ctrlSpaceMode" | "ctrl_space_mode" => self.ctrl_space_mode = value,
@@ -1277,6 +1312,7 @@ impl Settings {
             let _ = write_dword("clapAction", self.clap_action);
             let _ = write_dword("snapAction", self.snap_action);
             let _ = write_dword("transientAction", self.transient_action);
+            let _ = write_dword("transientActionV2", if self.transient_action_v2 { 1 } else { 0 });
             let _ = write_str("selectedMicrophone", &self.selected_microphone);
             let _ = write_str("modelPriority", &self.model_priority.to_string());
             let _ = write_str("showWidget", if self.show_widget { "true" } else { "false" });
@@ -1521,6 +1557,17 @@ mod tests {
         assert_eq!(settings.pill_height, DEFAULT_PILL_HEIGHT);
         assert!(settings.first_launch);
         assert!(!settings.setup_completed);
+        // Clap-Start is opt-in: the implicit default must stay Disabled.
+        assert_eq!(settings.transient_action, 2);
+        assert_eq!(default_transient_action(), 2);
+        let without_key = toml::to_string(&settings)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("transient_action"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let back: Settings = toml::from_str(&without_key).unwrap();
+        assert_eq!(back.transient_action, 2);
     }
     /// Wakeword + VAD sensitivity must default FULL (100): a mid-scale
     /// default made the default install almost deaf (wakewords needed a

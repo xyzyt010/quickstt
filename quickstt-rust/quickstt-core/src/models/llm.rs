@@ -310,6 +310,41 @@ pub fn resolve_api_key(
     None
 }
 
+/// Effective model list shown in the dropdown: fetched `/models` cache, the
+/// user's hand-added ids, and the provider's built-in suggested models. All
+/// three are merged/deduped so the list is never empty just because `/models`
+/// was not fetched (or was unavailable).
+pub fn merged_models(
+    provider_id: &str,
+    cached: Option<&Vec<String>>,
+    custom: Option<&Vec<String>>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |m: &str| {
+        let m = m.trim();
+        if !m.is_empty() && !out.iter().any(|x| x == m) {
+            out.push(m.to_string());
+        }
+    };
+    if let Some(list) = cached {
+        for m in list {
+            push(m);
+        }
+    }
+    if let Some(list) = custom {
+        for m in list {
+            push(m);
+        }
+    }
+    if let Some(p) = provider(provider_id) {
+        for m in p.suggested {
+            push(m);
+        }
+    }
+    out.sort();
+    out
+}
+
 /// True when a key, a model and a base URL are all present.
 pub fn is_configured(provider_id: &str, override_url: &str, key: &str, model: &str) -> bool {
     !key.trim().is_empty()
@@ -605,5 +640,19 @@ mod tests {
     #[test]
     fn default_prompt_is_non_empty() {
         assert!(DEFAULT_PROMPT.len() > 40);
+    }
+
+    #[test]
+    fn merged_models_never_empty_for_known_provider() {
+        let m = merged_models("groq", None, None);
+        assert!(m.iter().any(|x| x == "llama-3.3-70b-versatile"));
+        let custom = vec!["my-custom-model".to_string()];
+        let m = merged_models("groq", Some(&vec!["fetched-model".to_string()]), Some(&custom));
+        assert!(m.iter().any(|x| x == "fetched-model"));
+        assert!(m.iter().any(|x| x == "my-custom-model"));
+        assert!(m.iter().any(|x| x == "llama-3.3-70b-versatile"));
+        // Custom provider has no suggestions; custom list still shows.
+        let m = merged_models("custom", None, Some(&custom));
+        assert_eq!(m, vec!["my-custom-model".to_string()]);
     }
 }

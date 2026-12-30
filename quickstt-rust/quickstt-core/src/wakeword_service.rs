@@ -427,14 +427,10 @@ fn process_audio_chunk(
         }
         _ => {}
     }
-    // HARD OFF: wakewords Off means dictation is completely manual (mic tap or
-    // Ctrl+Space). No clap, no applause, no whistle will open a session — the
-    // user's complaint was exactly that the pill kept firing off on ambient
-    // noise when claps were still armed. The ONNX detector, VAD and acoustic
-    // arbiter all stay silent here.
-    if !wakewords_enabled {
-        return false;
-    }
+    // NOTE: wakewords_enabled gates ONLY the ML wakeword engine below.
+    // Clap detection and the audio level meter keep working with wakewords
+    // off (the old early return here made claps dead whenever wakewords were
+    // OFF, contradicting the dashboard/ServiceCommand contract).
 
     // Speech context for the clap-Start gate. Video/dialogue starts a
     // session over and over because isolated speech bursts look like
@@ -459,7 +455,7 @@ fn process_audio_chunk(
     // Background handles START (idle → listen); STOP is handled in the
     // foreground thread, which owns the mic while a session is live.
     // The level meter below always runs regardless of the clap action.
-    if wakewords_enabled && *transient_action != TRANSIENT_DISABLED {
+    if *transient_action != TRANSIENT_DISABLED {
         let detected = transient.process(chunk);
         if detected.is_some() {
             engine.suppress(0.4);

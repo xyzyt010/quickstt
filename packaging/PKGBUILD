@@ -23,7 +23,7 @@ package() {
   bsdtar -xf "${srcdir}/quickstt-${pkgver}.tar.gz" -C "${pkgdir}/opt/quickstt"
   chmod 755 "${pkgdir}/opt/quickstt/QuickSTT"
   find "${pkgdir}/opt/quickstt/tools" -type f \
-    \( -name 'whisper-cli' -o -name 'transcribe-cli' -o -name 'parakeet_engine' -o -name 'llama-cli' \) \
+    \( -name 'whisper-cli' -o -name 'transcribe-cli' -o -name 'parakeet_engine' -o -name 'llama-cli' -o -name 'quickstt-tinyasr' \) \
     -exec chmod 755 {} + 2>/dev/null || true
 
   install -dm755 "${pkgdir}/usr/bin"

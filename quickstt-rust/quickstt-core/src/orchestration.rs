@@ -373,6 +373,11 @@ fn unload_all_workers() {
     // the next command/reply. `unload()` is a cheap no-op when not resident.
     crate::models::assistant::AssistantEngine::global().unload();
     crate::models::tts::TtsEngine::global().unload();
+    // Local transcript-cleanup workers: release any loaded filter weights and
+    // terminate the helper Python process so even its interpreter RAM is gone
+    // while idle. The next turn respawns + reloads lazily.
+    crate::models::disfluency::disfluency_unload();
+    crate::models::disfluency::disfluency_shutdown();
 }
 
 fn model_name_matches(configured: &str, catalog_name: &str) -> bool {    let configured = configured.trim();
@@ -1669,17 +1674,10 @@ impl AppOrchestrator {
             }
         }
 
-        let (want_disfluency, cleanup_engine, want_assistant, want_tts, want_needle) = (
+        let (want_disfluency, cleanup_engine, want_assistant) = (
             app_state.settings.clean_disfluencies,
             app_state.settings.disfluency_engine,
             app_state.settings.assistant_enabled,
-            app_state.settings.tts_enabled,
-            // An external harness backend replaces Needle — don't preload
-            // a model that will never run (TTS warmup still applies).
-            {
-                let b = app_state.settings.agent_backend.trim();
-                b.is_empty() || b.eq_ignore_ascii_case("needle")
-            },
         );
         let state = Arc::new(Mutex::new(app_state));
         if want_disfluency
@@ -1687,17 +1685,16 @@ impl AppOrchestrator {
         {
             crate::models::disfluency::ensure_download(Arc::clone(&state), cleanup_engine);
         }
+        // Startup must stay light: NO model is preloaded here. Needle 3 and
+        // Pocket TTS load on first use (their own worker/onnx sessions) and
+        // are killed/unloaded by the idle offload. A placeholder window that
+        // implies busy-but-idle weights 125 MB+ before the user asks for it.
         if want_assistant {
             std::thread::Builder::new()
-                .name("assistant-warmup".to_string())
+                .name("browser-prewarm".to_string())
                 .spawn(move || {
+                    // Only a cached browser probe (pure filesystem, <1 ms).
                     let _ = crate::actions::media::detect_browsers_cached();
-                    if want_needle && crate::models::assistant::AssistantEngine::assets_present() {
-                        let _ = crate::models::assistant::AssistantEngine::global().ensure_loaded();
-                    }
-                    if want_tts && crate::models::tts::TtsEngine::assets_present() {
-                        let _ = crate::models::tts::TtsEngine::global().ensure_loaded();
-                    }
                 })
                 .ok();
         }
@@ -2499,6 +2496,100 @@ fn chat_push(s: &mut AppState, kind: u8, text: &str) {
     s.assistant_chat_seq = s.assistant_chat_seq.saturating_add(1);
 }
 
+/// Clear the agent-chat transcript/context (Clear button in AgentChat).
+/// For LLM/harness backends the recent transcript is the conversation
+/// context; Needle never receives context, so this also just clears the
+/// visible transcript there.
+pub fn clear_assistant_chat(state: &Arc<Mutex<AppState>>) {
+    if let Ok(mut s) = state.lock() {
+        s.assistant_chat.clear();
+        s.assistant_options.clear();
+        s.assistant_chat_seq = s.assistant_chat_seq.wrapping_add(1);
+    }
+}
+
+fn active_stt_model_name(state: &Arc<Mutex<AppState>>) -> String {
+    if let Ok(s) = state.lock() {
+        if let Some(e) = s.model_entries.get(s.selected_model) {
+            let n = e.name.trim();
+            if !n.is_empty() && n != "No models found" {
+                return n.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Deterministic answer to "what model / harness are you?" for BOTH the
+/// local Needle 3 engine and external harnesses. Small Needle has no
+/// self-knowledge and used to fall back to "didn't catch a supported
+/// command" whenever asked its own name.
+fn model_identity_answer(
+    state: &Arc<Mutex<AppState>>,
+    query: &str,
+    harness_cfg: &crate::models::harness::HarnessConfig,
+) -> Option<String> {
+    let q = last_user_segment(query).trim().to_lowercase();
+    if q.is_empty() || q.len() > 160 {
+        return None;
+    }
+    let question_word = q.contains("what")
+        || q.contains("which")
+        || q.contains("your")
+        || q.contains("who")
+        || q.contains("name");
+    let asks_model = (q.contains("model") && question_word)
+        || ((q.contains("harness") || q.contains("backend") || q.contains("agent")) && question_word)
+        || q.contains("who are you")
+        || q.contains("what are you")
+        || q.contains("which assistant")
+        || q.contains("what assistant")
+        || q.contains("what ai")
+        || q.contains("what llm")
+        || q.contains("what agent");
+    if !asks_model {
+        return None;
+    }
+    let kind = harness_cfg.kind.trim().to_lowercase();
+    let stt_model = active_stt_model_name(state);
+    if !kind.is_empty() && kind != "needle" {
+        use crate::models::harness;
+        let label = match kind.as_str() {
+            "opencode" => "OpenCode",
+            "pi" => "Pi agent",
+            "openbot" => "OpenBot",
+            _ => "the custom agent harness",
+        };
+        let model = harness_cfg.model.trim();
+        let harness_answer = if model.is_empty() {
+            format!(
+                "I am {label}, an external agent harness, using its default model."
+            )
+        } else {
+            format!("I am {label}, an external agent harness, using model {model}.")
+        };
+        if harness::configured(harness_cfg) && harness::available(harness_cfg).is_ok() {
+            return Some(harness_answer);
+        }
+        return Some(format!(
+            "{harness_answer} {label} is not available right now, so commands fall back to Needle 3."
+        ));
+    }
+    let mut ans =
+        "I am Needle 3, QuickSTT's built-in local assistant model (needle3.cact)."
+            .to_string();
+    if q.contains("stt")
+        || q.contains("speech")
+        || q.contains("transcri")
+        || q.contains("dictation")
+    {
+        if !stt_model.is_empty() {
+            ans.push_str(&format!(" The active speech-to-text model is {stt_model}."));
+        }
+    }
+    Some(ans)
+}
+
 /// Submit a typed chat reply: record it, then run the turn. Harness
 /// backends are stateless per CLI invocation, so their prompt carries
 /// the recent transcript as context; the built-in Needle path gets the
@@ -2518,8 +2609,9 @@ pub fn submit_assistant_chat(state: &Arc<Mutex<AppState>>, text: &str) {
         // Prior turns only — the new user entry is appended to the prompt
         // exactly once below (pushing first would duplicate it).
         let harness_on = {
+            let kind = s.settings.agent_backend.trim().to_lowercase();
             let cfg = crate::models::harness::HarnessConfig {
-                kind: s.settings.agent_backend.trim().to_lowercase(),
+                kind: kind.clone(),
                 binary: s.settings.harness_binary.clone(),
                 workdir: s.settings.harness_workdir.clone(),
                 args: s.settings.harness_args.clone(),
@@ -2528,7 +2620,12 @@ pub fn submit_assistant_chat(state: &Arc<Mutex<AppState>>, text: &str) {
                 timeout_secs: s.settings.harness_timeout_secs,
                 auto_approve: s.settings.harness_auto_approve,
             };
-            crate::models::harness::configured(&cfg)
+            // Context window is ONLY for external LLM/agent harnesses.
+            // Needle (and empty kind) gets the raw bare command, never the
+            // chat transcript.
+            !kind.is_empty()
+                && kind != "needle"
+                && crate::models::harness::configured(&cfg)
         };
         let prior = if harness_on {
             let mut transcript = String::new();
@@ -2613,6 +2710,31 @@ fn run_assistant_query_worker(state: &Arc<Mutex<AppState>>, query_text: &str, ep
             s.settings.harness_output.trim().to_lowercase(),
         )
     };
+
+    // Deterministic identity answers ("what model are you", "which
+    // harness") work for BOTH Needle 3 and external harnesses before any
+    // model/harness turn is dispatched.
+    if let Some(answer) = model_identity_answer(state, query_text, &harness_cfg) {
+        if assistant_epoch_stale(state, epoch) {
+            return;
+        }
+        {
+            let mut s = state.lock().unwrap();
+            if epoch != s.assistant_epoch {
+                return;
+            }
+            s.assistant_busy = false;
+            s.assistant_status = answer.clone();
+            s.assistant_last_reply = answer.clone();
+            chat_push(&mut s, 1, &answer);
+            s.assistant_reply_seq = s.assistant_reply_seq.saturating_add(1);
+        }
+        info!("Assistant identity reply: {}", answer);
+        if tts_enabled && !muted && !assistant_epoch_stale(state, epoch) {
+            TtsEngine::global().speak(&answer);
+        }
+        return;
+    }
 
     // External harness backend (OpenCode / Pi / OpenBot / custom CLI):
     // the user's own agent runs the spoken command; QuickSTT speaks (and

@@ -57,6 +57,12 @@ jobs:
       - name: Cargo build --release
         working-directory: quickstt-rust
         run: cargo build --release
+      - name: Build Telegram TinyASR CLI (Linux x86_64)
+        run: |
+          cargo build --release --manifest-path quickstt-rust/tools/tinyasr_cli/Cargo.toml
+          mkdir -p quickstt-rust/target/release/tools/tinyasr
+          cp -f quickstt-rust/tools/tinyasr_cli/target/release/quickstt-tinyasr quickstt-rust/target/release/tools/tinyasr/quickstt-tinyasr
+          file quickstt-rust/target/release/tools/tinyasr/quickstt-tinyasr
       - name: Build parakeet_engine (Parakeet TDT runtime)
         working-directory: parakeet_engine
         run: |
@@ -193,6 +199,8 @@ jobs:
           cp -f target/release/tools/whisper_cpp/whisper-cli dist/AppDir/usr/bin/tools/whisper_cpp/ 2>/dev/null || true
           mkdir -p dist/AppDir/usr/bin/tools/lfm3_audio
           cp -f target/release/tools/lfm3_audio/llama-cli dist/AppDir/usr/bin/tools/lfm3_audio/ 2>/dev/null || true
+          mkdir -p dist/AppDir/usr/bin/tools/tinyasr
+          cp -f target/release/tools/tinyasr/quickstt-tinyasr dist/AppDir/usr/bin/tools/tinyasr/ 2>/dev/null || true
           mkdir -p dist/AppDir/usr/bin/tools/qvac_parakeet
           cp -f target/release/tools/qvac_parakeet/quickstt-qvac-parakeet dist/AppDir/usr/bin/tools/qvac_parakeet/ 2>/dev/null || true
           cp -f target/release/tools/qvac_parakeet/libggml*.so* dist/AppDir/usr/bin/tools/qvac_parakeet/ 2>/dev/null || true
@@ -353,6 +361,13 @@ jobs:
       - name: Cargo build (Rust GUI)
         working-directory: quickstt-rust
         run: cargo build -p quickstt-slint --release
+      - name: Build Telegram TinyASR CLI (Windows x64)
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path quickstt-rust/tools/tinyasr_cli/Cargo.toml
+          New-Item -ItemType Directory -Force -Path 'tools\tinyasr' | Out-Null
+          Copy-Item 'quickstt-rust\tools\tinyasr_cli\target\release\quickstt-tinyasr.exe' 'tools\tinyasr\quickstt-tinyasr.exe' -Force
+          Get-Item 'tools\tinyasr\quickstt-tinyasr.exe' | Format-List Name,Length
       - name: Stage Windows portable (Rust Slint app)
         shell: pwsh
         # The Windows Portable job previously only produced an empty artifact:
@@ -389,7 +404,7 @@ jobs:
             } else { "skip $path (not staged on this runner)" }
           }
           New-Item -ItemType Directory -Force -Path (Join-Path $src 'tools') | Out-Null
-          foreach ($d in @('tools\whisper_cpp', 'tools\lfm3_audio', 'tools\qvac_parakeet')) { Copy-Engine $d }
+          foreach ($d in @('tools\whisper_cpp', 'tools\lfm3_audio', 'tools\qvac_parakeet', 'tools\tinyasr')) { Copy-Engine $d }
           # Parakeet engine ships in git (repo-root tools/parakeet); exclude
           # DirectML.dll like the installer does (GPU-only extra).
           if (Test-Path 'tools\parakeet') {
@@ -426,7 +441,7 @@ jobs:
             Write-Host "staged $d"
           }
           # A README the user always sees after unzipping.
-          $readme = "QuickSTT portable`n=================`n`nDouble-click QuickSTT.exe to run it. Everything needed ships next to the exe;`nmodels download on demand (Speech Models tab).`n`nBundled engines: Whisper (whisper-cli), Parakeet (parakeet_engine), Nemotron`n(transcribe-cli), LFM3-Audio (llama-cli, via the llama.cpp project).`nGPU acceleration is not bundled — CPU-only build.`n`nThe tray icon right-click is the same menu the app has always had.`n"
+          $readme = "QuickSTT portable`n=================`n`nDouble-click QuickSTT.exe to run it. Everything needed ships next to the exe;`nmodels download on demand (Speech Models tab).`n`nBundled engines: Whisper (whisper-cli), Parakeet (parakeet_engine), Nemotron`n(transcribe-cli), LFM3-Audio (llama-cli), Telegram TinyASR (quickstt-tinyasr).`nGPU acceleration is not bundled — CPU-only build.`n`nThe tray icon right-click is the same menu the app has always had.`n"
           Set-Content -Path (Join-Path $src 'README.txt') -Value $readme -Encoding UTF8
           if (-not (Test-Path (Join-Path $src 'QuickSTT.exe'))) { throw 'portable stage is missing QuickSTT.exe' }
           if (-not (Test-Path (Join-Path $src 'tools\whisper_cpp\whisper-cli.exe'))) {

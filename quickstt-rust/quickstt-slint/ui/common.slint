@@ -75,6 +75,11 @@ export component FastScroller inherits Rectangle {
     flick := Flickable {
         width: 100%;
         height: 100%;
+        // Keep the viewport exactly the visible width. Without this, Slint's
+        // Flickable pass expands viewport-width to the child layout's min-width
+        // whenever a long unwrapped label exists; the centred content column
+        // then shifts right and clips on the right edge (Mint 110% settings).
+        viewport-width: root.width;
         // MUST be false. A Flickable with `interactive: true` intercepts
         // pointer events before any child (Slint 1.17 builtins docs, "Pointer
         // Event Interaction"), so a LineEdit/TextEdit inside it never gets

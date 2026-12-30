@@ -467,6 +467,19 @@ pub fn disfluency_unload() {
     }
 }
 
+/// Terminate the persistent cleanup worker entirely (including the warm
+/// Python interpreter). Idle offload calls this so no helper process lingers
+/// between turns; the next cleanup respawns it lazily.
+pub fn disfluency_shutdown() {
+    let mut guard = match SESSION.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if guard.take().is_some() {
+        info!("Cleanup worker terminated (idle offload)");
+    }
+}
+
 type SharedState = Arc<Mutex<crate::orchestration::AppState>>;
 static DL_STARTED: [AtomicBool; 4] = [
     AtomicBool::new(false),

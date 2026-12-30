@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{info, warn};
 
@@ -795,6 +796,24 @@ impl PocketTtsRuntime {
         let ort_path = find_onnxruntime_dylib()
             .context("ONNX Runtime shared library not found.")?;
 
+        // Validate the voice embedding BEFORE touching ONNX Runtime: creating
+        // the ORT env + four sessions touches ~125 MB of weights, and doing
+        // that first meant a missing speaker file nearly doubled the startup
+        // high-water mark just to fail on the next line.
+        let voice_file = resolve_voice_file(&model_dir, voice).with_context(|| {
+            format!("Pocket TTS voice '{voice}' is not downloaded yet")
+        })?;
+        let tensors = load_safetensors(&voice_file)?;
+
+        let bundle_txt = std::fs::read_to_string(model_dir.join("bundle.json"))?;
+        let bundle: serde_json::Value = serde_json::from_str(&bundle_txt)?;
+        let flow_manifest: Vec<ManifestEntry> =
+            serde_json::from_value(bundle["flow_lm_state_manifest"].clone())?;
+        let mimi_manifest: Vec<ManifestEntry> =
+            serde_json::from_value(bundle["mimi_state_manifest"].clone())?;
+        let tokenizer = UnigramTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
+        let eve_state = build_voice_state(&flow_manifest, &tensors);
+
         let ort = OrtBindings::load(&ort_path)?;
         let threads = num_cpus().clamp(2, 6) as i32;
 
@@ -803,20 +822,6 @@ impl PocketTtsRuntime {
         let flow_main = ort.create_session(&model_dir.join("flow_lm_main_int8.onnx"), threads)?;
         let flow_flow = ort.create_session(&model_dir.join("flow_lm_flow_int8.onnx"), threads)?;
         let mimi_dec = ort.create_session(&model_dir.join("mimi_decoder_int8.onnx"), threads)?;
-
-        let bundle_txt = std::fs::read_to_string(model_dir.join("bundle.json"))?;
-        let bundle: serde_json::Value = serde_json::from_str(&bundle_txt)?;
-        let flow_manifest: Vec<ManifestEntry> =
-            serde_json::from_value(bundle["flow_lm_state_manifest"].clone())?;
-        let mimi_manifest: Vec<ManifestEntry> =
-            serde_json::from_value(bundle["mimi_state_manifest"].clone())?;
-
-        let tokenizer = UnigramTokenizer::from_file(&model_dir.join("tokenizer.json"))?;
-        let voice_file = resolve_voice_file(&model_dir, voice).with_context(|| {
-            format!("Pocket TTS voice '{voice}' is not downloaded yet")
-        })?;
-        let tensors = load_safetensors(&voice_file)?;
-        let eve_state = build_voice_state(&flow_manifest, &tensors);
 
         info!(
             "Pocket TTS loaded cleanly (voice={voice}) in {} ms (threads={})",
@@ -1180,6 +1185,21 @@ pub struct TtsEngine {
     busy_dl: Arc<Mutex<bool>>,
     /// Speaker selected in the dashboard ("eve", "anna", ...).
     voice: Mutex<String>,
+    /// Number of synthesize+playback calls currently in flight. The idle
+    /// offload timer must not unload ORT sessions while a reply is speaking.
+    active: AtomicUsize,
+    /// Monotonic activity counter (bumped on speak start + finish) so the UI
+    /// poll can restart the idle-offload countdown after a TTS-only reply
+    /// even when no dictation turn happened.
+    activity: AtomicU64,
+}
+
+struct TtsBusyGuard<'a>(&'a TtsEngine);
+impl Drop for TtsBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, AtomicOrdering::AcqRel);
+        self.0.activity.fetch_add(1, AtomicOrdering::AcqRel);
+    }
 }
 
 impl TtsEngine {
@@ -1189,7 +1209,19 @@ impl TtsEngine {
             runtime: Mutex::new(None),
             busy_dl: Arc::new(Mutex::new(false)),
             voice: Mutex::new(DEFAULT_TTS_VOICE.to_string()),
+            active: AtomicUsize::new(0),
+            activity: AtomicU64::new(0),
         })
+    }
+
+    /// True while a synthesis/playback call is in flight.
+    pub fn is_busy(&self) -> bool {
+        self.active.load(AtomicOrdering::Acquire) > 0
+    }
+
+    /// Monotonic activity counter for the idle-offload timer.
+    pub fn activity_seq(&self) -> u64 {
+        self.activity.load(AtomicOrdering::Acquire)
     }
 
     /// True if the Pocket TTS *engine* (ONNX graph + ONNX Runtime) is ready.
@@ -1342,9 +1374,13 @@ impl TtsEngine {
     }
 
     /// Pre-load Pocket TTS ONNX sessions + the selected voice so the first
-    /// reply is instant (same on-demand load as the STT engines).
+    /// reply is instant (same on-demand load as the STT engines). Refuses
+    /// early — before any ORT/session allocation — when the voice is missing.
     pub fn ensure_loaded(&self) -> Result<()> {
         let voice = self.selected_voice();
+        if !voice_present(&voice) {
+            anyhow::bail!("Pocket TTS voice '{voice}' is not downloaded yet");
+        }
         let mut g = self
             .runtime
             .lock()
@@ -1359,6 +1395,9 @@ impl TtsEngine {
     /// Synthesize text into 24 kHz mono f32 PCM samples with the selected voice.
     pub fn synthesize_to_pcm(&self, text: &str) -> Result<Vec<f32>> {
         let voice = self.selected_voice();
+        if !voice_present(&voice) {
+            anyhow::bail!("Pocket TTS voice '{voice}' is not downloaded yet");
+        }
         let mut g = self
             .runtime
             .lock()
@@ -1390,7 +1429,10 @@ impl TtsEngine {
         if text.trim().is_empty() {
             return Ok(());
         }
-        if Self::assets_present() {
+        self.active.fetch_add(1, AtomicOrdering::AcqRel);
+        self.activity.fetch_add(1, AtomicOrdering::AcqRel);
+        let _busy = TtsBusyGuard(self);
+        if Self::assets_present() && self.voice_ready() {
             match self.synthesize_to_pcm(text) {
                 Ok(pcm) => {
                     if let Err(e) = play_pcm_to_default_speaker(&pcm, SAMPLE_RATE) {
@@ -1403,8 +1445,13 @@ impl TtsEngine {
                     warn!("Pocket TTS synthesis error ({}), falling back to OS TTS", e);
                 }
             }
-        } else {
+        } else if !Self::assets_present() {
             info!("Pocket TTS weights not yet downloaded; using OS TTS fallback");
+        } else {
+            info!(
+                "Pocket TTS voice '{}' is not downloaded yet; using OS TTS fallback",
+                self.selected_voice()
+            );
         }
         speak_platform(text)
     }
@@ -1774,13 +1821,18 @@ mod tests {
         let ids = tok.encode("Brightness set to 50 percent.");
         assert_eq!(ids, vec![544, 2776, 472, 726, 266, 260, 437, 316, 324, 1719, 263]);
 
-        let sf = load_safetensors(&dir.join("eve.safetensors")).unwrap();
+        // The engine weights can be downloaded while the separate voice
+        // embedding is not; skip the voice assertion in that state.
+        let Some(voice_file) = resolve_voice_file(&dir, "eve") else {
+            return;
+        };
+        let sf = load_safetensors(&voice_file).unwrap();
         assert!(sf.contains_key("transformer.layers.0.self_attn/cache"));
     }
 
     #[test]
     fn synthesize_eve_live_if_present() {
-        if !TtsEngine::assets_present() {
+        if !TtsEngine::assets_present() || !TtsEngine::global().voice_ready() {
             return;
         }
         let pcm = TtsEngine::global()

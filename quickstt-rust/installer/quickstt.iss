@@ -17,13 +17,13 @@
 
 #define MyAppName "QuickSTT"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0-alpha.93"
+  #define MyAppVersion "2.0.0-alpha.96"
 #endif
 ; The Windows file-version resource needs four numeric fields; the app's own
 ; version carries a pre-release label ("2.0.0-alpha.29"). Build-Installer.ps1
 ; derives the numeric form and passes it in (/DMyAppVersionNumeric=2.0.0.33).
 #ifndef MyAppVersionNumeric
-  #define MyAppVersionNumeric "2.0.0.93"
+  #define MyAppVersionNumeric "2.0.0.96"
 #endif
 #define MyAppNameVersion MyAppName + " " + MyAppVersion
 #define MyAppPublisher "QuickSTT"
@@ -118,6 +118,7 @@ Source: "..\..\tools\nemotron\*"; Excludes: "ggml-vulkan.dll,onnxruntime.dll,*.a
 Source: "..\tools\nemotron\transcribe-cli.exe"; DestDir: "{app}\tools\nemotron"; Flags: ignoreversion skipifsourcedoesntexist; Components: engines
 Source: "..\..\tools\parakeet\*"; Excludes: "DirectML.dll,parakeet_engine.exe"; DestDir: "{app}\tools\parakeet"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
 Source: "..\..\tools\whistle\*"; DestDir: "{app}\tools\whistle"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
+Source: "..\..\tools\tinyasr\*"; DestDir: "{app}\tools\tinyasr"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
 Source: "..\..\tools\canary\*"; DestDir: "{app}\tools\canary"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: engines
 ; LFM3-Audio: llama.cpp b11960 (v0.8.0) CPU binary + its ggml dispatch DLLs.
 ; Both llama-cli.exe and llama-mtmd*.dll / ggml-cpu-*.dll kernels ship together —

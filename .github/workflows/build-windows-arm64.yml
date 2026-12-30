@@ -248,6 +248,13 @@ jobs:
         # alternative-backend is compiled out on this target by the
         # quickstt-core gate; see the wakeword/ort note at the top.
         run: cargo build -p quickstt-slint --release
+      - name: Build Telegram TinyASR CLI (Windows ARM64)
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path quickstt-rust/tools/tinyasr_cli/Cargo.toml --target aarch64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path 'tools\tinyasr' | Out-Null
+          Copy-Item 'quickstt-rust\tools\tinyasr_cli\target\aarch64-pc-windows-msvc\release\quickstt-tinyasr.exe' 'tools\tinyasr\quickstt-tinyasr.exe' -Force
+          Get-Item 'tools\tinyasr\quickstt-tinyasr.exe' | Format-List Name,Length
       - name: Stage Windows ARM64 portable
         shell: pwsh
         # Mirror of the win64 staging in release-desktop.yml, ARM-safe:
@@ -286,7 +293,7 @@ jobs:
             } else { "skip $path (not staged on this runner)" }
           }
           New-Item -ItemType Directory -Force -Path (Join-Path $src 'tools') | Out-Null
-          foreach ($d in @('tools\whisper_cpp', 'tools\lfm3_audio')) { Copy-Engine $d }
+          foreach ($d in @('tools\whisper_cpp', 'tools\lfm3_audio', 'tools\tinyasr')) { Copy-Engine $d }
           if (Test-Path 'tools\parakeet') {
             $dst = Join-Path $src 'tools\parakeet'
             New-Item -ItemType Directory -Force -Path $dst | Out-Null

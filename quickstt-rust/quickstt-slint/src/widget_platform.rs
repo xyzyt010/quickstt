@@ -378,10 +378,115 @@ pub fn show_app_window(window: &slint::Window) {
     // Force a full re-present AFTER show: the re-created HWND's surface is
     // untouched until something dirties the scene, so request a redraw.
     window.request_redraw();
+    // X11: the initial `set_size(LogicalSize)` can run before winit learns
+    // the Xft.dpi scale factor, so the window comes up at the DIP numbers as
+    // *physical* pixels (e.g. 940x700 instead of 1038x772 at 110.4%);
+    // Slint's layout then only gets 940/1.104 = 851 logical px and every card
+    // clips on the right. Re-apply the intended logical size once the window
+    // is mapped and the real scale is known.
+    #[cfg(not(target_os = "windows"))]
+    reconcile_app_window_scale(window);
     // Resurrect topmost: winit resets z-order a hair after show (same race the
     // pill survives with restack_topmost). Re-assert for ~2s so the window
     // stays above whatever had focus when it was asked to appear.
     restack_topmost_borrowed(window);
+}
+
+/// Intended logical size of the primary app window (dashboard). Kept here so
+/// the Linux/X11 scale reconciliation below can tell a healthy window (physical
+/// = logical × scale) from the pre-map race that creates it at logical-as-
+/// physical pixels (window then lays out at 940/1.104 = 851 logical px and
+/// clips on the right). `Window::size()` is PHYSICAL px on Slint's backend, so
+/// it cannot be used as the desired logical size.
+static APP_TARGET_LOGICAL: std::sync::Mutex<Option<(f32, f32)>> =
+    std::sync::Mutex::new(None);
+static APP_SIZE_VERIFIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record the dashboard's intended logical size at startup. Re-arms the
+/// one-shot scale check (called once before the first show).
+pub fn set_app_window_target_size(w: f32, h: f32) {
+    if let Ok(mut t) = APP_TARGET_LOGICAL.lock() {
+        *t = Some((w.max(1.0), h.max(1.0)));
+    }
+    APP_SIZE_VERIFIED.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Linux/X11 first-show scale reconciliation. Idempotent and one-shot: if the
+/// X11 client came up smaller than desired logical × current scale (the pre-
+/// map scale race), re-apply the intended logical size; once the physical
+/// client matches, stop touching it so later user resizes are never fought.
+/// Called from show_app_window and from the dashboard poll until verified.
+pub fn reconcile_app_window_scale(window: &slint::Window) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        if APP_SIZE_VERIFIED.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let Some((dw, dh)) = APP_TARGET_LOGICAL.lock().ok().and_then(|t| *t) else {
+            return;
+        };
+        let Some(xid) = xid_of(window) else { return };
+        let Some((pw, ph)) = x11q::window_client_size(xid) else { return };
+        let scale = window.scale_factor().max(0.5);
+        let want_w = (dw * scale).round() as i32;
+        let want_h = (dh * scale).round() as i32;
+        if pw + 2 < want_w || ph + 2 < want_h {
+            crate::log_line(&format!(
+                "app window scale reconcile: physical={}x{} want={}x{} (logical {}x{} @ {:.3}) -> reapply logical",
+                pw, ph, want_w, want_h, dw, dh, scale
+            ));
+            window.set_size(slint::LogicalSize::new(dw, dh));
+            window.request_redraw();
+            return;
+        }
+        APP_SIZE_VERIFIED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window;
+    }
+}
+
+/// Prepare an interactive app window (AgentChat) before its first map on
+/// Linux/X11: frameless but with WM_HINTS input=True and a NORMAL window type
+/// so the WM routes keyboard focus to it. No-op on Windows (configure_app_window
+/// handles that side).
+pub fn configure_interactive_window(window: &slint::Window) {
+    #[cfg(not(target_os = "windows"))]
+    if let Some(xid) = xid_of(window) {
+        x11q::strip_chrome_interactive(xid);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window;
+    }
+}
+
+/// Show an interactive, focusable window (AgentChat): plain slint.show() plus
+/// Linux styling that keeps keyboard input enabled. Unlike `show_widget`,
+/// this does NOT set WM_HINTS input=False / override-redirect, and activates
+/// the window so typing works immediately.
+pub fn show_interactive_window(window: &slint::Window) {
+    // Apply interactive hints BEFORE the map where the XID already exists:
+    // window managers read WM_HINTS / _NET_WM_WINDOW_TYPE at manage time.
+    configure_interactive_window(window);
+    if let Err(e) = window.show() {
+        crate::log_line(&format!("show_interactive_window FAILED: {e:?}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        configure_app_window(window);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        configure_interactive_window(window);
+        ensure_mapped(window);
+        if let Some(xid) = xid_of(window) {
+            x11q::activate_window(xid);
+        }
+    }
+    window.request_redraw();
 }
 
 /// Show a widget window, then strip OS chrome. Styling MUST run after
@@ -428,6 +533,11 @@ pub fn show_widget(window: &slint::Window) {
     #[cfg(not(target_os = "windows"))]
     {
         strip_chrome(window);
+        // Join the true-widget layer (override-redirect) immediately so a
+        // managed window created just after this one (fullscreen video,
+        // browser popup, etc.) can never be stacked above the pill until
+        // the next poll heartbeat.
+        ensure_widget_top(window);
         // Slint/winit occasionally reports the window as visible while the
         // X11 window is still IsUnMapped (observed on Xfwm4 at 115% scale:
         // the pill had a valid 15x52 geometry but never appeared, so both
@@ -870,8 +980,8 @@ pub fn client_size(window: &slint::Window) -> Option<(i32, i32)> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = window;
-        None
+        let xid = xid_of(window)?;
+        x11q::window_client_size(xid)
     }
 }
 
@@ -2222,6 +2332,128 @@ mod x11q {
                 applied.join(",")
             ));
         }
+            Some(())
+        });
+    }
+
+    /// Physical client geometry of an X11 window (ConfigureWindow/GetGeometry).
+    pub fn window_client_size(xid: u32) -> Option<(i32, i32)> {
+        with_conn(|conn, _root| {
+            let g = conn.get_geometry(xid).ok()?.reply().ok()?;
+            Some((g.width as i32, g.height as i32))
+        })
+    }
+
+    /// Frameless but INPUT-CAPABLE window chrome for AgentChat: unlike the
+    /// no-input pill/menu path, WM_HINTS input=True and a NORMAL window type
+    /// so the WM gives it real keyboard focus. Kept above normal windows.
+    pub fn strip_chrome_interactive(xid: u32) {
+        with_conn(|conn, _root| {
+            use x11rb::protocol::xproto::{AtomEnum, PropMode};
+            let intern = |name: &[u8]| -> Option<u32> {
+                conn.intern_atom(false, name)
+                    .ok()?
+                    .reply()
+                    .ok()
+                    .map(|r| r.atom)
+            };
+            let motif = intern(b"_MOTIF_WM_HINTS");
+            let wt = intern(b"_NET_WM_WINDOW_TYPE");
+            let wt_normal = intern(b"_NET_WM_WINDOW_TYPE_NORMAL");
+            let ws = intern(b"_NET_WM_STATE");
+            let wm_hints = intern(b"WM_HINTS");
+            if let Some(m) = motif {
+                let hints: [u32; 5] = [2, 0, 0, 0, 0];
+                let _ = conn
+                    .change_property32(PropMode::REPLACE, xid, m, m, &hints)
+                    .ok()
+                    .and_then(|c| c.check().ok());
+            }
+            // InputHint + input=True (bit 0 flag, input=1).
+            if let Some(h) = wm_hints {
+                let hints: [u32; 9] = [1, 1, 0, 0, 0, 0, 0, 0, 0];
+                let _ = conn
+                    .change_property32(PropMode::REPLACE, xid, h, h, &hints)
+                    .ok()
+                    .and_then(|c| c.check().ok());
+            }
+            if let (Some(t), Some(n)) = (wt, wt_normal) {
+                let _ = conn
+                    .change_property32(PropMode::REPLACE, xid, t, AtomEnum::ATOM, &[n])
+                    .ok()
+                    .and_then(|c| c.check().ok());
+            }
+            if let Some(st) = ws {
+                let mut states = Vec::new();
+                for name in [
+                    b"_NET_WM_STATE_ABOVE".as_slice(),
+                    b"_NET_WM_STATE_SKIP_PAGER",
+                ] {
+                    if let Some(a) = intern(name) {
+                        states.push(a);
+                    }
+                }
+                if !states.is_empty() {
+                    let _ = conn
+                        .change_property32(PropMode::REPLACE, xid, st, AtomEnum::ATOM, &states)
+                        .ok()
+                        .and_then(|c| c.check().ok());
+                }
+            }
+            let _ = conn.flush();
+            Some(())
+        });
+    }
+
+    /// Ask the EWMH window manager to activate + focus a window, and set the
+    /// X input focus directly as a fallback (some Xfwm4 setups ignore the
+    /// ClientMessage if it arrives before the map settles).
+    pub fn activate_window(xid: u32) {
+        with_conn(|conn, root| {
+            use x11rb::protocol::xproto::{
+                ClientMessageEvent, EventMask, InputFocus, Time,
+            };
+            let intern = |name: &[u8]| -> Option<u32> {
+                conn.intern_atom(false, name)
+                    .ok()?
+                    .reply()
+                    .ok()
+                    .map(|r| r.atom)
+            };
+            if let Some(active) = intern(b"_NET_ACTIVE_WINDOW") {
+                let ev = ClientMessageEvent::new(32, xid, active, [2u32, 0, 0, 0, 0]);
+                let _ = conn
+                    .send_event(
+                        false,
+                        root,
+                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                        ev,
+                    )
+                    .ok()
+                    .and_then(|c| c.check().ok());
+            }
+            let _ = conn
+                .set_input_focus(InputFocus::PARENT, xid, Time::CURRENT_TIME)
+                .ok()
+                .and_then(|c| c.check().ok());
+            // Give the WM a bounded moment to map/configure before focusing.
+            for _ in 0..8 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                let viewable = conn
+                    .get_window_attributes(xid)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|a| a.map_state == MapState::VIEWABLE)
+                    .unwrap_or(false);
+                if viewable {
+                    let _ = conn
+                        .set_input_focus(InputFocus::PARENT, xid, Time::CURRENT_TIME)
+                        .ok()
+                        .and_then(|c| c.check().ok());
+                    break;
+                }
+            }
+            let _ = conn.flush();
             Some(())
         });
     }

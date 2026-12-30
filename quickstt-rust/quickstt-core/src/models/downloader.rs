@@ -173,6 +173,7 @@ fn install_model(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<
         EngineFamily::TranscribePsy2 => install_transcribepsy2(desc, state),
         EngineFamily::Lfm3Audio => install_lfm3_audio(desc, state),
         EngineFamily::Whistle => install_whistle(desc, state),
+        EngineFamily::TinyAsr => install_tinyasr(desc, state),
         EngineFamily::Canary => install_canary(desc, state),
         EngineFamily::Photon => install_photon(desc, state),
         // Canary-Qwen weights (~5GB) arrive via NeMo itself on first GPU
@@ -1782,6 +1783,58 @@ fn extract_tar_bz2(archive: &std::path::Path, out_dir: &std::path::Path) -> anyh
     let bz = bzip2::read::BzDecoder::new(std::io::BufReader::new(f));
     let mut tar = tar::Archive::new(bz);
     tar.unpack(out_dir)?;
+    Ok(())
+}
+
+// ── Telegram TinyASR (INT4 Zipformer2 packs) ──
+// Apache-2.0, ~30–38 MB gzipped per language pack, hosted on HuggingFace at
+// TelegramMessenger/TinyASR. Shared Silero VAD, tinylid (78-language ID)
+// and tinypar (paragraph formatting) are staged once under
+// models/runtimes/tinyasr; the `quickstt-tinyasr` CLI ships inside the app's
+// tools/tinyasr directory (built alongside the desktop binary on every OS).
+const TINYASR_REPO: &str = "TelegramMessenger/TinyASR";
+const TINYASR_REV: &str = "main";
+
+fn install_tinyasr(desc: &ModelDescriptor, state: &SharedState) -> anyhow::Result<()> {
+    let Some(pack) = catalog::tinyasr_pack(desc) else {
+        anyhow::bail!("Invalid TinyASR language pack: {}", desc.model_dir);
+    };
+    let model_dir = catalog::models_root().join(&desc.model_dir);
+    let rt_dir = catalog::tinyasr_runtime_dir();
+    std::fs::create_dir_all(&model_dir)?;
+    std::fs::create_dir_all(&rt_dir)?;
+
+    let files = [
+        (format!("{pack}.tzf.gz"), model_dir.join(format!("{pack}.tzf.gz")), 20_000_000u64),
+        ("silero_vad.onnx.gz".to_string(), rt_dir.join("silero_vad.onnx.gz"), 1_000_000),
+        ("tinylid.bin.gz".to_string(), rt_dir.join("tinylid.bin.gz"), 2_000_000),
+        ("tinypar.tpar.gz".to_string(), rt_dir.join("tinypar.tpar.gz"), 100_000),
+    ];
+    let total = files.len();
+    set_status(state, format!("Downloading Telegram TinyASR ({pack}, ~{} MB)…", desc.size_mb));
+
+    for (idx, (remote, dest, min_size)) in files.iter().enumerate() {
+        if dest.metadata().map(|m| m.len() >= *min_size).unwrap_or(false) {
+            continue;
+        }
+        let url = format!(
+            "https://huggingface.co/{TINYASR_REPO}/resolve/{TINYASR_REV}/models/{remote}"
+        );
+        download_file(
+            &url,
+            dest,
+            state,
+            &FileDl {
+                label: remote,
+                index: idx,
+                count: total,
+            },
+        )?;
+        if dest.metadata().map(|m| m.len() < *min_size).unwrap_or(true) {
+            let _ = std::fs::remove_file(dest);
+            anyhow::bail!("{remote} download was truncated; please retry");
+        }
+    }
     Ok(())
 }
 

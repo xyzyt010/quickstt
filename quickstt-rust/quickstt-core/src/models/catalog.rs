@@ -44,6 +44,7 @@ impl ModelDescriptor {
             }
             TranscribePsy2 => vec![threads_param(), psy_quant_param(), backend_param()],
             Whistle => vec![threads_param(), mode_param()],
+            TinyAsr => vec![threads_param(), tinyasr_beam_param(), tinyasr_para_param()],
             Canary => vec![threads_param(), ctx_param(), translate_param()],
             Photon => vec![],
             // Canary-Qwen = NeMo SALM python worker (CUDA-only). No exposed
@@ -278,6 +279,29 @@ fn backend_param() -> ParamSpec {
     }
 }
 
+/// Telegram TinyASR full-context decoding beam width (1 = greedy/fastest,
+/// 4 = upstream default, 8 = accuracy-focused).
+fn tinyasr_beam_param() -> ParamSpec {
+    ParamSpec {
+        key: "beam".into(),
+        label: "Beam width".into(),
+        kind: ParamKind::Choice(vec!["1".into(), "2".into(), "4".into(), "8".into()]),
+        default: "4".into(),
+        hint: "Full-context decoding beam — 1 is fastest, 4 is the balanced Telegram default, 8 is slowest/most accurate.".into(),
+    }
+}
+
+/// Optional tinypar paragraph/line-break model bundled with Telegram TinyASR.
+fn tinyasr_para_param() -> ParamSpec {
+    ParamSpec {
+        key: "para".into(),
+        label: "Paragraph formatting".into(),
+        kind: ParamKind::Toggle,
+        default: "true".into(),
+        hint: "Use tinypar to restore natural sentence breaks and paragraphs in long dictations.".into(),
+    }
+}
+
 fn beam_size_param() -> ParamSpec {
     ParamSpec {
         key: "beam_size".into(),
@@ -398,6 +422,12 @@ pub enum EngineFamily {
     /// the Cactus engine CLI. Offline, CPU-only, 7 languages with language
     /// detection. One-shot process per utterance (no idle RAM to release).
     Whistle,
+    /// Telegram's TinyASR (dkaraush/tinyasr, Apache-2.0): compact quantized
+    /// INT4 Zipformer2 transducer with built-in Silero VAD, tinylid language
+    /// ID, tinypar paragraphing, punctuation and word timestamps. One
+    /// language pack (~30–38 MB) per card, ~120 MB RAM, CPU-only, one-shot
+    /// `quickstt-tinyasr` process per utterance.
+    TinyAsr,
     /// Handy transcribe.cpp GGUF worker (same JSON protocol as Nemotron):
     /// Canary 180M Flash. CPU Q5_K_M per spec; GPU F16/Q8 via same worker.
     Canary,
@@ -471,6 +501,7 @@ impl EngineFamily {
             EngineFamily::WhisperGguf => "whisper-gguf",
             EngineFamily::TranscribePsy2 => "transcribepsy2",
             EngineFamily::Whistle => "cactus-whistle",
+            EngineFamily::TinyAsr => "telegram-tinyasr",
             EngineFamily::Canary => "canary",
             EngineFamily::Photon => "photon",
             EngineFamily::CanaryQwen => "canary-qwen",
@@ -485,6 +516,23 @@ impl EngineFamily {
 impl std::fmt::Display for EngineFamily {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.display_name())
+    }
+}
+
+/// Telegram TinyASR language-pack card. The pack id is the `.tzf.gz` filename
+/// stem on HuggingFace (`TelegramMessenger/TinyASR`); one pack is loaded per
+/// turn, with tinylid choosing the spoken language among that pack's languages.
+fn tinyasr_card(label: &str, pack: &str, size_mb: u32, accuracy: u8, speed: u8, blurb: &str) -> ModelDescriptor {
+    ModelDescriptor {
+        name: format!("Telegram TinyASR — {label} (INT4)"),
+        engine_family: EngineFamily::TinyAsr,
+        model_dir: format!("tinyasr/{pack}"),
+        size_mb,
+        widget_selectable: true,
+        accuracy,
+        speed,
+        blurb: format!("Telegram's on-device Zipformer2 ASR • {blurb}"),
+        gpu_only: false,
     }
 }
 
@@ -684,6 +732,21 @@ pub fn all_descriptors() -> Vec<ModelDescriptor> {
             blurb: "16.9 MB multilingual ASR — 7 languages, auto detect, CPU".into(),
             gpu_only: false,
         },
+        // Telegram TinyASR (Apache-2.0) language packs. Each is ~30–38 MB
+        // quantized INT4, CPU-only, ~120 MB RAM, with built-in Silero VAD,
+        // tinylid spoken-language ID, punctuation and tinypar paragraphing.
+        // The runtime binary ships with the app; only the pack + shared
+        // VAD/LID/paragraph files download on demand.
+        tinyasr_card("EN / RU / UK", "en-ru-uk", 32, 92, 97, "English, Russian, Ukrainian • ~32 MB, ~120 MB RAM, CPU"),
+        tinyasr_card("EN / ES / IT / PT", "en-es-it-pt", 31, 93, 97, "English, Spanish, Italian, Portuguese • ~31 MB, CPU"),
+        tinyasr_card("FR / DE", "fr-de", 31, 92, 97, "French, German (+ English) • ~31 MB, CPU"),
+        tinyasr_card("HI / MR / UR", "hi-mr-ur", 30, 90, 97, "Hindi, Marathi, Urdu (+ English) • ~30 MB, CPU"),
+        tinyasr_card("AR", "ar", 30, 94, 97, "Arabic • ~30 MB, CPU"),
+        tinyasr_card("ZH", "zh", 36, 92, 96, "Chinese Simplified + Traditional • ~36 MB, CPU"),
+        tinyasr_card("JA", "ja", 37, 93, 96, "Japanese • ~37 MB, CPU"),
+        tinyasr_card("TA / TE / KN / ML", "ta-te-kn-ml", 37, 89, 96, "Tamil, Telugu, Kannada, Malayalam • ~37 MB, CPU"),
+        tinyasr_card("BN", "bn", 34, 90, 97, "Bengali • ~34 MB, CPU"),
+        tinyasr_card("TR / AZ", "tr-az", 30, 93, 97, "Turkish, Azerbaijani • ~30 MB, CPU"),
         ModelDescriptor {
             name: "Nemotron 3.5 ASR Streaming 0.6B Q4_K_M (GGUF)".into(),
             engine_family: EngineFamily::Nemotron,
@@ -938,6 +1001,40 @@ pub fn models_root() -> PathBuf {    // Windows: %APPDATA%\QuickSTT\models ; Lin
         .join("models")
 }
 
+/// Shared runtime assets (Silero VAD, tinylid, tinypar) for Telegram TinyASR.
+pub fn tinyasr_runtime_dir() -> PathBuf {
+    models_root().join("runtimes/tinyasr")
+}
+
+/// Language-pack stem from a TinyASR `model_dir` (`tinyasr/en-ru-uk` → `en-ru-uk`).
+pub fn tinyasr_pack(desc: &ModelDescriptor) -> Option<&str> {
+    if !matches!(desc.engine_family, EngineFamily::TinyAsr) {
+        return None;
+    }
+    desc.model_dir.strip_prefix("tinyasr/").filter(|s| !s.is_empty() && !s.contains('/'))
+}
+
+/// Languages exposed in the dashboard for a TinyASR card: Auto (tinylid over
+/// this pack's languages) plus the pack's own language names.
+pub fn tinyasr_languages(pack: &str) -> Vec<String> {
+    let extra: &[&str] = match pack {
+        "en-ru-uk" => &["English", "Russian", "Ukrainian"],
+        "en-es-it-pt" => &["English", "Spanish", "Italian", "Portuguese"],
+        "fr-de" => &["French", "German", "English"],
+        "hi-mr-ur" => &["Hindi", "Marathi", "Urdu", "English"],
+        "ar" => &["Arabic"],
+        "zh" => &["Chinese"],
+        "ja" => &["Japanese"],
+        "ta-te-kn-ml" => &["Tamil", "Telugu", "Kannada", "Malayalam"],
+        "bn" => &["Bengali"],
+        "tr-az" => &["Turkish", "Azerbaijani"],
+        _ => &["English"],
+    };
+    let mut out = vec!["Auto".to_string()];
+    out.extend(extra.iter().map(|s| s.to_string()));
+    out
+}
+
 pub fn is_model_installed(desc: &ModelDescriptor) -> bool {
     let root = models_root();
     let model_path = root.join(&desc.model_dir);
@@ -1143,6 +1240,16 @@ pub fn is_model_installed(desc: &ModelDescriptor) -> bool {
                 .metadata()
                 .map(|m| m.len() >= 16_000_000)
                 .unwrap_or(false)
+        }
+        EngineFamily::TinyAsr => {
+            let Some(pack) = tinyasr_pack(desc) else { return false };
+            let pack_file = format!("{pack}.tzf.gz");
+            let pack_ok = model_path.join(&pack_file).metadata().map(|m| m.len() >= 20_000_000).unwrap_or(false)
+                || model_path.join(format!("{pack}.tzf")).metadata().map(|m| m.len() >= 20_000_000).unwrap_or(false);
+            let rt = tinyasr_runtime_dir();
+            let vad_ok = rt.join("silero_vad.onnx.gz").exists() || rt.join("silero_vad.onnx").exists();
+            let lid_ok = rt.join("tinylid.bin.gz").exists() || rt.join("tinylid.bin").exists();
+            pack_ok && vad_ok && lid_ok
         }
         EngineFamily::Vosk => {
             // Acoustic model + native runtime (Windows needs the MinGW trio
@@ -1384,6 +1491,9 @@ pub fn supported_languages(desc: &ModelDescriptor) -> Vec<String> {
             .map(|s| s.to_string())
             .collect();
     }
+    if let Some(pack) = tinyasr_pack(desc) {
+        return tinyasr_languages(pack);
+    }
     // Canary 180M Flash: EN/DE/FR/ES (+ translation). First entry is default;
     // the GGUF worker has no in-model detector, so no "Auto" here.
     if matches!(desc.engine_family, EngineFamily::Canary) {
@@ -1458,6 +1568,7 @@ pub fn models_for_hardware(
                     || d.name.contains("Whisper Small (GGUF)")
                     || d.name.contains("TranscribePsy2")
                     || d.name.contains("Whistle")
+                    || d.name.contains("Telegram TinyASR")
                     || d.name.contains("LFM3-Audio")
                     // Cloud models run identically on GPU and CPU machines.
                     || d.engine_family.is_api()
@@ -2093,6 +2204,24 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn telegram_tinyasr_packs_registered_with_params_and_languages() {
+        let packs: Vec<_> = all_descriptors()
+            .into_iter()
+            .filter(|d| matches!(d.engine_family, EngineFamily::TinyAsr))
+            .collect();
+        assert!(packs.len() >= 8, "Telegram TinyASR language packs registered");
+        assert_eq!(packs[0].engine_family.display_name(), "telegram-tinyasr");
+        assert!(!packs[0].gpu_only, "TinyASR runs on CPU");
+        assert_eq!(tinyasr_pack(&packs[0]), Some("en-ru-uk"));
+        assert_eq!(tinyasr_languages("en-ru-uk")[0], "Auto");
+        assert_eq!(supported_languages(&packs[0]), tinyasr_languages("en-ru-uk"));
+        let keys: Vec<_> = packs[0].params().iter().map(|p| p.key.clone()).collect();
+        assert!(keys.contains(&"threads".to_string()));
+        assert!(keys.contains(&"beam".to_string()));
+        assert!(keys.contains(&"para".to_string()));
+    }
+
     fn whistle_registered_multilingual_and_cpu_visible() {
         let w = all_descriptors()
             .into_iter()

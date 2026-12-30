@@ -46,7 +46,7 @@ src_install() {
 	# Bundled STT engine binaries, where present in the tarball.
 	local tool
 	for tool in tools/whisper_cpp/whisper-cli tools/nemotron/transcribe-cli \
-		tools/parakeet/parakeet_engine tools/lfm3_audio/llama-cli; do
+		tools/parakeet/parakeet_engine tools/lfm3_audio/llama-cli tools/tinyasr/quickstt-tinyasr; do
 		[ -f "${ED}/opt/quickstt/${tool}" ] && fperms 0755 "/opt/quickstt/${tool}"
 	done
 

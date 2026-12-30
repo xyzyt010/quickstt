@@ -60,14 +60,17 @@ component UpperPill inherits Rectangle {
     in property <int> loading_tick: 0;
     in property <int> upper_w: 160;
     in property <float> pill_opacity: 1.0;
+    in property <length> pill-height: 34px;
 
     width: upper_w * 1px;
-    height: 34px;
-    border-radius: 17px;
-    background: #000000;
+    height: pill-height;
+    border-radius: pill-height / 2;
+    // Recording gets a subtle elevated dark stage for the two wave lanes;
+    // every other phase stays pitch black, matching the mini capsule.
+    background: phase == 1 ? #0A0B10 : #000000;
     opacity: pill_opacity;
-    border-width: 0px;
-    border-color: transparent;
+    border-width: phase == 1 ? 1px : 0px;
+    border-color: phase == 1 ? #282A34 : transparent;
 
     // 0 idle — compact two-run hint, centered horizontally and vertically:
     // "Dictate" + "Ctrl + Space", both 15px, heavier weights for presence.
@@ -112,13 +115,13 @@ component UpperPill inherits Rectangle {
             // carries the final RGBA (alpha included) — paint it as-is.
             // Size still grows with signal (0.6→0.93× pitch; OpenCode is
             // 0.5→0.84×, nudged up ~15% for a chunkier, easier read).
-            width: (1.8 + 1.0 * min(1.0, v)) * 1px;
-            height: (1.8 + 1.0 * min(1.0, v)) * 1px;
-            border-radius: (0.9 + 0.5 * min(1.0, v)) * 1px;
+            width: (1.9 + 1.1 * min(1.0, v)) * 1px;
+            height: (1.9 + 1.1 * min(1.0, v)) * 1px;
+            border-radius: (0.95 + 0.55 * min(1.0, v)) * 1px;
             // 3.0px pitch (mirrors Rust), centred (the stop square lives on
             // the separate mini island, not in this pill).
-            x: (parent.width - dot_cols * 3.0px) / 2 + mod(idx, dot_cols) * 3.0px - (0.9 + 0.5 * min(1.0, v)) * 1px;
-            y: (parent.height - dot_rows * 3.0px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 3.0px - (0.9 + 0.5 * min(1.0, v)) * 1px;
+            x: (parent.width - dot_cols * 3.0px) / 2 + mod(idx, dot_cols) * 3.0px - (0.95 + 0.55 * min(1.0, v)) * 1px;
+            y: (parent.height - dot_rows * 3.0px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 3.0px - (0.95 + 0.55 * min(1.0, v)) * 1px;
             background: dot_colors[idx];
         }
     }
@@ -374,21 +377,22 @@ export component PillWidget inherits Window {
         border-color: #6E7684;
     }
 
-    // ── expanded bottom pair (240x82): status pill moved closer to the bottom
-    // mic capsule (gap = 3px, y: 13px, height: 34px, mic top at 50px).
+    // ── expanded bottom pair (240x104): 54px dual-wave status pill above,
+    // 10px air, 32px mic capsule below at the dock edge.
     if expanded && !vertical: Rectangle {
         x: (win_w - 240px) / 2 + slide_px * 1px;
         // Two-piece expanded pair in every phase: status pill here (top
         // slot), mini island below at the dock edge — mic icon when idle,
         // square stop while recording/transcribing (alpha.89).
-        y: (13 + rise_px) * 1px;
+        y: (8 + rise_px) * 1px;
         width: 240px;
-        height: 34px;
+        height: 54px;
         opacity: upper_op;
 
         UpperPill {
             x: (240 - upper_w) * 1px / 2;
             y: 0px;
+            pill-height: 54px;
             phase: phase;
             live_text: live_text;
             alert_text: alert_text;

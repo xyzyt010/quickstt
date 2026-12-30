@@ -253,7 +253,7 @@ fn probe_version(bin: &Path) -> bool {
 /// Slight instruction added to every harness prompt: the answer will be
 /// SPOKEN, so models must keep it very short and plain. Applied at this
 /// single dispatch point for all kinds.
-const BRIEF_PREFIX: &str = "Answer briefly for text-to-speech: at most two short plain sentences (under 40 words), no markdown, no code, no lists.\n\n";
+const BRIEF_PREFIX: &str = "You are the user's voice-controlled agent. You may use your own tools to open applications, files, websites and URLs, and navigate as needed. Answer briefly for text-to-speech: at most two short plain sentences (under 40 words), no markdown, no code, no lists.\n\n";
 
 pub fn run(cfg: &HarnessConfig, prompt: &str) -> Result<String> {
     run_inner(cfg, prompt, &|| false)
@@ -583,6 +583,10 @@ fn parse_opencode_json(stdout: &str) -> Result<String> {
 fn run_pi(cfg: &HarnessConfig, prompt: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
     let bin = resolve_binary(cfg).context("pi not found")?;
     let mut cmd = Command::new(&bin);
+    // `--print` (-p) is Pi's non-interactive "process the prompt and exit"
+    // switch. Without it `pi --mode json <prompt>` starts the interactive
+    // TUI and hangs until the harness timeout.
+    cmd.arg("--print");
     cmd.arg("--mode").arg("json");
     if !cfg.model.trim().is_empty() {
         cmd.arg("--model").arg(cfg.model.trim());

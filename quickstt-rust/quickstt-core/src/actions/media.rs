@@ -769,6 +769,35 @@ fn focus_browser_window(kind: BrowserKind, _exe_path: &Path) {
     }
 }
 
+/// Open a URL, a bare domain, or a web search in the selected browser/profile.
+/// Covers spoken "open <site>" / "go to <site>" / "search for <text>".
+pub fn open_web_target(
+    target: &str,
+    spoken_browser: Option<&str>,
+    prefs: &MediaPrefs,
+) -> Result<ActionOutcome> {
+    let detected = detect_browsers_cached();
+    let (browser, profile) = select_browser(&detected, spoken_browser, prefs)?;
+    let raw = target.trim();
+    if raw.is_empty() {
+        anyhow::bail!("empty URL");
+    }
+    let lower = raw.to_lowercase();
+    let url = if lower.starts_with("http://") || lower.starts_with("https://") {
+        raw.to_string()
+    } else if lower.starts_with("www.") || (!raw.contains(char::is_whitespace) && raw.contains('.')) {
+        format!("https://{raw}")
+    } else {
+        format!("https://www.google.com/search?q={}", urlencoding(raw))
+    };
+    open_url_in_browser(&browser, profile.as_deref(), &url)?;
+    Ok(ActionOutcome::ok(format!(
+        "Opening {} in {}.",
+        raw,
+        browser.kind.display_name()
+    )))
+}
+
 /// Play media on YouTube, Spotify or Simplex according to browser preference ladder & profile prefs.
 pub fn play_media(
     query: &str,

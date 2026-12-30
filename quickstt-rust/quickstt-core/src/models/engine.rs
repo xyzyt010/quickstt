@@ -204,6 +204,9 @@ pub struct SttEngineConfig {
     /// Cactus engine CLI for Whistle `.cact` models (one-shot per turn,
     /// or `--audio-stream` chunked decode when the user selects stream mode).
     pub whistle_path: Option<PathBuf>,
+    /// Telegram TinyASR one-shot CLI (`quickstt-tinyasr`, built from the
+    /// Apache-2.0 tinyasr Rust engine) for the INT4 language packs.
+    pub tinyasr_path: Option<PathBuf>,
     /// llama.cpp `llama-cli` (b11960 / v0.8.0+) for LFM3-Audio-2B GGUF models.
     pub lfm3_audio_path: Option<PathBuf>,
     /// Persistent Photon worker script (tools/photon/photon_worker.py).
@@ -219,6 +222,7 @@ pub struct SttEngineConfig {
     pub whisper_cli_fallbacks: Vec<PathBuf>,
     pub nemotron_fallbacks: Vec<PathBuf>,
     pub whistle_fallbacks: Vec<PathBuf>,
+    pub tinyasr_fallbacks: Vec<PathBuf>,
     pub lfm3_audio_fallbacks: Vec<PathBuf>,
 }
 
@@ -422,6 +426,19 @@ impl SttEngineConfig {
             )),
         ];
 
+        // Telegram TinyASR CLI (built from dkaraush/tinyasr, Apache-2.0).
+        // Ships in tools/tinyasr next to the desktop binary; portable and
+        // system installs use the same layout as the other helper engines.
+        let tinyasr_candidates = [
+            exe_dir.join(format!("tools/tinyasr/quickstt-tinyasr{}", exe_ext)),
+            bundled_tools.join(format!("tinyasr/quickstt-tinyasr{}", exe_ext)),
+            models_root.join(format!("runtimes/tinyasr/quickstt-tinyasr{}", exe_ext)),
+            PathBuf::from(format!(
+                "/usr/lib/quickstt/tools/tinyasr/quickstt-tinyasr{}",
+                exe_ext
+            )),
+        ];
+
         // Canary-Qwen worker script (NeMo SALM). Same deployed/dev layout
         // as the Photon worker.
         let mut canary_worker_candidates = vec![
@@ -446,6 +463,7 @@ impl SttEngineConfig {
         let whisper_existing = existing(&whisper_candidates);
         let nemotron_existing = existing(&nemotron_candidates);
         let whistle_existing = existing(&whistle_candidates);
+        let tinyasr_existing = existing(&tinyasr_candidates);
         // A bare "llama-cli" resolves via PATH at spawn time even though
         // `exists()` is false for it — keep it as an intentional fallback.
         let mut lfm3_existing = existing(&lfm3_audio_candidates);
@@ -469,6 +487,7 @@ impl SttEngineConfig {
             vosk_path: vosk_candidates.iter().find(|p| p.exists()).cloned(),
             nemotron_path: nemotron_existing.first().cloned(),
             whistle_path: whistle_existing.first().cloned(),
+            tinyasr_path: tinyasr_existing.first().cloned(),
             lfm3_audio_path: lfm3_existing.first().cloned(),
             photon_worker_path: photon_worker_candidates
                 .iter()
@@ -482,6 +501,7 @@ impl SttEngineConfig {
             whisper_cli_fallbacks: whisper_existing.into_iter().skip(1).collect(),
             nemotron_fallbacks: nemotron_existing.into_iter().skip(1).collect(),
             whistle_fallbacks: whistle_existing.into_iter().skip(1).collect(),
+            tinyasr_fallbacks: tinyasr_existing.into_iter().skip(1).collect(),
             lfm3_audio_fallbacks: lfm3_existing.into_iter().skip(1).collect(),
         }
     }
@@ -709,6 +729,7 @@ pub fn transcribe_with_language(
         }
         EngineFamily::Lfm3Audio => transcribe_lfm3_audio(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Whistle => transcribe_whistle(config, &model_dir, wav_path, language, descriptor),
+        EngineFamily::TinyAsr => transcribe_tinyasr(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Canary => transcribe_canary(config, &model_dir, wav_path, language, descriptor),
         EngineFamily::Photon => transcribe_photon(config, descriptor, wav_path),
         EngineFamily::CanaryQwen => transcribe_canary_qwen(config, descriptor, wav_path),
@@ -1103,6 +1124,7 @@ fn should_run_deepfilter_for_model(descriptor: &ModelDescriptor) -> bool {
             | EngineFamily::Qwen3Asr
             | EngineFamily::Cohere
             | EngineFamily::Whistle
+            | EngineFamily::TinyAsr
             | EngineFamily::Canary
             | EngineFamily::Vosk
             | EngineFamily::Photon
@@ -3419,6 +3441,111 @@ fn transcribe_whistle_with(
     }
     // Fallback for older binaries that print bare text.
     Ok(stdout.trim().to_string())
+}
+
+/// Telegram TinyASR via the one-shot `quickstt-tinyasr` CLI. The pack's
+/// `.tzf.gz`, shared Silero VAD, tinylid and tinypar files are downloaded on
+/// demand; the CLI decompresses them in memory, auto-detects the spoken
+/// language among the pack's languages (or honours the dashboard's explicit
+/// language), transcribes in full-context second-pass mode, and prints plain
+/// UTF-8 text. No model RAM stays resident between turns.
+fn transcribe_tinyasr(
+    config: &SttEngineConfig,
+    model_dir: &Path,
+    wav_path: &Path,
+    language: &str,
+    descriptor: &ModelDescriptor,
+) -> Result<String> {
+    let candidates = engine_candidates(config.tinyasr_path.clone(), &config.tinyasr_fallbacks);
+    if candidates.is_empty() {
+        anyhow::bail!(
+            "Telegram TinyASR runtime not found — the bundled `quickstt-tinyasr` engine is missing from tools/tinyasr"
+        );
+    }
+    let Some(pack) = crate::models::catalog::tinyasr_pack(descriptor) else {
+        anyhow::bail!("Invalid Telegram TinyASR pack: {}", descriptor.model_dir);
+    };
+    let rt = crate::models::catalog::tinyasr_runtime_dir();
+    let model = model_dir.join(format!("{pack}.tzf.gz"));
+    if !model.exists() {
+        anyhow::bail!("TinyASR pack missing: {}", model.display());
+    }
+    let vad = rt.join("silero_vad.onnx.gz");
+    if !vad.exists() {
+        anyhow::bail!("TinyASR Silero VAD missing: {}", vad.display());
+    }
+    let lid = rt.join("tinylid.bin.gz");
+    let para = rt.join("tinypar.tpar.gz");
+    let threads = param_int(descriptor, "threads").clamp(1, 16);
+    let beam = param(descriptor, "beam").parse::<u32>().unwrap_or(4).clamp(1, 8);
+    let para_on = param_bool(descriptor, "para");
+
+    let mut last: Option<anyhow::Error> = None;
+    for cli in &candidates {
+        let mut cmd = Command::new(cli);
+        no_window(&mut cmd);
+        cmd.arg("--model").arg(&model)
+            .arg("--vad").arg(&vad)
+            .arg("--wav").arg(wav_path)
+            .arg("--threads").arg(threads.to_string())
+            .arg("--beam").arg(beam.to_string());
+        if lid.exists() {
+            cmd.arg("--lid").arg(&lid);
+        }
+        if para_on && para.exists() {
+            cmd.arg("--para").arg(&para);
+        }
+        // Map English/other display names to the pack's ISO code where we
+        // know it; "Auto" is omitted so tinylid picks the language.
+        if let Some(code) = tinyasr_lang_code(language) {
+            cmd.arg("--lang").arg(code);
+        }
+        match run_bounded_output(&mut cmd, engine_timeout(wav_path)) {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok(text);
+            }
+            Ok(output) => {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                warn!("TinyASR engine {:?} failed: {}", cli, err);
+                last = Some(anyhow::anyhow!("quickstt-tinyasr failed: {err}"));
+            }
+            Err(e) => {
+                warn!("TinyASR engine {:?} spawn failed: {:#}", cli, e);
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no TinyASR runtime found")))
+}
+
+/// Map a dashboard language display name to the ISO-639-1 code TinyASR uses.
+/// `Auto` (or unknown) returns None so tinylid detects within the pack.
+fn tinyasr_lang_code(language: &str) -> Option<&'static str> {
+    match language.trim() {
+        "English" => Some("en"),
+        "Russian" => Some("ru"),
+        "Ukrainian" => Some("uk"),
+        "Spanish" => Some("es"),
+        "Italian" => Some("it"),
+        "Portuguese" => Some("pt"),
+        "French" => Some("fr"),
+        "German" => Some("de"),
+        "Hindi" => Some("hi"),
+        "Marathi" => Some("mr"),
+        "Urdu" => Some("ur"),
+        "Arabic" => Some("ar"),
+        "Chinese" => Some("zh"),
+        "Japanese" => Some("ja"),
+        "Tamil" => Some("ta"),
+        "Telugu" => Some("te"),
+        "Kannada" => Some("kn"),
+        "Malayalam" => Some("ml"),
+        "Bengali" => Some("bn"),
+        "Turkish" => Some("tr"),
+        "Azerbaijani" => Some("az"),
+        _ => None,
+    }
 }
 
 static CANARY_SESSION: Lazy<Mutex<Option<ParakeetSession>>> = Lazy::new(|| Mutex::new(None));

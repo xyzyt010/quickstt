@@ -34,7 +34,7 @@ nothing leaves the machine.
 mkdir -p %{buildroot}/opt/quickstt
 cp -a . %{buildroot}/opt/quickstt/
 chmod 755 %{buildroot}/opt/quickstt/QuickSTT
-find %{buildroot}/opt/quickstt/tools -type f \( -name 'whisper-cli' -o -name 'transcribe-cli' -o -name 'parakeet_engine' -o -name 'llama-cli' \) -exec chmod 755 {} + 2>/dev/null || true
+find %{buildroot}/opt/quickstt/tools -type f \( -name 'whisper-cli' -o -name 'transcribe-cli' -o -name 'parakeet_engine' -o -name 'llama-cli' -o -name 'quickstt-tinyasr' \) -exec chmod 755 {} + 2>/dev/null || true
 
 mkdir -p %{buildroot}%{_bindir}
 ln -s /opt/quickstt/QuickSTT %{buildroot}%{_bindir}/quickstt

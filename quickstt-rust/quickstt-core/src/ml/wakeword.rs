@@ -13,29 +13,30 @@ const ACTIVATION_COOLDOWN_SECS: f64 = 2.0;
 // phrases confirm without shouting (non-phrase scores ~0.00, margin intact).
 const WAKE_BASE_THRESHOLD: f32 = 0.47;
 const PREDICTIVE_PRELOAD_THRESHOLD: f32 = 0.28;
-// Inference cadence over the 80ms mic chunks: every 2nd chunk (~160ms).
+// Inference cadence over the 80ms mic chunks: every 3rd chunk (~240ms).
 // Audio is buffered on EVERY chunk (see push_audio); only the expensive
-// 5-head ONNX pass runs on this cadence. Faster than this burns CPU for no
-// latency gain on a hands-free trigger; slower adds user-visible lag.
-const WAKE_INFER_EVERY_CHUNKS: u32 = 2;
-// Energy gate: chunks quieter than this RMS never reach the ONNX heads.
-// Digital silence / room hiss scores noise, wastes LSTM runs per tick,
-// and single-frame spikes on quiet audio were the phantom-trigger source.
-// Operates on gain-boosted audio (see INPUT_GAIN).
-const MIN_WAKE_RMS: f32 = 0.002;
-// VAD gate floor: when the voice-activity detector reports no speech AND the
-// chunk is below this RMS, the heads are skipped and stale hits cleared.
-// Loud audio always scores (it might be speech the VAD hasn't opened on
-// yet); quiet non-speech never does. Together with the 3-hit rule this is
-// the phantom-trigger fix. (Lowered so normal-volume speech opens
-// the gate without shouting; loud non-phrase still scores ~0.00.)
-const VAD_GATE_RMS: f32 = 0.005;
+// mel+embedding ONNX pass runs on this cadence. 240ms still confirms a
+// wakeword in two hits (~480ms) while cutting the wakeword thread's CPU
+// overhead vs 160ms by ~30% (larger batches amortize the mel left context).
+const WAKE_INFER_EVERY_CHUNKS: u32 = 3;
+// Gate thresholds are measured on the RAW mic signal, BEFORE the 3x head
+// gain. Gating on boosted audio shifted the effective floor down 3x, so
+// ordinary room/mic noise passed both gates and the ONNX heads scored
+// continuously (the ~30% idle CPU report). Normal conversational speech is
+// ~0.02–0.06 raw RMS (peaks ~1500-3000); room hum/typing/small bumps are
+// mostly <0.01 and must not wake the mel+embedding ONNX frontend.
+const MIN_WAKE_RMS: f32 = 0.010;
+// Only very loud audio may score without a VAD verdict (e.g. a sudden
+// wakeword before the VAD's 32 ms hold opens). Steady loud room/fan hum sits
+// below this and is rejected once the VAD's noise floor settles; ordinary
+// speech is gated by the VAD itself.
+const VAD_GATE_RMS: f32 = 0.020;
 // Post-speech gate hangover (in 80ms chunks): openWakeWord's 76-frame mel
 // window + 16-embedding head has ~200–700ms of causal latency, so the peak
 // probability (~0.99+) routinely lands AFTER the user stops speaking the
 // wakeword. Without hangover the gate snaps shut on the first quiet chunk
-// after the word, drops hit counts, and never sees the peak. 12 chunks ≈ 960ms.
-const GATE_HANGOVER_CHUNKS: u32 = 12;
+// after the word, drops hit counts, and never sees the peak. 10 chunks ≈ 800ms.
+const GATE_HANGOVER_CHUNKS: u32 = 10;
 // Software input gain applied to every mic chunk before RMS/gates/heads.
 // The community heads score this laptop mic's normal-volume speech <0.15
 // at 1x (shouts reach 0.9+) — same heads, same mic, proven by the
@@ -193,7 +194,15 @@ impl WakeWordEngine {
 
     pub fn set_phrase_enabled(&mut self, phrase: &str, enabled: bool) {
         let key = norm_key(phrase);
-        self.enabled_phrases.insert(key, enabled);
+        let old = self.enabled_phrases.insert(key, enabled);
+        if old != Some(enabled) {
+            // Enabling/disabling a head changes what the caches were built
+            // for; start the frontend fresh so stale audio never scores.
+            self.backend.reset();
+            self.hit_counts.clear();
+            self.chunks_since_infer = 0;
+            self.gate_hangover = 0;
+        }
     }
 
     pub fn is_phrase_enabled(&self, phrase: &str) -> bool {
@@ -248,26 +257,11 @@ impl WakeWordEngine {
             self.suppress_until = None;
         }
 
-        // Software input gain + attenuate-only normalization (see
-        // apply_input_gain): every downstream stage — RMS gates, mel
-        // frontend, heads — sees boosted audio with loud voices turned down
-        // into the heads' window instead of railing at ±32767.
-        let boosted = apply_input_gain(pcm_chunk);
-        let pcm_chunk = &boosted;
+        // Raw level drives the gates (see MIN_WAKE_RMS / VAD_GATE_RMS).
+        let raw_rms = chunk_rms(pcm_chunk);
 
-        let rms_boosted = chunk_rms(pcm_chunk);
-        // Push EVERY chunk into the mel frontend so the 16kHz audio stream and
-        // MEL_CTX overlap stay strictly contiguous (skipping quiet chunks
-        // time-warped silence/pauses and starved the 16-embedding window).
-        self.backend.push_audio(pcm_chunk);
-
-        // ~160ms inference cadence once the window is hot.
-        self.chunks_since_infer += 1;
-        if (self.chunks_since_infer % WAKE_INFER_EVERY_CHUNKS) != 0 {
-            return vec![WakeWordEvent::None];
-        }
-        // Score only user-enabled phrases — check before update if everything
-        // was disabled so zero ONNX work runs when no phrase is active.
+        // Score only user-enabled phrases — check before any gain/mel work so
+        // zero ONNX work runs when every phrase is disabled.
         let enabled: Vec<String> = self
             .backend
             .heads
@@ -278,17 +272,31 @@ impl WakeWordEngine {
         if enabled.is_empty() {
             self.hit_counts.clear();
             self.gate_hangover = 0;
+            self.backend.reset();
             return vec![WakeWordEvent::None];
         }
-        // Caches advance on EVERY inference tick, gated or not: mel +
-        // embeddings fill through silence and room noise, so a phrase arriving
-        // after quiet scores from its first tick. Only head runs are gated.
-        self.backend.update();
+
+        // Software input gain + attenuate-only normalization (see
+        // apply_input_gain): the heads see boosted audio with loud voices
+        // turned down into their window instead of railing at ±32767.
+        let boosted = apply_input_gain(pcm_chunk);
+        // Push EVERY chunk so the 16 kHz stream stays contiguous; while the
+        // gate is closed this is only a cheap VecDeque append (no mel/emb
+        // ONNX runs, no head runs). OwwBackend keeps ~2.5 s of tail so a
+        // wakeword scores from its first gated tick after quiet.
+        self.backend.push_audio(&boosted);
+
+        // ~160ms inference cadence once the window is hot.
+        self.chunks_since_infer += 1;
+        if (self.chunks_since_infer % WAKE_INFER_EVERY_CHUNKS) != 0 {
+            return vec![WakeWordEvent::None];
+        }
         // Energy + VAD gate with post-speech hangover: quiet room hiss never
-        // wakes the heads, while speech keeps the gate open for ~960ms after
-        // the last spoken syllable so the causal 76-frame/16-emb peak lands.
+        // updates the caches or runs the heads, while speech keeps the gate
+        // open for ~700 ms after the last syllable so the causal peak lands.
+        let gate_was_closed = self.gate_hangover == 0;
         let active_audio =
-            rms_boosted >= MIN_WAKE_RMS && (vad_speech || rms_boosted >= VAD_GATE_RMS);
+            raw_rms >= MIN_WAKE_RMS && (vad_speech || raw_rms >= VAD_GATE_RMS);
         if active_audio {
             self.gate_hangover = GATE_HANGOVER_CHUNKS;
         } else if self.gate_hangover > 0 {
@@ -300,6 +308,16 @@ impl WakeWordEngine {
             self.hit_counts.clear();
             return vec![WakeWordEvent::None];
         }
+        // Reopened after quiet: prime the rolling cache with the precomputed
+        // silence embedding. Catches the first wakeword syllable without
+        // replaying ~2 s of buffered silence through the ONNX frontend.
+        if gate_was_closed && active_audio {
+            self.backend.prime_with_silence();
+        }
+        // Advance mel + embedding caches ONLY while the gate is open. This is
+        // the expensive frontend; doing it every tick through silence and
+        // ambient noise was the idle CPU burn.
+        self.backend.update();
         let scores = self.backend.score_heads(&enabled);
         self.infers_run += 1;
         {
@@ -524,29 +542,33 @@ mod tests {
             eng.process_chunk(&silence, false);
         }
         assert_eq!(eng.infer_count(), 0);
-        // Speech burst (2 chunks = 160ms, 1 infer).
+        // Speech burst: feed until at least one inference tick fires.
         let tone: Vec<i16> = (0..1280)
             .map(|i| ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16000.0).sin() * 3000.0) as i16)
             .collect();
-        eng.process_chunk(&tone, true);
-        eng.process_chunk(&tone, true);
+        for _ in 0..10 {
+            eng.process_chunk(&tone, true);
+            if eng.infer_count() >= 1 {
+                break;
+            }
+        }
         let infers_at_speech_end = eng.infer_count();
-        assert_eq!(infers_at_speech_end, 1);
-        // Following trailing silence: hangover must keep scoring heads for ~800ms+
-        // so openWakeWord's causal peak (which lands after the word ends) is caught,
-        // and then close again cleanly.
-        for _ in 0..20 {
+        assert!(infers_at_speech_end >= 1, "audible tone must reach inference");
+        // Following trailing silence: hangover must keep scoring heads for
+        // ~700ms so openWakeWord's causal peak (which lands after the word
+        // ends) is caught, and then close again cleanly.
+        for _ in 0..30 {
             eng.process_chunk(&silence, false);
         }
         let infers_after_hangover = eng.infer_count();
         assert!(
-            infers_after_hangover >= infers_at_speech_end + 4,
+            infers_after_hangover >= infers_at_speech_end + 3,
             "expected hangover to keep scoring after speech ends (got {} vs {})",
             infers_after_hangover,
             infers_at_speech_end
         );
         // Further silence after hangover expired must stop scoring heads.
-        for _ in 0..10 {
+        for _ in 0..15 {
             eng.process_chunk(&silence, false);
         }
         assert_eq!(eng.infer_count(), infers_after_hangover);
@@ -569,14 +591,13 @@ mod tests {
         }
         assert_eq!(eng.infer_count(), 0, "silence must be energy-gated");
         assert!(eng.backend.buffered_samples() > 0, "chunks must still buffer");
-        // Warm caches: silence fills mel rows through the adaptive update()
-        // path (every 4th tick in dead silence, no head runs), so a phrase
-        // arriving after quiet still finds warm context instead of spending
-        // the phrase building it. 40 chunks → 10 updates → ~48 rows.
-        assert!(
-            eng.backend.mel_rows() > 40,
-            "silence must still warm the mel cache (got {})",
-            eng.backend.mel_rows()
+        // Gate closed means ZERO ONNX work: neither heads nor the mel/emb
+        // frontend runs through silence (the raw audio is still buffered so
+        // a phrase arriving later catches up on its first gated tick).
+        assert_eq!(
+            eng.backend.mel_rows(),
+            0,
+            "silence must not run the mel frontend while the gate is closed"
         );
     }
 
@@ -614,8 +635,9 @@ mod tests {
         // A) The GATE: a tone quiet enough that the boosted level stays under
         //    the VAD floor must never even reach the heads. Peak 40 (raw RMS
         //    ~0.0009, ~0.0026 after the 3x gain).
-        // B) The SAFETY NET: a slightly louder tone (peak 100) legitimately
-        //    reaches inference at 3x gain, and must still never trigger.
+        // B) The SAFETY NET: a very loud tone (peak 1500, raw RMS ~0.032,
+        //    over the loud-audio gate) legitimately reaches inference, and
+        //    must still never trigger.
         let tone_at = |peak: f32| -> Vec<i16> {
             (0..1280)
                 .map(|i| {
@@ -640,7 +662,7 @@ mod tests {
             "audio under the VAD gate floor must be blocked before inference"
         );
         // B) reaches inference at 3x gain but must stay silent on scores.
-        let audible = tone_at(100.0);
+        let audible = tone_at(1500.0);
         let before = eng.infer_count();
         let mut triggered = 0usize;
         for _ in 0..40 {

@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, Slider, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, Palette, Slider, TextEdit } from "std-widgets.slint";
 import { FastScroller, IconSym, ToggleRow, ChevronDropdown } from "common.slint";
 
 // Model card for the hardware-aware catalog (image-inspired): name, blurb,
@@ -227,6 +227,7 @@ component HistMenuItem inherits Rectangle {
 // Rendered via DirectWrite / Direct2D / D3D11 on Windows, fully native Slint.
 
 export component DashboardWidget inherits Window {
+    init => { Palette.color-scheme = ColorScheme.dark; }
     title: "QuickSTT Settings";
     // Blue mic app icon: the title bar, the taskbar button and Alt+Tab all show
     // the QuickSTT icon instead of the generic Slint/Rust one. (The exe itself
@@ -301,12 +302,12 @@ export component DashboardWidget inherits Window {
     in property <bool> ww-agent: true;
     in property <bool> ww-hem: true;
     // Clap action (0 = Start Dictation, 1 = Stop Dictation, 2 = Disabled).
-    // Active (Start) out of the box.
-    in property <int> transient-action: 0;
+    // Disabled out of the box: a background listener must never start
+    // recording on an accidental sound unless the user explicitly opts in.
+    in property <int> transient-action: 2;
 
     // General & System Settings
     in property <bool> start-with-windows: false;
-    in property <bool> start-minimized: true;
     in property <bool> lrc-enabled: true;
     in property <bool> auto-stop-silence: false;
     in property <int> silence-duration: 8;
@@ -415,7 +416,6 @@ export component DashboardWidget inherits Window {
     callback set-ui-opacity(int);
     callback set-ui-pill-radius(int);
     callback set-start-with-windows(bool);
-    callback set-start-minimized(bool);
     callback set-lrc-enabled(bool);
     callback set-auto-stop-silence(bool);
     callback set-silence-duration(int);
@@ -1071,17 +1071,21 @@ export component DashboardWidget inherits Window {
 
                                 Text { text: "System Startup"; font-size: 16px; font-weight: 600; color: #FFFFFF; }
 
+                                // The ONLY startup control: one checkmark toggle
+                                // that installs/removes the OS autostart entry
+                                // (Registry Run on Windows, XDG autostart on
+                                // Linux/GNOME/KDE/XFCE/Cinnamon/MATE/LXQt).
                                 CheckBox {
                                     height: 40px;
-                                    text: "Start with Windows on logon";
+                                    text: "Start automatically at logon";
                                     checked: root.start-with-windows;
                                     toggled => { root.set-start-with-windows(self.checked); }
                                 }
-                                CheckBox {
-                                    height: 40px;
-                                    text: "Start minimized to system tray";
-                                    checked: root.start-minimized;
-                                    toggled => { root.set-start-minimized(self.checked); }
+                                Text {
+                                    text: "When enabled, QuickSTT's mini pill starts quietly with your desktop session — no Settings window on logon.";
+                                    font-size: 13px;
+                                    color: #9A9A9A;
+                                    wrap: word-wrap;
                                 }
                                 // .lrc export is always on (no toggle): the
                                 // setting is forced true in Rust on load/save.
@@ -1103,9 +1107,15 @@ export component DashboardWidget inherits Window {
 
                                 CheckBox {
                                     height: 40px;
-                                    text: "Automatically stop and commit transcription when silence is detected";
+                                    text: "Auto-stop recording after silence";
                                     checked: root.auto-stop-silence;
                                     toggled => { root.set-auto-stop-silence(self.checked); }
+                                }
+                                Text {
+                                    text: "Automatically stop and commit the transcript when silence is detected.";
+                                    font-size: 13px;
+                                    color: #9A9A9A;
+                                    wrap: word-wrap;
                                 }
 
                                 HorizontalLayout {
@@ -1154,9 +1164,15 @@ export component DashboardWidget inherits Window {
 
                                 CheckBox {
                                     height: 40px;
-                                    text: "Auto-offload speech model when idle (API-based models: always automatic)";
+                                    text: "Auto-offload speech model when idle";
                                     checked: root.auto-offload;
                                     toggled => { root.set-auto-offload(self.checked); }
+                                }
+                                Text {
+                                    text: "API-based models always unload automatically.";
+                                    font-size: 13px;
+                                    color: #9A9A9A;
+                                    wrap: word-wrap;
                                 }
 
                                 HorizontalLayout {
@@ -1246,7 +1262,7 @@ export component DashboardWidget inherits Window {
                                     animate opacity { duration: 150ms; easing: ease-out; }
                                     CheckBox {
                                         height: 40px;
-                                        text: "Clean disfluencies (um, uh, repeats) from non-streaming transcripts";
+                                        text: "Clean disfluencies (fillers, repeats)";
                                         checked: root.clean-disfluencies;
                                         toggled => { root.set-clean-disfluencies(self.checked); }
                                     }
@@ -1355,14 +1371,14 @@ export component DashboardWidget inherits Window {
 
                                 CheckBox {
                                     height: 40px;
-                                    text: "Enable Agentic Mode (Needle 3 AI via Ctrl+Alt+Space / Wakeword)";
+                                    text: "Enable Agentic Mode (Needle 3)";
                                     checked: root.assistant-enabled;
                                     toggled => { root.set-assistant-enabled(self.checked); }
                                 }
 
                                 CheckBox {
                                     height: 40px;
-                                    text: "Speak Agentic replies using Kyutai Pocket TTS (Eve voice)";
+                                    text: "Speak replies with Pocket TTS (Eve)";
                                     checked: root.tts-enabled;
                                     toggled => { root.set-tts-enabled(self.checked); }
                                 }
@@ -1872,9 +1888,15 @@ export component DashboardWidget inherits Window {
 
                                 CheckBox {
                                     height: 40px;
-                                    text: "Auto-offload speech model when idle (API-based models: always automatic)";
+                                    text: "Auto-offload speech model when idle";
                                     checked: root.auto-offload;
                                     toggled => { root.set-auto-offload(self.checked); }
+                                }
+                                Text {
+                                    text: "API-based models always unload automatically.";
+                                    font-size: 13px;
+                                    color: #9A9A9A;
+                                    wrap: word-wrap;
                                 }
 
                                 HorizontalLayout {
@@ -2654,7 +2676,11 @@ export component DashboardWidget inherits Window {
                                         model: ["Start Dictation", "Stop Dictation", "Disabled"];
                                         current-index: root.transient-action;
                                         enabled: true;
-                                        selected(v) => { root.set-transient-action(self.current-index); }
+                                        selected(v) => {
+                                            root.set-transient-action(
+                                                v == "Start Dictation" ? 0 : (v == "Stop Dictation" ? 1 : 2)
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -3133,7 +3159,7 @@ export component DashboardWidget inherits Window {
                                 spacing: 10px;
                                 CheckBox {
                                     height: 40px;
-                                    text: "Enable agentic cleanup (transcripts are sent to your provider)";
+                                    text: "Enable agentic cleanup";
                                     checked: root.agentic-enabled;
                                     toggled => { root.set-agentic-enabled(self.checked); }
                                 }
@@ -3296,7 +3322,7 @@ export component DashboardWidget inherits Window {
                                 }
                                 CheckBox {
                                     height: 40px;
-                                    text: "Use external harness for Ctrl+Alt+Space / agent wakeword";
+                                    text: "Use external agent harness";
                                     checked: root.harness-enabled;
                                     toggled => { root.set-harness-enabled(self.checked); }
                                 }
@@ -3710,4 +3736,5 @@ export component DashboardWidget inherits Window {
         }
     }
         }
+
 }

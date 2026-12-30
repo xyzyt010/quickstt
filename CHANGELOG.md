@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.0-alpha.96] — 2026-12-30
+
+### Desktop — Added
+- **Telegram TinyASR integration.** Telegram's open-source `tinyasr` Rust engine (Apache-2.0, INT4 Zipformer2, ~30–38 MB per language pack, ~120 MB RAM, CPU-only) is now available as ten selectable language packs: EN/RU/UK, EN/ES/IT/PT, FR/DE, HI/MR/UR, AR, ZH, JA, TA/TE/KN/ML, BN and TR/AZ. A bundled `quickstt-tinyasr` one-shot CLI (built from the pinned upstream revision on Windows x64/ARM64 and Linux x64/ARM64) decompresses the pack, runs built-in Silero VAD + `tinylid` spoken-language ID (or honours an explicit language choice), applies optional `tinypar` paragraph formatting, decodes with configurable beam/threads, and exits after every turn so no model RAM stays resident. Shared VAD/LID/paragraph assets download once on demand.
+- **Dual-wave DotScope.** The recording waveform now draws two distinct travelling wave lanes (mirrored traces with independent phase and slight lag) that sit apart in quiet speech and drift together/braid on louder speech, matching OpenCode Android's dual-voice look. The expanded bottom pill is modestly taller (54 px waveform stage in a 240×104 footprint, 224 px wide) with a subtle dark elevated background and thin border instead of pure black.
+
+### Desktop — Fixed
+- **One auto-startup checkmark, cross-desktop.** The System Startup card now has a single "Start automatically at logon" toggle (the "Start minimized to system tray" checkbox is gone). It writes the Windows HKCU Run key or a complete XDG autostart entry with GNOME/KDE/XFCE/Cinnamon/MATE keys, checks `Hidden` / `X-GNOME-Autostart-enabled` instead of mere file existence, and masks system-wide `/etc/xdg/autostart` entries when off so the single toggle is authoritative on every desktop.
+- **AgentChat & Linux settings** (carried over from the working tree): focusable interactive AgentChat window with a black/white-outlined reply box, Clear button for transcript + LLM/harness context, deterministic Needle 3 identity and media-command handling, forced dark Slint palette, logical-scale reconciliation and unclipped settings layout, and mini pill always-on-top heartbeat.
+
 ## [2.0.0-alpha.95] — 2026-12-29
 
 ### Android — Play Protect friendly release build
@@ -14,6 +24,7 @@
 - **Cohere Transcribe 2.0 Nano (456M, 319 MB) and 2B (1.34 GB)** added to the downloadable catalog (14 languages, auto-detect, Clean/Verbatim), run through the bundled transcribe.cpp v0.6.0 engine with a persistent `--worker` mode; in-keyboard Speech Models sheet downloads with progress, speed, ETA, cancel, free-space check and per-card errors.
 - **New dashboard** (Keyboard setup, Models with Cohere badges, keyboard appearance/language/style settings, History) plus a native **Keyboard Playground** test screen.
 - Build: fixed the PowerShell/CI Java source lists (all `java/ai/quickstt/app/*.java`), added Linux `android/build-apk.sh`, JDK 21/build-tools 35 note.
+
 
 ## [2.0.0-alpha.93] — 2026-12-17
 

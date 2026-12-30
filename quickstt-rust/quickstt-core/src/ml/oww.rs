@@ -37,6 +37,14 @@ pub const NEED_MEL_ROWS: usize = (MIN_EMBS - 1) * EMB_STRIDE + EMB_WINDOW;
 pub const MEL_CTX: usize = 4096;
 pub const MEL_CACHE_CAP: usize = 340;
 pub const EMB_CACHE_CAP: usize = 64;
+/// Trailing raw audio kept beyond MEL_CTX while the wake gate is closed:
+/// 5120 samples (~0.32 s) = enough left context for the next open-gate tail
+/// run without letting silence pile up. A reopen primes the mel/emb caches
+/// with the precomputed silence embedding instead of re-running the mel CNN
+/// over ~2.5 s of silence (which used to cost ~0.8 s CPU per wake burst).
+const MAX_BUFFERED_TAIL: usize = 5_120;
+/// Rows of synthetic silence mel used to prime the rolling cache on gate-open.
+const SILENCE_PAD_ROWS: usize = 240;
 
 fn ensure_backend() {
     #[cfg(use_ort_tract)]
@@ -221,6 +229,12 @@ pub struct OwwBackend {
     infers: u32,
     /// Last inference cost split (mel_ms, emb_ms, heads_ms) — diagnostics.
     pub last_ms: (u128, u128, u128),
+    /// Precomputed mel row / embedding for digital silence, computed once at
+    /// load (reusing the overlap calibration mel run). Used to prime the
+    /// caches cheaply when the wake gate reopens after quiet instead of
+    /// running the mel+embedding ONNX frontend over 2+ seconds of silence.
+    silence_mel: [f32; MEL_BINS],
+    silence_emb: [f32; EMB_DIM],
 }
 
 impl OwwBackend {
@@ -243,15 +257,57 @@ impl OwwBackend {
         // Calibrate the overlap prefix: rows depend only on length, so run
         // the real mel model once on MEL_CTX zeros. Every tail run discards
         // exactly this many leading rows (the re-covered cached audio).
-        let discard = frontend
-            .mel_frames(&vec![0.0f32; MEL_CTX])
+        let zero_mel = frontend.mel_frames(&vec![0.0f32; MEL_CTX]);
+        let discard = zero_mel
+            .as_ref()
             .map(|m| m.shape()[0])
             .unwrap_or(24);
+        // Steady-state silence mel row + its embedding: prime material for
+        // quiet gate-closed stretches. Falls back to zeros if the probe fails.
+        let mut silence_mel = [0.0f32; MEL_BINS];
+        if let Ok(m) = &zero_mel {
+            let rows = m.shape()[0];
+            if rows > 0 {
+                let row = m.row(rows - 1);
+                if let Some(slice) = row.as_slice() {
+                    let n = slice.len().min(MEL_BINS);
+                    silence_mel[..n].copy_from_slice(&slice[..n]);
+                }
+            }
+        }
+        let mut silence_emb = [0.0f32; EMB_DIM];
+        {
+            let mut flat = Vec::with_capacity(EMB_WINDOW * MEL_BINS);
+            for _ in 0..EMB_WINDOW {
+                flat.extend_from_slice(&silence_mel);
+            }
+            if let Ok(input) =
+                Array::from_shape_vec((1, EMB_WINDOW, MEL_BINS, 1), flat)
+            {
+                if let Ok(tensor) = Tensor::from_array(input) {
+                    if let Ok(res) = frontend.emb.run(ort::inputs![tensor]) {
+                        if let Some(Ok(raw)) = res
+                            .get("conv2d_19")
+                            .map(|v| v.try_extract_array::<f32>())
+                        {
+                            if let Ok(emb) =
+                                raw.into_owned().into_shape_with_order(EMB_DIM)
+                            {
+                                if let Some(slice) = emb.as_slice() {
+                                    let n = slice.len().min(EMB_DIM);
+                                    silence_emb[..n].copy_from_slice(&slice[..n]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         tracing::info!("OwwBackend: MEL_CTX={} → discard {} mel rows", MEL_CTX, discard);
         Ok(Self {
             frontend,
             heads: loaded,
-            ctx: VecDeque::with_capacity(MEL_CTX + 2560),
+            ctx: VecDeque::with_capacity(MEL_CTX + MAX_BUFFERED_TAIL),
             mel_cache: VecDeque::with_capacity(MEL_CACHE_CAP),
             mel_total: 0,
             discard,
@@ -259,7 +315,33 @@ impl OwwBackend {
             emb_windows_done: 0,
             infers: 0,
             last_ms: (0, 0, 0),
+            silence_mel,
+            silence_emb,
         })
+    }
+
+    /// Prime the rolling mel/emb caches with the precomputed silence
+    /// embedding. The raw-audio `ctx` is kept (it holds the last ~0.5 s of
+    /// real quiet/mic floor as left context), so the next gated `update()`
+    /// only has to process the fresh speech audio and can score immediately.
+    pub fn prime_with_silence(&mut self) {
+        self.mel_cache.clear();
+        let pad = SILENCE_PAD_ROWS.min(MEL_CACHE_CAP);
+        for _ in 0..pad {
+            self.mel_cache.push_back(self.silence_mel);
+        }
+        self.mel_total = pad;
+        let windows = if pad >= EMB_WINDOW {
+            (pad - EMB_WINDOW) / EMB_STRIDE + 1
+        } else {
+            0
+        };
+        self.emb_cache.clear();
+        for _ in 0..windows.max(MIN_EMBS).min(EMB_CACHE_CAP) {
+            self.emb_cache.push_back(self.silence_emb);
+        }
+        self.emb_windows_done = windows;
+        self.infers = 0;
     }
 
     pub fn reset(&mut self) {
@@ -276,7 +358,7 @@ impl OwwBackend {
         for &s in audio {
             self.ctx.push_back(s as f32 / 32768.0);
         }
-        while self.ctx.len() > MEL_CTX + 2560 {
+        while self.ctx.len() > MEL_CTX + MAX_BUFFERED_TAIL {
             self.ctx.pop_front();
         }
     }

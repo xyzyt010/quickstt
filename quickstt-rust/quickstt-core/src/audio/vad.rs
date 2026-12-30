@@ -2,6 +2,12 @@ use std::collections::VecDeque;
 
 const HOP_SAMPLES: usize = 256;
 const SPEECH_HOLD_FRAMES: u32 = 10;
+/// Noise-floor tracking window: ~3.2 s of 16 ms hops. The floor follows the
+/// quietest recent hop, so steady room/mic hum is learned and rejected even
+/// while the speech hold is latched (the old floor update only ran while
+/// `speech_hold == 0`, so continuous ambient noise latched the gate open and
+/// froze the floor below the noise forever).
+const NOISE_HISTORY_HOPS: usize = 200;
 // Calibrated default: 0.68 ensures quiet ambient noise (fans, breathing, AC)
 // never opens the speech gate, while direct speech clearly passes.
 const DEFAULT_THRESHOLD: f32 = 0.68;
@@ -30,7 +36,7 @@ impl EnergyVad {
             min_rms: DEFAULT_MIN_SPEECH_RMS,
             speech_hold: 0,
             consecutive_speech_hops: 0,
-            energy_history: VecDeque::with_capacity(50),
+            energy_history: VecDeque::with_capacity(NOISE_HISTORY_HOPS),
             noise_floor: 0.002,
         }
     }
@@ -96,11 +102,11 @@ impl EnergyVad {
         let energy = rms_energy(hop);
 
         self.energy_history.push_back(energy);
-        if self.energy_history.len() > 50 {
+        while self.energy_history.len() > NOISE_HISTORY_HOPS {
             self.energy_history.pop_front();
         }
 
-        self.update_noise_floor(energy);
+        self.update_noise_floor();
 
         // Calculate Signal-to-Noise Ratio in dB
         let noise = self.noise_floor.max(0.0005);
@@ -132,12 +138,25 @@ impl EnergyVad {
         }
     }
 
-    fn update_noise_floor(&mut self, energy: f32) {
-        // Only adapt noise floor when not in active speech
-        if self.speech_hold == 0 && energy < self.min_rms * 1.5 {
-            // Slow exponential moving average
-            self.noise_floor = (self.noise_floor * 0.96 + energy * 0.04).clamp(0.0005, 0.04);
-        }
+    fn update_noise_floor(&mut self) {
+        // Track the quietest hop in the recent window, smoothed. Asymmetric:
+        // fall fast toward quiet so speech stays sensitive, rise at a moderate
+        // pace so steady ambient noise becomes the floor within ~0.5–1 s.
+        // Runs on EVERY hop, including while speech_hold is latched — that is
+        // what lets the VAD close again on continuous noise.
+        let min_hist = self
+            .energy_history
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let target = if min_hist.is_finite() {
+            min_hist
+        } else {
+            self.noise_floor
+        };
+        let alpha = if target < self.noise_floor { 0.20 } else { 0.06 };
+        self.noise_floor =
+            (self.noise_floor * (1.0 - alpha) + target * alpha).clamp(0.0005, 0.04);
     }
 }
 
@@ -158,4 +177,45 @@ pub fn audio_level_0_100(samples: &[i16]) -> u8 {
     let db = 20.0 * (rms + 1e-10).log10();
     let normalized = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
     (normalized * 100.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(peak: f32, frames: usize) -> Vec<i16> {
+        (0..frames)
+            .map(|i| {
+                ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * peak)
+                    as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn steady_ambient_noise_stops_holding_the_gate_open() {
+        let mut vad = EnergyVad::with_default_threshold();
+        vad.set_sensitivity(100);
+        // Peak 320 sine ≈ 0.0069 RMS: the kind of room/mic hum that kept the
+        // old VAD open forever at sensitivity 100.
+        let noise = tone(320.0, 1280);
+        for _ in 0..60 {
+            vad.process(&noise);
+        }
+        assert!(
+            !vad.process(&noise).speech_likely,
+            "steady noise must settle below the speech gate (floor={:.4})",
+            vad.noise_floor()
+        );
+        // Real speech-like level (peak 2500 ≈ 0.054 RMS) still opens it.
+        let speech = tone(2500.0, 1280);
+        let mut opened = false;
+        for _ in 0..10 {
+            if vad.process(&speech).speech_likely {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "audible speech must still open the gate");
+    }
 }
