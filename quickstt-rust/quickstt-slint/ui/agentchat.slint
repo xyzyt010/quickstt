@@ -345,6 +345,7 @@ export component AgentChat inherits Window {
     in-out property <bool> memory-open: false;
     in-out property <string> memory-text: "";
     in property <string> memory-tokens-text: "~0 / 1000 tokens";
+    property <length> mem-content-h: max(240px, Math.ceil(root.memory-text.character-count / 56) * 19px + 90px);
 
     callback send-reply(string);
     callback cancel-query();
@@ -506,16 +507,19 @@ export component AgentChat inherits Window {
                     border-width: 1px;
                     border-color: #2C2C36;
                     clip: true;
-                    FastScroller {
+                    mem_flick := Flickable {
                         x: 1px;
                         y: 1px;
                         width: parent.width - 2px;
                         height: parent.height - 2px;
+                        viewport-width: self.width;
+                        viewport-height: root.mem-content-h;
+                        interactive: false;
                         mem_input := TextInput {
                             x: 9px;
                             y: 6px;
-                            width: parent.width - 22px;
-                            height: 240px;
+                            width: parent.width - 24px;
+                            height: root.mem-content-h - 12px;
                             text <=> root.memory-text;
                             font-size: 12.5px;
                             color: #DDDDE6;
@@ -524,6 +528,36 @@ export component AgentChat inherits Window {
                             single-line: false;
                             wrap: word-wrap;
                             vertical-alignment: top;
+                        }
+                    }
+                    if root.mem-content-h > 112px : Rectangle {
+                        x: parent.width - 10px;
+                        y: 5px;
+                        width: 8px;
+                        height: parent.height - 10px;
+                        background: transparent;
+                        property <length> thumb-h: max(20px, self.height * (112px / root.mem-content-h));
+                        property <float> frac: clamp(-mem_flick.viewport-y / max(root.mem-content-h - 112px, 1px), 0.0, 1.0);
+                        Rectangle { x: 3px; y: 0px; width: 2px; height: parent.height; border-radius: 1px; background: #26262E; }
+                        Rectangle { x: 1px; y: parent.frac * (parent.height - parent.thumb-h); width: 6px; height: parent.thumb-h; border-radius: 3px; background: mem_sb.has-hover || mem_sb.pressed ? #C8C8D4 : #70707E; }
+                        mem_sb := TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: pointer;
+                            pointer-event(event) => {
+                                if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                                    let maxs = max(root.mem-content-h - 112px, 0px);
+                                    let frac = clamp((self.pressed-y - self.height * 0.2) / max(self.height, 1px), 0.0, 1.0);
+                                    mem_flick.viewport-y = -frac * maxs;
+                                }
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    let maxs = max(root.mem-content-h - 112px, 0px);
+                                    let frac = clamp((self.mouse-y - self.height * 0.2) / max(self.height, 1px), 0.0, 1.0);
+                                    mem_flick.viewport-y = -frac * maxs;
+                                }
+                            }
                         }
                     }
                 }
