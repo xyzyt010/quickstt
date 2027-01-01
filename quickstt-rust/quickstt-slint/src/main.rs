@@ -345,14 +345,18 @@ fn set_footprint(p: &PillWidget, w: i32, h: i32) {
 }
 
 /// Move the pill window: native move without triggering non-client frame repaints.
-/// DotScope — a faithful port of OpenCode Android's dictation waveform
-/// (`DotScopeSimulation.kt`): TWO mirrored helical traces (dictation feeds
-/// them level and level*0.85) simulated at a fixed 240 Hz (voice
-/// envelope/kick springs, trace amplitude/glow springs, 4 synthetic
-/// sub-bands, 512-deep history rings), rasterized onto an LED dot grid
-/// with head/tail phosphor trails. Drives the expanded pill's recording
-/// phase; levels come from the poll's live audio level mapped through
-/// OpenCode's exact −48…−12 dBFS window.
+/// DotScope — OpenCode Android's dictation waveform, as measured from the
+/// phone screenshots/video (2026-12-31): ONE dotted trace on an 11-row LED
+/// grid. SILENCE is flat — zero displacement, only the centre row lit at
+/// ~half brightness over a faint unlit grid (no idle wave at all).
+/// SPEECH is a single bright trace (carrier + 4 sub-band spread, history
+/// delayed per column) whose amplitude follows the voice envelope and
+/// collapses back to the flat centre line in pauses; crests reach the
+/// second-outermost rows, ends taper flat+dim. Simulated at a fixed
+/// 240 Hz (voice envelope/kick springs, trace amplitude/glow springs,
+/// 4 synthetic sub-bands, 512-deep history rings), rasterized with a
+/// short head phosphor only. Levels come from the poll's live audio
+/// level mapped through OpenCode's exact −48…−12 dBFS window.
 struct DsVoice {
     level: f32,
     reservoir: f32,
@@ -526,14 +530,13 @@ impl DotScope {
 
     fn tick(tr: &mut DsTrace, v: &DsVoice, h: f32) {
         let v_level = v.level;
-        // Presence ("live"): OpenCode's DICTATION scope runs `connected`
-        // for the WHOLE turn, so `live` eases to 1 and STAYS there — that is
-        // what keeps the rest-helix and glow breathing at full amplitude
-        // through silence (a faint braid that never goes completely still).
-        // (It only falls to 0 in a call PREVIEW that is not connected; our
-        // DotScope is dictation-only.) We used to decay `live` to 0 during
-        // speech pauses, which dropped the silent braid to 40% and made
-        // silence look dead — not OpenCode's picture.
+        // Presence ("live"): eases to 1 for the WHOLE recording so the
+        // unlit grid + centre baseline stay visible — it gates GRID
+        // VISIBILITY only. Displacement/brighness follow the voice
+        // envelope (`amplitude`), which falls to 0 in silence: measured
+        // OpenCode silence is a flat centre row, NOT a breathing braid
+        // (an earlier build kept a rest-helix waving at full `live`
+        // amplitude through silence — exactly backwards).
         tr.live += (1.0 - tr.live) * (1.0 - (-h / 0.55).exp());
         tr.envelope += (v_level - tr.envelope)
             * (1.0 - (-h / if v_level > tr.envelope { 0.022 } else { 0.15 }).exp());
@@ -554,7 +557,9 @@ impl DotScope {
             * (1.0 - (-h / if v_level > tr.glow_body { 0.15 } else { 0.7 }).exp());
         let swell = 0.8 * (tr.glow_spring - 0.25).max(0.0) + 0.04 * v.kick.max(-0.5);
         tr.glow = (swell.max(0.0) + 0.42 * tr.glow_body + 0.2 * v.energy).min(1.15);
-        tr.carrier = (tr.carrier + h * DS_TAU * (0.14 + 0.22 * v.energy.max(0.0))) % DS_TAU;
+        // Carrier travel is voice-driven: near-frozen in silence (the
+        // amplitude is 0 there anyway), gliding while speaking.
+        tr.carrier = (tr.carrier + h * DS_TAU * (0.04 + 0.30 * v.energy.max(0.0))) % DS_TAU;
         let go = 0.6 + 1.1 * (tr.envelope * 1.6).min(1.0);
         let mut mean = 0.0f32;
         for c in 0..4 {
@@ -594,71 +599,56 @@ impl DotScope {
         }
         let samples = (cols - 1) * 3 + 1;
         let mid = (rows - 1) as f32 / 2.0;
-        let half = (mid - 0.55).max(0.5);
-        // Stay strictly inside the interior grid rows: the outer rows stay
-        // dark so a wave crest can never touch (let alone leave) the pill.
+        // Crests reach the second-outermost rows (measured ±4 of ±5 on the
+        // 11-row phone grid) but never the outer rows themselves, so the
+        // wave stays strictly inside the grid — and the grid is inset
+        // inside the pill — at any level.
         let bound = (mid - 1.05).max(0.5);
-        // OpenCode rest helix: breathes on a 5.5 s sine even in silence
-        // (the amplitude term vanishes; a faint braid remains).
-        let breath = 0.5 + 0.5 * (self.time * DS_TAU / 5.5).sin();
         let origin_x = ((width - cols as f32 * pitch) / 2.0).max(0.0);
         let grid_w = cols as f32 * pitch;
         let left_inset = origin_x;
         let right_inset = (width - origin_x - grid_w).max(0.0);
         let flatten = width * 0.115;
         // OpenCode's geometry constants are dp on a ~360dp-wide bar;
-        // scale distances by width/360 so scroll timing and reach match
-        // proportionally on our 200px pill (unscaled: ~2x too fast).
+        // scale distances by width/360 so scroll timing matches
+        // proportionally on our ~224px pill.
         let gs = (width / 360.0).max(0.05);
-        for ti in 0..2 {
-            let sign = if ti == 0 { 1.0f32 } else { -1.0f32 };
+        // ONE trace (index 0). The phone capture shows a single dotted
+        // sine-ish trace; an earlier build screen-blended two mirrored
+        // traces plus lane separation, which read as a bright glowing
+        // braid — especially wrong because that braid also waved in
+        // silence. Now: amplitude follows the voice envelope ONLY, so
+        // silence (a→0) is a perfectly flat centre row, and speech is
+        // one crisp trace. Ends taper flat+dim over `flatten` at both
+        // sides (the trace enters/exits along the centre line).
+        for ti in 0..1 {
             let tr = &self.traces[ti];
-            // Rest helix: OpenCode's 0.55–0.9 rows are on a ~13-row grid
-            // (half≈5.45) ≈ 10–16% of half. Express relative to OUR half
-            // (scaled by live calm) or the idle braid looms 2x too large.
-            let rest = half * (0.07 + 0.06 * breath) * (0.4 + 0.6 * tr.live);
-            // Two distinct travelling wave lanes (OpenCode's dual voice
-            // traces): at rest they sit clearly apart as two parallel
-            // ribbons; on louder speech they drift closer and occasionally
-            // braid/cross, so you see two waves "sometimes" instead of one
-            // symmetric mirror blob.
-            let lane_dir = if ti == 0 { -1.0f32 } else { 1.0f32 };
-            let carrier_off = if ti == 0 { 0.0f32 } else { 1.35 };
-            let lag = if ti == 0 { 0.0f32 } else { 0.045 };
             let mut avals = vec![0.0f32; samples];
             for s in 0..samples {
                 let x = origin_x + (s as f32 / 3.0 + 0.5) * pitch;
                 let xn = x / width.max(1.0);
-                let own = if ti == 0 { x } else { width - x };
                 let ends = ds_smoothstep(left_inset, left_inset + flatten, x)
                     .min(ds_smoothstep(right_inset, right_inset + flatten, width - x));
-                let reach = 1.0 - 0.8 * ds_smoothstep(100.0 * gs, width - 16.0, own);
-                let delay = ((own - 50.0 * gs).max(0.0)) / (430.0 * gs) + lag;
-                let a = tr.past(delay, 0);
+                let taper = 0.25 + 0.75 * ends;
+                let delay = ((x - 50.0 * gs).max(0.0)) / (430.0 * gs);
+                let a = tr.past(delay, 0).max(0.0);
                 avals[s] = a;
                 let mut spread = 0.0f32;
                 for c in 0..4 {
                     spread += tr.past(delay, 1 + c)
                         * (DS_TAU * DS_SPATIAL[c] * xn - tr.phases[c]).sin();
                 }
-                let helix = (rest + half * 0.78 * a * reach)
-                    * (DS_TAU * 2.35 * xn - tr.carrier - carrier_off).sin();
-                let y_rel = ((helix + half * 0.68 * spread * reach) / half).tanh();
-                // Two traces sit close together in silence and gain a bit of
-                // separation under speech, while their 0.72-bound undulation
-                // makes them cross/overlap like OpenCode's dual wave loops.
-                // The tanh bounds the sum so every crest stays inside the
-                // interior grid rows and never touches the pill edge.
-                let sep = (0.12 + 0.26 * a.min(1.0)) * ends;
-                let frac = (lane_dir * sep - sign * 1.02 * y_rel * ends) / 1.0;
-                self.ys[ti][s] = mid + frac.tanh() * bound;
+                let carrier = (DS_TAU * 2.35 * xn - tr.carrier).sin();
+                // tanh bounds the sum: crests flatten slightly (as the
+                // dot-snapped phone trace does) instead of clipping.
+                let raw = (0.85 * a * carrier + 0.68 * spread) * taper;
+                self.ys[ti][s] = mid + raw.tanh() * bound;
             }
-            // Brightness pass with OpenCode dwell smoothing: steep beam
-            // slopes dim (lingering falls), so strokes read continuous
-            // and subtle instead of flickery.
+            // Brightness: floor 0.55 at silence (centre row ~half-bright
+            // grey, as measured ~150/255 over the bar) rising to full by
+            // a≈0.45; ends dim to 30%; steep slopes dim a touch (dwell).
             for s in 0..samples {
                 let x = origin_x + (s as f32 / 3.0 + 0.5) * pitch;
-                let own = if ti == 0 { x } else { width - x };
                 let ends = ds_smoothstep(left_inset, left_inset + flatten, x)
                     .min(ds_smoothstep(right_inset, right_inset + flatten, width - x));
                 let a = avals[s];
@@ -666,21 +656,18 @@ impl DotScope {
                 let s_next = (s + 1).min(samples - 1);
                 let slope = (self.ys[ti][s_next] - self.ys[ti][s_prev]) * 0.5;
                 let lingering = 1.0 / (1.0 + 0.22 * slope * slope).sqrt();
-                self.bright[ti][s] = (0.3 + 0.7 * (a * 1.8).min(1.0))
-                    * (0.3 + 0.7 * (1.0 - ds_smoothstep(110.0 * gs, width - 6.0, own)))
-                    * (0.45 + 0.55 * ends)
-                    * (0.55 + 0.45 * tr.live)
-                    * (0.45 + 0.55 * lingering);
+                self.bright[ti][s] = (0.55 + 0.45 * (a * 2.2).min(1.0))
+                    * (0.30 + 0.70 * ends)
+                    * (0.60 + 0.40 * lingering);
             }
         }
-        // Rasterize per trace, screen-blend, then phosphor persistence.
+        // Rasterize the single trace, then a SHORT phosphor head only
+        // (the phone trace is crisp 1-dot wide; a 0.6 s tail screen-
+        // blended behind it was most of the old "glow").
         let dx = 1.0f32 / 3.0;
-        let head_keep = (-dt.max(0.001) / 0.15).exp();
-        let tail_keep = (-dt.max(0.001) / 0.6).exp();
+        let head_keep = (-dt.max(0.001) / 0.12).exp();
+        let tail_keep = (-dt.max(0.001) / 0.30).exp();
         let mut out = vec![0.0f32; cols * rows];
-        let screen = |a: f32, b: f32| -> f32 {
-            1.0 - (1.0 - a.clamp(0.0, 1.0)) * (1.0 - b.clamp(0.0, 1.0))
-        };
         // Per-dot colouring, ported from OpenCode's DotScope fragment shader
         // (dark theme, dictation): both traces render in the "you" warm
         // pearl; the core whitens with P²·1.1·freshness; the alpha rides a
@@ -696,7 +683,7 @@ impl DotScope {
         for i in 0..cols {
             let mut inst = [vec![0.0f32; rows], vec![0.0f32; rows]];
             let mut core = [vec![0.0f32; rows], vec![0.0f32; rows]];
-            for ti in 0..2 {
+            for ti in 0..1 {
                 let s0 = ((i as isize - 3) * 3).max(0) as usize;
                 let s1 = ((i + 3) * 3).min(samples - 1);
                 let mut distances = vec![1e9f32; rows];
@@ -722,19 +709,22 @@ impl DotScope {
                 for j in 0..rows {
                     let best = distances[j];
                     let bright = self.bright[ti][nearest[j]];
-                    let on_beam = (-best / 0.25).exp();
+                    // Beam ≈1 row wide: core falls off over ~0.6 row,
+                    // plus a modest halo so a trace between two rows
+                    // lights both (the phone trace reads 1–2 dots thick).
+                    let on_beam = (-best / 0.35).exp();
                     inst[ti][j] =
-                        (on_beam + 0.5 * (-best.sqrt() / 0.8).exp()).min(1.2) * bright;
+                        (on_beam + 0.35 * (-best.sqrt() / 0.65).exp()).min(1.2) * bright;
                     core[ti][j] = on_beam * bright;
                 }
             }
             for j in 0..rows {
                 let m = j * cols + i;
-                let instant = screen(inst[0][j], inst[1][j]);
-                let core_b = screen(core[0][j], core[1][j]);
+                let instant = inst[0][j];
+                let core_b = core[0][j];
                 self.head_f[m] = (self.head_f[m] * head_keep).max(core_b);
                 self.tail_f[m] = (self.tail_f[m] * tail_keep).max(core_b);
-                let light = instant.max(self.head_f[m].max(0.55 * self.tail_f[m]));
+                let light = instant.max(self.head_f[m].max(0.35 * self.tail_f[m]));
                 out[m] = light;
                 // ── exact OpenCode shader colour + alpha for this dot ──
                 let p = light.clamp(1e-5, 1.0);
@@ -742,15 +732,22 @@ impl DotScope {
                 // vs. its afterglow trail (1 on the beam, →0 in the tail).
                 let fresh = (instant / light.max(1e-4)).clamp(0.0, 1.0);
                 let yn = (((j as f32 + 0.5) * pitch) - bar_r).abs() / bar_r;
-                // Faint unlit grid, dimmed 30% toward the top/bottom rows.
+                let cx = origin_x + i as f32 * pitch;
+                // Faint unlit grid: dimmed toward top/bottom rows AND
+                // faded at the left/right ends (the phone grid is an
+                // elliptical patch, brightest at centre, ~invisible at
+                // its edges — in silence that + the flat centre row is
+                // ALL that shows).
+                let xfade = ds_smoothstep(left_inset, left_inset + flatten, cx)
+                    .min(ds_smoothstep(left_inset, left_inset + flatten, width - cx));
                 let a0 = 0.06
                     * (1.0 - 0.7 * ds_smoothstep(0.35, 0.95, yn))
+                    * (0.30 + 0.70 * xfade)
                     * (0.5 + 0.5 * live);
                 // dark theme alpha = a0 + (0.96-a0)·P^(0.9·mix(1.4,1,fresh))
                 // Mask to the pill's capsule shape: dots near the rounded
                 // ends/top/bottom fade to zero so nothing ever paints outside
                 // the visible pill (Slint clips the rectangle too).
-                let cx = origin_x + i as f32 * pitch;
                 let cy = (height - rows as f32 * pitch) / 2.0 + j as f32 * pitch;
                 let cap_r = (height * 0.5).max(1.0);
                 let straight = (width * 0.5 - cap_r).max(0.0);
@@ -6795,7 +6792,7 @@ fn dock_hop(
     // ticker advances the 240 Hz sim and publishes the dots.
     let dot_scope = Arc::new(Mutex::new(DotScope::new()));
     let dot_level = Arc::new(Mutex::new(0.0f32));
-    let dot_geom = Arc::new(Mutex::new((200.0f32, 58usize, 9usize, 3.0f32, 54.0f32)));
+    let dot_geom = Arc::new(Mutex::new((200.0f32, 58usize, 9usize, 3.3f32, 54.0f32)));
     let dot_active = Arc::new(AtomicBool::new(false));
     let mut tick: u32 = 0;
     let mut prev_transcribing = false;
@@ -10639,10 +10636,12 @@ fn dock_hop(
                     let vert = *mlock(&vertical_timer);
                     // Recording pill height: 54px bottom / 34px side dock.
                     // Keep a generous dark margin all around the dot grid
-                    // (11 rows = 33px in 54px; 5 rows = 15px in 34px) so the
-                    // dual-wave lines always stay comfortably inside the pill.
+                    // (11 rows = 36px in 54px; 5 rows = 17px in 34px) so the
+                    // wave always stays comfortably inside the pill. Pitch
+                    // 3.3px (was 3.0): slightly larger on desktop, as the
+                    // phone-sized 3px grid read cramped/bright.
                     let pill_h = if vert { 34.0f32 } else { 54.0f32 };
-                    let pitch = 3.0f32;
+                    let pitch = 3.3f32;
                     let cols = (((w - 26.0) / pitch).floor() as usize).clamp(20, 72);
                     let mut rows = (((pill_h - 16.0) / pitch).floor() as usize);
                     if rows % 2 == 0 {
@@ -13958,7 +13957,32 @@ mod dotscope_tests {
     }
 
     #[test]
-    fn dual_waves_occupy_two_separate_lanes_inside_the_pill() {
+    fn silence_is_a_flat_centre_row_only() {
+        // Measured OpenCode silence: NO displacement — only the centre
+        // row lit (dim grey), every other row at unlit-grid darkness.
+        let (cols, rows) = (65usize, 11usize);
+        let mut ds = DotScope::new();
+        for _ in 0..60 {
+            ds.advance(1.0 / 30.0, 0.0);
+        }
+        let (field, _colors) = ds.render(cols, rows, 224.0, 54.0, 3.3, 1.0 / 30.0);
+        let mid = rows / 2;
+        let centre: Vec<f32> = (8..cols - 8).map(|i| field[mid * cols + i]).collect();
+        let centre_mean = centre.iter().sum::<f32>() / centre.len() as f32;
+        assert!(centre_mean > 0.25, "silent centre row lit but dim, mean={centre_mean}");
+        for j in 0..rows {
+            if j == mid {
+                continue;
+            }
+            let m = (8..cols - 8)
+                .map(|i| field[j * cols + i])
+                .fold(0.0f32, f32::max);
+            assert!(m < 0.25, "silence must be flat: row {j} lit at {m}");
+        }
+    }
+
+    #[test]
+    fn single_wave_traverses_upper_and_lower_lanes_inside_the_pill() {
         // 224x54 recording stage: 65 cols x 11 rows at 3px pitch (33px grid,
         // generous top/bottom air inside the 54px pill).
         let (cols, rows) = (65usize, 11usize);
@@ -13985,8 +14009,10 @@ mod dotscope_tests {
                 }
             }
         }
-        assert!(upper > 30, "upper wave lane missing (upper={upper})");
-        assert!(lower > 30, "lower wave lane missing (lower={lower})");
+        // Single trace (was dual): ~49 interior columns, crossings sit in
+        // the middle row, so each lane sees roughly a third of them.
+        assert!(upper > 20, "upper wave lane missing (upper={upper})");
+        assert!(lower > 20, "lower wave lane missing (lower={lower})");
         assert!(
             upper + lower > middle,
             "waves traverse upper and lower lanes: upper={upper} lower={lower} middle={middle}"
@@ -14034,6 +14060,7 @@ mod dotscope_tests {
             }
         }
     }
+
 }
 
 #[cfg(test)]

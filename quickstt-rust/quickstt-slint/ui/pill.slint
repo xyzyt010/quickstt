@@ -44,7 +44,7 @@ component UpperPill inherits Rectangle {
     width: upper_w * 1px;
     height: pill-height;
     border-radius: pill-height / 2;
-    // Recording gets a subtle elevated dark stage for the two wave lanes;
+    // Recording gets a subtle elevated dark stage for the wave trace;
     // every other phase stays pitch black, matching the mini capsule.
     background: phase == 1 ? #0A0B10 : #000000;
     opacity: pill_opacity;
@@ -93,15 +93,17 @@ component UpperPill inherits Rectangle {
             // (·freshness), a power-curve alpha over a fainter-unlit grid
             // with dimmer afterglow trails. `dot_colors[idx]` already
             // carries the final RGBA (alpha included) — paint it as-is.
-            // Size still grows with signal (0.6→0.93× pitch; OpenCode is
-            // 0.5→0.84×, nudged up ~15% for a chunkier, easier read).
-            width: (1.9 + 1.1 * min(1.0, v)) * 1px;
-            height: (1.9 + 1.1 * min(1.0, v)) * 1px;
-            border-radius: (0.95 + 0.55 * min(1.0, v)) * 1px;
-            // 3.0px pitch (mirrors Rust), centred (the stop square lives on
+            // Size grows with signal but stays below pitch so bright
+            // dots never merge into a glowing bar: unlit ≈0.41× pitch,
+            // lit ≈0.70× (measured on the phone: ~3px/7px unlit,
+            // ~5px/7px on the trace). Was 1.9→3.0px at 3px pitch = solid.
+            width: (1.35 + 0.95 * min(1.0, v)) * 1px;
+            height: (1.35 + 0.95 * min(1.0, v)) * 1px;
+            border-radius: (0.675 + 0.475 * min(1.0, v)) * 1px;
+            // 3.3px pitch (mirrors Rust), centred (the stop square lives on
             // the separate mini island, not in this pill).
-            x: (parent.width - dot_cols * 3.0px) / 2 + mod(idx, dot_cols) * 3.0px - (0.95 + 0.55 * min(1.0, v)) * 1px;
-            y: (parent.height - dot_rows * 3.0px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 3.0px - (0.95 + 0.55 * min(1.0, v)) * 1px;
+            x: (parent.width - dot_cols * 3.3px) / 2 + mod(idx, dot_cols) * 3.3px - (0.675 + 0.475 * min(1.0, v)) * 1px;
+            y: (parent.height - dot_rows * 3.3px) / 2 + (idx - mod(idx, dot_cols)) / dot_cols * 3.3px - (0.675 + 0.475 * min(1.0, v)) * 1px;
             background: dot_colors[idx];
         }
     }
@@ -357,7 +359,7 @@ export component PillWidget inherits Window {
         border-color: #6E7684;
     }
 
-    // ── expanded bottom pair (240x104): 54px dual-wave status pill above,
+    // ── expanded bottom pair (240x104): 54px DotScope status pill above,
     // 10px air, 32px mic capsule below at the dock edge.
     if expanded && !vertical: Rectangle {
         x: (win_w - 240px) / 2 + slide_px * 1px;
