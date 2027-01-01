@@ -126,6 +126,18 @@ pub struct AppState {
     /// older epoch drop their result instead of delivering it late into a
     /// newer turn (stale text pasted into the wrong window).
     pub transcribe_epoch: u64,
+    /// Utterance ordering: each dispatched segment/flush takes the next
+    /// `utterance_seq_next`; results run on their own threads and finish
+    /// in arbitrary order (a short final sentence beats four long ones),
+    /// so they are APPLIED (buffer append + history) strictly in seq
+    /// order via `utterance_holdback`. Without this the pasted turn read
+    /// "sentence 5, sentence 1, sentence 2, ..." — the model was fine,
+    /// the app appended completion-order.
+    pub utterance_seq_next: u64,
+    /// Next seq allowed to apply; advances as the holdback drains.
+    pub utterance_seq_apply: u64,
+    /// Results that finished before their predecessors, keyed by seq.
+    pub utterance_holdback: std::collections::HashMap<u64, PendingUtterance>,
     /// Dashboard provider filter ("Local" / "Groq" / "OpenAI" / "DeepGram").
     /// Filters the Model dropdown. Default "Local"; follows the provider of
     /// the active model when the user picks one.
@@ -263,6 +275,9 @@ impl AppState {
             history_push_ms: 0,
             pending_transcribes: 0,
             transcribe_epoch: 0,
+            utterance_seq_next: 0,
+            utterance_seq_apply: 0,
+            utterance_holdback: std::collections::HashMap::new(),
             active_provider: "Local".to_string(),
             last_by_provider: std::collections::HashMap::new(),
             connect_for: String::new(),
@@ -309,6 +324,16 @@ impl AppState {
     }
 }
 
+/// One finished transcription awaiting in-order application (see
+/// `AppState::utterance_holdback`).
+#[derive(Clone, Debug)]
+pub struct PendingUtterance {
+    pub text: String,
+    pub wav_path: std::path::PathBuf,
+    pub model: String,
+    pub word_times: Vec<(String, f32, f32)>,
+}
+
 #[derive(Debug)]
 pub enum OrchestratorCommand {
     StartListening,
@@ -323,8 +348,10 @@ pub enum OrchestratorCommand {
     /// [`OrchestratorCommand::TextRecognized`] plus dashboard-history
     /// recording (text + audio copy). Sent by the transcribe threads on
     /// success (even for ghost-filtered empty results — the handler gates
-    /// on non-empty text, so nothing extra is stored).
-    UtteranceTranscribed { text: String, wav_path: std::path::PathBuf, model: String, word_times: Vec<(String, f32, f32)> },
+    /// on non-empty text, so nothing extra is stored). `seq` is the
+    /// dispatch order; the handler applies results strictly in seq order
+    /// (see `utterance_holdback`) so a turn pastes in spoken order.
+    UtteranceTranscribed { seq: u64, text: String, wav_path: std::path::PathBuf, model: String, word_times: Vec<(String, f32, f32)> },
     PartialText(String),
     /// Watchdog: the transcription engine stopped responding (hung load or
     /// dead helper). Unstick the turn so the widget never sits in
@@ -848,12 +875,16 @@ fn flush_pending_utterance(
         }
     };
     // Mark transcribing instantly so the pill swaps mic->spinner with no delay.
-    let transcribe_epoch = {
+    // Take the next utterance seq HERE (dispatch = spoken order): the
+    // result threads finish in arbitrary order and are applied by seq.
+    let (transcribe_epoch, utterance_seq) = {
         let mut s = state.lock().unwrap();
         s.mode = AppMode::Transcribing;
         s.status_message = "Transcribing…".into();
         s.pending_transcribes = s.pending_transcribes.saturating_add(1);
-        s.transcribe_epoch
+        let seq = s.utterance_seq_next;
+        s.utterance_seq_next += 1;
+        (s.transcribe_epoch, seq)
     };
     let tx_clone = tx_cmd.clone();
     let state_err = Arc::clone(state);
@@ -918,6 +949,7 @@ fn flush_pending_utterance(
                         crate::models::engine::take_word_times(&wav_path);
                     if tx_clone
                         .try_send(OrchestratorCommand::UtteranceTranscribed {
+                            seq: utterance_seq,
                             text: text.clone(),
                             wav_path: wav_path.clone(),
                             model: descriptor.name.clone(),
@@ -931,6 +963,7 @@ fn flush_pending_utterance(
                         if let Ok(mut s) = state_err.lock() {
                             apply_utterance_direct(
                                 &mut s,
+                                utterance_seq,
                                 &text,
                                 &wav_path.to_string_lossy(),
                                 &descriptor.name,
@@ -954,10 +987,22 @@ fn flush_pending_utterance(
                         })
                         .unwrap_or(true);
                     if epoch_current {
-                        if let Ok(mut s) = state_err.lock() {
-                            s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
+                        // Complete this seq slot with an empty result (the
+                        // handler decrements pending + releases holdback):
+                        // a failed segment must never wedge later sentences
+                        // behind its missing seq.
+                        let empty = OrchestratorCommand::UtteranceTranscribed {
+                            seq: utterance_seq,
+                            text: String::new(),
+                            wav_path: wav_path.clone(),
+                            model: descriptor.name.clone(),
+                            word_times: Vec::new(),
+                        };
+                        if tx_clone.try_send(empty).is_err() {
+                            if let Ok(mut s) = state_err.lock() {
+                                apply_utterance_direct(&mut s, utterance_seq, "", "", "", Vec::new());
+                            }
                         }
-                        let _ = tx_clone.try_send(OrchestratorCommand::TextRecognized(String::new()));
                     }
                 }
             }
@@ -1029,35 +1074,72 @@ fn input_saturated(ctrl: &AudioControlState) -> bool {
 /// "Transcribing…" forever (the pill never collapses, the text is never
 /// pasted, and only the 150 s watchdog ever clears it). Doing the bookkeeping
 /// here means the turn always completes, however the send failed.
+/// Insert a finished utterance into the holdback and drain everything
+/// that is now unblocked, in dispatch (seq) order. A seq below
+/// `utterance_seq_apply` is stale (its epoch was aborted/reset) and is
+/// dropped. Callers apply the returned items in order — buffer append
+/// and history both happen only here, never on arrival.
+fn insert_utterance_in_order(
+    s: &mut AppState,
+    seq: u64,
+    item: PendingUtterance,
+) -> Vec<PendingUtterance> {
+    if seq < s.utterance_seq_apply {
+        return Vec::new();
+    }
+    s.utterance_holdback.insert(seq, item);
+    let mut ready = Vec::new();
+    while let Some(it) = s.utterance_holdback.remove(&s.utterance_seq_apply) {
+        s.utterance_seq_apply += 1;
+        ready.push(it);
+    }
+    ready
+}
+
 #[cfg(feature = "audio-capture")]
 fn apply_utterance_direct(
     s: &mut AppState,
+    seq: u64,
     text: &str,
     wav_path: &str,
     model: &str,
     word_times: Vec<(String, f32, f32)>,
 ) {
     s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
-    let _ = apply_recognized_text(s, text.to_string());
-    let norm = text.trim().to_lowercase();
-    #[cfg(feature = "audio-capture")]
-    let ghost = is_ghost_singleton(&norm);
-    #[cfg(not(feature = "audio-capture"))]
-    let ghost = false;
-    if !norm.is_empty() && !ghost && s.settings.history_enabled {
-        let pushed = crate::history::push_turn(
-            &mut s.history,
-            text.trim().to_string(),
-            Some(std::path::Path::new(wav_path)),
-            model,
+    // Same in-order rule as the command-loop handler: this fallback must
+    // not let a fast finisher jump the queue either.
+    let ready = insert_utterance_in_order(
+        s,
+        seq,
+        PendingUtterance {
+            text: text.to_string(),
+            wav_path: std::path::PathBuf::from(wav_path),
+            model: model.to_string(),
             word_times,
-        );
-        if pushed {
-            s.history_seq += 1;
-            s.history_push_ms = s.history.first().map(|h| h.created_ms).unwrap_or(0);
+        },
+    );
+    for it in ready {
+        let _ = apply_recognized_text(s, it.text.clone());
+        let norm = it.text.trim().to_lowercase();
+        #[cfg(feature = "audio-capture")]
+        let ghost = is_ghost_singleton(&norm);
+        #[cfg(not(feature = "audio-capture"))]
+        let ghost = false;
+        if !norm.is_empty() && !ghost && s.settings.history_enabled {
+            let pushed = crate::history::push_turn(
+                &mut s.history,
+                it.text.trim().to_string(),
+                Some(&it.wav_path),
+                &it.model,
+                it.word_times,
+            );
+            if pushed {
+                s.history_seq += 1;
+                s.history_push_ms = s.history.first().map(|h| h.created_ms).unwrap_or(0);
+            }
         }
+        info!("Recognized (direct, command loop bypassed): {}", it.text.trim());
     }
-    info!("Recognized (direct, command loop bypassed): {}", text.trim());
 }
 
 #[cfg(feature = "audio-capture")]
@@ -1231,11 +1313,14 @@ fn process_audio_chunk(
         };
 
         // Transcription runs in a one-shot thread so we don't block the audio
-        // loop for the multi-second inference.
-        let transcribe_epoch = {
+        // loop for the multi-second inference. Take the next utterance
+        // seq at dispatch (spoken order); results apply in seq order.
+        let (transcribe_epoch, utterance_seq) = {
             let mut s = state.lock().unwrap();
             s.pending_transcribes = s.pending_transcribes.saturating_add(1);
-            s.transcribe_epoch
+            let seq = s.utterance_seq_next;
+            s.utterance_seq_next += 1;
+            (s.transcribe_epoch, seq)
         };
         let tx_clone = tx_cmd.clone();
         let wav_clone = wav_path.clone();
@@ -1305,6 +1390,7 @@ fn process_audio_chunk(
                             crate::models::engine::take_word_times(&wav_clone);
                         if tx_clone
                             .try_send(OrchestratorCommand::UtteranceTranscribed {
+                                seq: utterance_seq,
                                 text: text.clone(),
                                 wav_path: wav_clone.clone(),
                                 model: descriptor.name.clone(),
@@ -1317,6 +1403,7 @@ fn process_audio_chunk(
                             if let Ok(mut s) = state_err.lock() {
                                 apply_utterance_direct(
                                     &mut s,
+                                    utterance_seq,
                                     &text,
                                     &wav_clone.to_string_lossy(),
                                     &descriptor.name,
@@ -1334,12 +1421,28 @@ fn process_audio_chunk(
                             .map(|s| s.transcribe_epoch == transcribe_epoch)
                             .unwrap_or(true);
                         if epoch_current {
-                            if let Ok(mut s) = state_err.lock() {
-                                s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
+                            // Complete this seq slot empty (handler releases
+                            // the holdback) so later sentences never wedge
+                            // behind a failed segment's missing seq.
+                            let empty = OrchestratorCommand::UtteranceTranscribed {
+                                seq: utterance_seq,
+                                text: String::new(),
+                                wav_path: wav_clone.clone(),
+                                model: descriptor.name.clone(),
+                                word_times: Vec::new(),
+                            };
+                            if tx_clone.try_send(empty).is_err() {
+                                if let Ok(mut s) = state_err.lock() {
+                                    apply_utterance_direct(
+                                        &mut s,
+                                        utterance_seq,
+                                        "",
+                                        "",
+                                        "",
+                                        Vec::new(),
+                                    );
+                                }
                             }
-                            let _ = tx_clone.try_send(OrchestratorCommand::TextRecognized(
-                                String::new(),
-                            ));
                         }
                     }
                 }
@@ -1917,7 +2020,7 @@ impl AppOrchestrator {
                         continue;
                     }
                 }
-                OrchestratorCommand::UtteranceTranscribed { text, wav_path, model, word_times } => {
+                OrchestratorCommand::UtteranceTranscribed { seq, text, wav_path, model, word_times } => {
                     // Disfluency cleanup now runs ONCE at the final phase in
                     // the UI loop (after the user releases Ctrl+Space or stops
                     // transcription and all STT segments have completed).
@@ -1936,24 +2039,54 @@ impl AppOrchestrator {
                             crate::models::disfluency::ensure_download(Arc::clone(&state), engine);
                         }
                     }
-                    let (consumed, sleepword_hit, kept_for_hist, hist_word_times) = {
+                    // Apply STRICTLY in dispatch order: this result may have
+                    // finished before earlier sentences (short last segment
+                    // vs long ones) — hold it in the holdback until its
+                    // predecessors land, then drain in order. `pending`
+                    // still decrements on arrival, so the turn only reads
+                    // settled once every seq has arrived AND drained.
+                    struct ReadyUtterance {
+                        kept_for_hist: String,
+                        wav_path: std::path::PathBuf,
+                        model: String,
+                        hist_word_times: Vec<(String, f32, f32)>,
+                        consumed: bool,
+                    }
+                    let (ready_items, sleepword_hit) = {
                         let mut s = state.lock().unwrap();
                         s.pending_transcribes = s.pending_transcribes.saturating_sub(1);
-                        let active_sw = if s.assistant_mode_active {
-                            s.settings.agent_sleepword.clone()
-                        } else {
-                            s.settings.stt_sleepword.clone()
-                        };
-                        let (kept, _) = apply_sleepword_truncation(&text, &active_sw);
-                        // Word timings only align when the recorded text is
-                        // the untouched engine output (no sleepword cut).
-                        let hist_word_times = if kept.trim() == text.trim() {
-                            word_times.clone()
-                        } else {
-                            Vec::new()
-                        };
-                        let (c, hit) = apply_recognized_text(&mut s, text);
-                        (c, hit, kept, hist_word_times)
+                        let drained = insert_utterance_in_order(
+                            &mut s,
+                            seq,
+                            PendingUtterance { text, wav_path, model, word_times },
+                        );
+                        let mut items = Vec::new();
+                        let mut hit_any = false;
+                        for it in drained {
+                            let active_sw = if s.assistant_mode_active {
+                                s.settings.agent_sleepword.clone()
+                            } else {
+                                s.settings.stt_sleepword.clone()
+                            };
+                            let (kept, _) = apply_sleepword_truncation(&it.text, &active_sw);
+                            // Word timings only align when the recorded text is
+                            // the untouched engine output (no sleepword cut).
+                            let hist_word_times = if kept.trim() == it.text.trim() {
+                                it.word_times.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            let (c, hit) = apply_recognized_text(&mut s, it.text);
+                            hit_any |= hit;
+                            items.push(ReadyUtterance {
+                                kept_for_hist: kept,
+                                wav_path: it.wav_path,
+                                model: it.model,
+                                hist_word_times,
+                                consumed: c,
+                            });
+                        }
+                        (items, hit_any)
                     };
                     if sleepword_hit {
                         #[cfg(feature = "audio-capture")]
@@ -1970,33 +2103,35 @@ impl AppOrchestrator {
                             let _ = audio_control_tx.send(AudioControlCommand::Close);
                         }
                     }
-                    if consumed {
-                        continue;
-                    }
-                    let norm = kept_for_hist.trim().to_lowercase();
-                    #[cfg(feature = "audio-capture")]
-                    let is_ghost = !norm.is_empty() && is_ghost_singleton(&norm);
-                    #[cfg(not(feature = "audio-capture"))]
-                    let is_ghost = false;
-                    if !norm.is_empty() {
-                        let mut s = state.lock().unwrap();
-                        if !is_ghost && s.settings.history_enabled {
-                            if crate::history::push_turn(
-                                &mut s.history,
-                                kept_for_hist.trim().to_string(),
-                                Some(&wav_path),
-                                &model,
-                                hist_word_times,
-                            ) {
-                                s.history_seq += 1;
-                                s.history_push_ms = s
-                                    .history
-                                    .first()
-                                    .map(|h| h.created_ms)
-                                    .unwrap_or(0);
+                    for item in ready_items {
+                        if item.consumed {
+                            continue;
+                        }
+                        let norm = item.kept_for_hist.trim().to_lowercase();
+                        #[cfg(feature = "audio-capture")]
+                        let is_ghost = !norm.is_empty() && is_ghost_singleton(&norm);
+                        #[cfg(not(feature = "audio-capture"))]
+                        let is_ghost = false;
+                        if !norm.is_empty() {
+                            let mut s = state.lock().unwrap();
+                            if !is_ghost && s.settings.history_enabled {
+                                if crate::history::push_turn(
+                                    &mut s.history,
+                                    item.kept_for_hist.trim().to_string(),
+                                    Some(&item.wav_path),
+                                    &item.model,
+                                    item.hist_word_times,
+                                ) {
+                                    s.history_seq += 1;
+                                    s.history_push_ms = s
+                                        .history
+                                        .first()
+                                        .map(|h| h.created_ms)
+                                        .unwrap_or(0);
+                                }
+                            } else {
+                                s.history_push_ms = 0;
                             }
-                        } else {
-                            s.history_push_ms = 0;
                         }
                     }
                 }
@@ -2058,6 +2193,11 @@ impl AppOrchestrator {
                     // drops the result rather than pasting stale text into
                     // whatever turn/window is current by then.
                     s.transcribe_epoch = s.transcribe_epoch.wrapping_add(1);
+                    // Abandon the reorder holdback with the epoch: every
+                    // outstanding seq is skipped so the next turn starts
+                    // clean (late arrivals carry seq < apply and drop).
+                    s.utterance_holdback.clear();
+                    s.utterance_seq_apply = s.utterance_seq_next;
                     s.closing_audio
                         .store(false, std::sync::atomic::Ordering::Release);
                     if s.mode == AppMode::Transcribing {
@@ -3836,6 +3976,8 @@ mod ghost_tests {
 #[cfg(test)]
 mod sleepword_tests {
     use super::apply_sleepword_truncation;
+    use super::{insert_utterance_in_order, AppState, PendingUtterance};
+    use crate::settings::Settings;
 
     #[test]
     fn sleepword_single_word_cuts_and_discards_rest() {
@@ -3869,5 +4011,58 @@ mod sleepword_tests {
         let (kept, hit) = apply_sleepword_truncation("over and out", "over");
         assert!(hit);
         assert!(kept.is_empty());
+    }
+
+    fn pending(text: &str) -> PendingUtterance {
+        PendingUtterance {
+            text: text.to_string(),
+            wav_path: std::path::PathBuf::new(),
+            model: String::new(),
+            word_times: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn utterances_apply_in_dispatch_order_not_completion_order() {
+        // The reported bug: sentence 5 (short) finishes FIRST and used to
+        // be appended/pasted before sentences 1–4. Results must apply in
+        // seq order regardless of arrival order.
+        let mut s = AppState::new(Settings::default());
+        // seqs 4,2 arrive before their predecessors: nothing applies yet.
+        assert!(insert_utterance_in_order(&mut s, 4, pending("sentence five")).is_empty());
+        assert!(insert_utterance_in_order(&mut s, 2, pending("sentence three")).is_empty());
+        // seq 0 unblocks only itself.
+        let ready = insert_utterance_in_order(&mut s, 0, pending("sentence one"));
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].text, "sentence one");
+        // seq 1 unblocks 1 then the held 2.
+        let ready = insert_utterance_in_order(&mut s, 1, pending("sentence two"));
+        let texts: Vec<&str> = ready.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["sentence two", "sentence three"]);
+        // seq 3 unblocks 3 then the held 4.
+        assert!(insert_utterance_in_order(&mut s, 3, pending("sentence four"))
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            == ["sentence four", "sentence five"]);
+        assert_eq!(s.utterance_seq_apply, 5);
+        assert!(s.utterance_holdback.is_empty());
+    }
+
+    #[test]
+    fn stale_seq_after_abort_reset_is_dropped() {
+        let mut s = AppState::new(Settings::default());
+        assert!(insert_utterance_in_order(&mut s, 1, pending("held")).is_empty());
+        // AbortTranscribe reset: skip every outstanding seq (0 and 1 were
+        // dispatched, so next is already 2 when the reset runs).
+        s.utterance_seq_next = 2;
+        s.utterance_holdback.clear();
+        s.utterance_seq_apply = s.utterance_seq_next;
+        // A late arrival from the aborted epoch (seq 1) must not apply.
+        assert!(insert_utterance_in_order(&mut s, 1, pending("late")).is_empty());
+        // The next turn's first utterance applies immediately.
+        let ready = insert_utterance_in_order(&mut s, 2, pending("new turn"));
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].text, "new turn");
     }
 }
