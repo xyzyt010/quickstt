@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0-alpha.98] — 2027-01-01
+
+### Desktop — Fixed
+- **Dictated sentences no longer paste out of order.** Each segment/flush now takes a dispatch sequence number and results are applied to the transcript buffer and history strictly in that order (early finishers wait in a holdback; engine errors complete their slot empty; aborts reset the sequence). Previously every utterance ran on its own thread and appended on completion, so a short final sentence could land — and paste — before the four sentences spoken before it.
+- **DotScope silence/speech wave corrected to match OpenCode Android's measured behaviour.** Silent captures (screenshots + whistling video) show a flat centre row of dim grey dots over a faint elliptical unlit grid — no idle wave — while speaking shows a single bright dotted trace at ±4 rows with flat tapered ends and dim neighbours. The previous build inverted this: a rest-helix braid kept waving in silence, and two screen-blended mirrored traces plus a long phosphor trail and full-pitch dots merged into a glowing blob while speaking. Displacement now follows the voice envelope only (silence is exactly flat), the trace is single/carrier+sub-band with crests bounded to the second-outermost rows so it can never leave the pill, the beam is ~1 row wide with a short phosphor head, the unlit grid fades at the ends, and the grid pitch/dot size increased/capped (3.3px pitch, lit dots 0.7× pitch) so bright dots never merge into a bar.
+
 ## [2.0.0-alpha.97] — 2026-12-31
 
 ### Desktop — Fixed
